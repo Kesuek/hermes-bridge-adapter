@@ -262,6 +262,21 @@ def scan_registry(registry_dir: Path) -> dict:
     return result
 
 
+def _qualified_user_id(bridge: str, user_id: str) -> str:
+    """Return the bridge-qualified sender id (``<bridge>~<id>``), T-180.
+
+    Mirrors the routable chat_id convention (T-056): a sender on the mail
+    bridge becomes ``mail~ronny@rpon.eu``, an iMessage handle
+    ``imsg~ronny.pietschke@icloud.com``. This is what the gateway allowlist
+    matches against, so operators can authorize per bridge. Already-qualified
+    ids (and an empty bridge) pass through unchanged — idempotent.
+    """
+    uid = str(user_id or "")
+    if not uid or not bridge or "~" in uid:
+        return uid
+    return f"{bridge}~{uid}"
+
+
 class BridgeConfig:
     """Per-bridge configuration, with fallback to global defaults.
 
@@ -305,12 +320,23 @@ class BridgeConfig:
         return os.getenv(env, fallback).strip()
 
     def is_user_allowed(self, user_id: str) -> bool:
-        """Check if a user is allowed on this bridge."""
+        """Check if a user is allowed on this bridge.
+
+        T-180: entries and the checked id may be bridge-qualified
+        (``mail~ronny@rpon.eu``) or bare (``ronny@rpon.eu``); both forms
+        authorize the same principal so a migration never locks anyone out.
+        The bare comparison strips the ``<bridge>~`` prefix on both sides.
+        """
         if self.allow_all.lower() in ("true", "1", "yes"):
             return True
-        if self.allowed_users:
-            return user_id in _parse_list_option(self.allowed_users)
-        return False
+        entries = {str(e).strip() for e in _parse_list_option(self.allowed_users) if str(e).strip()}
+        if not entries:
+            return False
+        candidate = str(user_id or "").strip()
+        if candidate in entries:
+            return True
+        bare = candidate.split("~", 1)[1] if "~" in candidate else candidate
+        return any((e.split("~", 1)[1] if "~" in e else e) == bare for e in entries)
 
 
 class BridgeAdapter(BasePlatformAdapter):
@@ -2542,7 +2568,7 @@ class BridgeAdapter(BasePlatformAdapter):
                 chat_id=unified_chat_id,
                 chat_name=unified_name,
                 chat_type="thread",
-                user_id=sender,
+                user_id=_qualified_user_id(bridge, sender),
                 user_name=display_handle,
                 thread_id=unified_name,
             )
@@ -2586,7 +2612,7 @@ class BridgeAdapter(BasePlatformAdapter):
                 chat_id=routable_chat_id,
                 chat_name=chat_name or chat_id,
                 chat_type=chat_type,
-                user_id=sender,
+                user_id=_qualified_user_id(bridge, sender),
                 user_name=data.get("sender_name") or sender,
                 thread_id=thread_id,
             )
@@ -3179,7 +3205,7 @@ class BridgeAdapter(BasePlatformAdapter):
             chat_id=f"unified~{name}",
             chat_name=name,
             chat_type="thread",
-            user_id=first.get("user_id", ""),
+            user_id=_qualified_user_id(str(first.get("bridge") or ""), str(first.get("user_id") or "")),
             user_name=first.get("user_name", ""),
             thread_id=name,
         )
@@ -3245,7 +3271,7 @@ class BridgeAdapter(BasePlatformAdapter):
             chat_id=routable,
             chat_name=peer,
             chat_type="direct",
-            user_id=peer,
+            user_id=routable,
             user_name=peer,
         )
         event = MessageEvent(
