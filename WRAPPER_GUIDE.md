@@ -40,7 +40,7 @@ Each bridge gets its own namespace under the bridge directory:
 
 ## 1. Writing a Wrapper with the SDK
 
-### Your four hooks
+### Your four hooks — plus optional input shaping
 
 A wrapper implements only platform-specific logic and hands it to `BridgeRunner`:
 
@@ -50,6 +50,16 @@ A wrapper implements only platform-specific logic and hands it to `BridgeRunner`
 | `build_inbox_msg` | platform-native event → inbox dict | Map platform fields to the adapter's inbox JSON (see appendix for the schema) |
 | `is_own` | platform-native event → bool | Detect self-echo / system messages that must not be mirrored |
 | inbound loop | a `Thread` (via `extra_threads`) | Poll or stream the platform; call `write_inbox_private()` per message |
+
+**Optional: input shaping before the inbox write (T-183).** For
+agent-to-agent or high-burst transports the wrapper SHOULD coalesce
+traffic *before* writing inbox rows — the SDK ships a `A2aDigest` engine
+(see [Wrapper-side coalescing](#wrapper-side-coalescing-a2adigest)). The
+core has **no** message digest anymore (one generic adaptive buffer lives
+core-side only for unified-thread modes); anything transport-specific is
+the wrapper's job. Echo suppression is either wrapper-side (`is_own`) or
+manifest-declared via `inbound_rules` (see
+[Self-Registration](#self-registration-registry)) — both are drop-only.
 
 ### Complete minimal wrapper
 
@@ -277,6 +287,16 @@ In `participant` mode, the adapter watches message frequency per unified thread.
 
 From the wrapper's perspective nothing changes: the inbox messages it writes are still consumed as normal; the bundled turn appears in the agent's reply (if any) in `outbox/`. State and buffer persist in `unified_threads.json`, so a gateway restart doesn't lose the in-flight digest window. The wrapper does not need to know whether a thread is digesting.
 
+Since v2.5.0 (T-183) this unified-thread digest is served by **one
+generic adaptive buffer machine** in the adapter (the same engine also
+serves silent/`:protokoll` modes; the transport-side a2a digest is a
+separate SDK engine — see [Wrapper-side coalescing](#wrapper-side-coalescing-a2adigest)).
+The thresholds are per-thread config (`buffer_window_30`,
+`buffer_threshold_30`, `buffer_window_60`, `buffer_threshold_60`,
+`buffer_digest_window`, `buffer_burst_cap` (0 = off), `buffer_cooldown`
+— bridge config `bridge_<name>_*` → env → default, defaults unchanged:
+3-in-30s, 5-in-60s, 60 s window). The wrapper stays agnostic.
+
 ### Member Deduplication (T-062)
 
 The adapter maintains a persisted identity map in `<bridge_dir>/identity_map.json`:
@@ -293,6 +313,53 @@ The identity map is **opt-in**: without an entry, a sender's canonical `person` 
 
 For debugging, SDK-free wrappers, and anyone who wants to know what the SDK writes on their behalf.
 
+### Wrapper-side coalescing (A2aDigest)
+
+Since T-183 (v2.5.0) the **digest/coalescing engine lives in the SDK**
+(`hermes_bridge_sdk/a2a_digest.py`), not in the adapter. A wrapper for
+agent-to-agent or burst-prone transports should feed every inbound
+request through it **before** writing the inbox:
+
+```python
+from hermes_bridge_sdk.a2a_digest import A2aDigest
+
+digest = A2aDigest(BRIDGE_DIR, bridge="a2a")   # as deployed: A2aDigest(BRIDGE_ROOT, bridge=BRIDGE)
+act = digest.note(peer=chat_id, sender=sender, text=text, msg_id=request_id)
+if act == "buffer":
+    # an open digest window is collecting — NO inbox write; ack/return
+    return
+if act == "flush":
+    # window elapsed or burst cap hit: the engine already wrote ONE
+    # bundle inbox file (deterministic id a2a_digest_<sha256>) —
+    # nothing to write, ack the request
+    return
+# act == "dispatch": quiet-channel single message — write the inbox row
+write_inbox_private(BRIDGE, build_inbox_msg(raw, ...))
+```
+
+Machine contract (defaults `20 s` series gap / `25 s` window / burst
+cap `8` / post-flush cooldown `10 s`, which never gates quiet-channel
+singles; tuning via `A2A_SERIE_GAP` / `A2A_DIGEST_WINDOW` /
+`A2A_BURST_CAP` envs — the core's `A2A_DIGEST_BRIDGES` /
+`BRIDGE_A2A_*` envs are gone):
+
+- `state` convention: `<bridge_dir>/state/a2a_digest_states.json`
+  (atomic writes, recovery by reload). On first run the engine **adopts
+  the legacy core-era state** `<bridge_dir>/a2a_digest_states.json`
+  (read-only) and recovers legacy pending bundles once.
+- `note()` is **idempotent per `msg_id`** (bounded 256-entry ring) —
+  transport-level ack retries never double-count into the buffer.
+- `flush` bundles arrive as ONE ordinary inbox row with the
+  deterministic id `a2a_digest_<sha256>` (plain schema, see below);
+  the core cannot tell a bundle from a single message, and must not
+  need to.
+- Optional per-wrapper `allowlist`: peers outside the list are never
+  coalesced — they pass as `dispatch` and leave **no** state entry;
+  the core gate decides per file ("unauthorized is never buffered").
+
+**Existing wrappers are unaffected** — the digest is opt-in; a wrapper
+without shaping keeps writing one row per message.
+
 ### Self-Registration (Registry)
 
 A bridge registers itself by dropping a manifest into `registry/`. The adapter polls `registry/` and reconciles at runtime:
@@ -308,6 +375,37 @@ host: mac-mini-01
 target_format: [email, phone, chat_id]   # which target shapes this bridge accepts
 capabilities: [text, attachments, reactions]
 ```
+
+**`inbound_rules` (T-183, optional)** — the manifest declares the
+wrapper's own echo policy. The core applies the rules generically at the
+ingress, before `/unified` handling and everything else:
+
+```yaml
+# registry/a2a.yaml (deployed example)
+name: a2a
+service: a2a-service
+host: novaforge
+target_format: [chat_id]
+capabilities: [text]
+inbound_rules:
+  echo_marker: "[a2a-service echo]"   # echo copies carry this marker
+  drop_empty_from: a2a-service        # pure-ack turns (empty, no attachments) drop
+  drop_own_sender: ["novaforge"]      # this wrapper's own sender id(s) drop
+```
+
+| Rule | Semantics | Receipt `drop_reason` |
+|------|-----------|----------------------|
+| `echo_marker` | text starting with the marker is an echo copy: empty payload → drop; real payload → marker stripped, flows on | `echo_marker_empty` |
+| `drop_empty_from` | empty text without attachments from the declared service → drop (media-only passes) | `echo_ack_dropped` |
+| `drop_own_sender` | raw sender id in the declared list → drop | `echo_own_sender` |
+
+**Drop-only by design (T-183 trust boundary):** rules may only *narrow
+what this wrapper's stream contributes* — a wrong rule deletes
+messages, it never grants anything. There is no authorization rule and
+there never will be one: authorization stays operator-owned at the
+core gates (exact match against `BRIDGE_ALLOWED_USERS` on the
+`<bridge>~<sender>` qualified id). A manifest without `inbound_rules`
+behaves exactly as before.
 
 ### Outbox JSON format (adapter → wrapper)
 
