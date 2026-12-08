@@ -70,6 +70,19 @@ capabilities: [text]
 - A bridge that is *registered* (manifest present) may still be
   *disconnected* (`status/<bridge>/status.json` says `connected: false`);
   the two are independent.
+- **`inbound_rules`** (optional) declares the bridge's ingest policy —
+  strictly drop-only narrowing of its own stream. There is no
+  authorization rule and there never will be one here (grant rights stay
+  core-owned: allowlist, pairing):
+  ```yaml
+  # registry/a2a.yaml (excerpt)
+  inbound_rules:
+    echo_marker: "[a2a-service echo]"  # drop marker-copies with empty payload; strip the marker otherwise
+    drop_empty_from: a2a-service       # drop pure-ack turns (empty text, no attachments) from this service
+    drop_own_sender: [a2a-echo]        # drop messages whose raw sender id matches the wrapper's own echo identity
+  ```
+  Unknown keys are ignored with a warning; a wrong rule can only delete
+  messages — it never grants anything.
 
 ## JSON Schema
 
@@ -170,20 +183,54 @@ entry as `<bridge>~<id>` (one per bridge you want to authorize) and
 re-approve paired users if needed — bare entries authorize nobody at the
 gateway gate after 2.0.
 
-**a2a digest tuning** (per bridge, precedence: bridge config
-`bridge_<name>_a2a_*` → env → default):
+**Adaptive buffer tuning** (per bridge, precedence: bridge config
+`bridge_<name>_<key>` / `<key>` → env → default). Since T-183 P2 ONE
+machine backs every buffering regime in the core — unified adaptive
+(frequency trigger) and silent mode (always trigger) — and its knobs
+follow the same v2.0.1 pattern. The **a2a digest runs in the a2a
+wrapper** since T-183 P3 (SDK engine `hermes_bridge_sdk/a2a_digest.py`,
+v2.0.1 defaults kept): the wrapper coalesces peer requests before the
+inbox write, so the core sees only single-message or bundle files. Its
+knobs live on the wrapper's environment:
+
+| Parameter | Wrapper env | Default | Meaning |
+|-----------|-------------|---------|---------|
+| `A2A_SERIE_GAP` | — | `20` | seconds — gap under which messages count as a series (opens the digest window) |
+| `A2A_DIGEST_WINDOW` | — | `25` | seconds — window lifetime once open, then flush |
+| `A2A_BURST_CAP` | — | `8` | messages — flush immediately when reached |
+| `A2A_COOLDOWN` | — | `10` | seconds — post-flush cooldown (defers the next flush, never single messages) |
+| `A2A_DIGEST_ALLOWLIST` | — | unset | optional strict mode: csv of node ids — only these peers are coalesced; unlisted peers pass through one-by-one (unauthorized traffic is never buffered) |
+
+Unified threads (adaptive + silent modes) use the `buffer_*` family,
+resolved against the bridge the message arrived on:
 
 | Parameter | Env | Default | Meaning |
 |-----------|-----|---------|---------|
-| `a2a_serie_gap` | `BRIDGE_A2A_SERIE_GAP` | `20` | seconds — gap under which messages count as a series (opens the digest window) |
-| `a2a_digest_window` | `BRIDGE_A2A_DIGEST_WINDOW` | `25` | seconds — window lifetime once open, then flush |
-| `a2a_burst_cap` | `BRIDGE_A2A_BURST_CAP` | `8` | messages — flush immediately when reached |
+| `buffer_window_30` / `buffer_threshold_30` | `BRIDGE_BUFFER_WINDOW_30` / `BRIDGE_BUFFER_THRESHOLD_30` | `30` / `3` | sliding window + threshold that open the digest window |
+| `buffer_window_60` / `buffer_threshold_60` | `BRIDGE_BUFFER_WINDOW_60` / `BRIDGE_BUFFER_THRESHOLD_60` | `60` / `5` | second sliding window + threshold |
+| `buffer_digest_window` | `BRIDGE_BUFFER_DIGEST_WINDOW` | `60` | seconds — flush window once open (sliding: buffered messages re-arm it) |
+| `buffer_burst_cap` | `BRIDGE_BUFFER_BURST_CAP` | `0` (off) | messages — flush immediately when reached |
+| `buffer_cooldown` | `BRIDGE_BUFFER_COOLDOWN` | `10` | seconds — post-flush cooldown |
 
-Authorization happens **before** buffering: an unauthorized sender's
-message never enters the digest state — it falls through to the normal
-path, where the gateway gate decides (pairing / decline / ignore). Digest
-bundles dispatch with the **real** bridge provenance
-(`<bridge>~<target>`, original chat type), not a synthetic prefix.
+Authorization happens **before** buffering on every path: an
+unauthorized sender's message never enters any adaptive buffer — it
+falls through to the normal path, where the gateway gate decides
+(pairing / decline / ignore). On the a2a wrapper this maps to the
+`A2A_DIGEST_ALLOWLIST` strict mode above (the wrapper has no core
+allowlist access). Digest bundles dispatch with the **real** bridge
+provenance (`<bridge>~<target>`, original chat type), not a synthetic
+prefix.
+
+**Upgrading from 2.0.x:** deployments that ran the a2a digest in the
+core now need the a2a wrapper running (opt-in = running the wrapper).
+Its engine adopts the old core state file
+`<bridge_dir>/a2a_digest_states.json` (bridge root, read-only) and
+recovers legacy pending bundles once; its own state then lives at
+`<bridge_dir>/state/a2a_digest_states.json`. Core envs
+`A2A_DIGEST_BRIDGES` and `BRIDGE_A2A_*` are gone — tuning
+lives in the wrapper's `A2A_*` envs above, and the echo guard is
+declared per manifest under `inbound_rules` (drop-only narrowing).
+Other deployments need no action; buffer states load unchanged.
 
 ## Installation
 

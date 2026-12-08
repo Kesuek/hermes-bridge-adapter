@@ -59,11 +59,10 @@ STATUS_POLL_INTERVAL = 60  # 1min
 REGISTRY_POLL_INTERVAL = 5.0  # seconds
 REGISTRY_DIR_NAME = "registry"
 MANIFEST_FIELDS = ["name", "service", "host", "target_format", "capabilities"]
-# Marker the a2a-service stamps on turns it mirrors back into the inbox as
-# echo copies of previously piped messages (observed on the NovaForge
-# bridge, 2026-11-01). See the echo-loop guard in _process_incoming.
-# (T-061G, ported from the deployed hotfix chain onto T-274.)
-A2A_ECHO_MARKER = "[a2a-service echo]"
+# T-183: whitelist for the manifest-declared ``inbound_rules`` echo hook.
+# Drop-only by design — a wrapper may narrow what reaches the core, never
+# widen what is authorized (authorization stays core-owned, no hook).
+INBOUND_RULE_KEYS = ("echo_marker", "drop_empty_from", "drop_own_sender")
 # The manifest service type for agent-to-agent transports: agents may
 # intentionally stay silent (NO_REPLY), so these turns carry
 # reply_expected=False instead of the human-chat default (unknown → silence
@@ -136,12 +135,16 @@ class BridgeManifest:
         host: str = "",
         target_format: Optional[list] = None,
         capabilities: Optional[list] = None,
+        inbound_rules: Optional[dict] = None,
     ):
         self.name = name
         self.service = service or name
         self.host = host or ""
         self.target_format = list(target_format) if target_format else []
         self.capabilities = list(capabilities) if capabilities else []
+        # T-183: manifest-declared ingest echo rules (drop-only). Defaults
+        # to empty — a manifest without rules behaves exactly like before.
+        self.inbound_rules = dict(inbound_rules) if inbound_rules else {}
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
         return (
@@ -227,12 +230,59 @@ def load_manifest(data: dict) -> BridgeManifest:
         # scalar → single-element list
         return [str(val)]
 
+    def _as_inbound_rules(raw) -> dict:
+        """Parse + validate manifest ``inbound_rules`` (T-183).
+
+        Drop-only whitelist: unknown/misdirected keys are ignored with a
+        warning (fail-permissive for shaping, never for authorization —
+        there IS no authorization rule here, by design).
+        """
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Manifest 'inbound_rules' must be a mapping, got {type(raw).__name__}"
+            )
+        unknown = [k for k in raw.keys() if k not in INBOUND_RULE_KEYS]
+        if unknown:
+            logger.warning(
+                "Manifest inbound_rules: unknown keys %s ignored "
+                "(allowed: %s)", unknown, INBOUND_RULE_KEYS,
+            )
+        rules: dict = {}
+        marker = str(raw.get("echo_marker", "") or "").strip()
+        if marker:
+            rules["echo_marker"] = marker
+        drop_from = str(raw.get("drop_empty_from", "") or "").strip()
+        if drop_from:
+            rules["drop_empty_from"] = _safe_manifest_field(drop_from, "service")
+        own = raw.get("drop_own_sender")
+        if own is not None:
+            if isinstance(own, (list, tuple)):
+                ids = [str(s).strip() for s in own if str(s).strip()]
+            else:
+                text = str(own).strip()
+                lower = text.lower()
+                if lower in ("true", "1", "yes", "on"):
+                    logger.warning(
+                        "Manifest inbound_rules.drop_own_sender=%r has no "
+                        "identity to compare against — declare the wrapper's "
+                        "own sender id(s) as a list. Rule ignored.", own,
+                    )
+                    ids = []
+                else:
+                    ids = [text] if lower not in ("", "false", "none", "0", "no") else []
+            if ids:
+                rules["drop_own_sender"] = ids
+        return rules
+
     return BridgeManifest(
         name=name,
         service=_safe_manifest_field(str(data.get("service", "")).strip(), "service"),
         host=_safe_manifest_field(str(data.get("host", "")).strip(), "host"),
         target_format=_as_list("target_format"),
         capabilities=_as_list("capabilities"),
+        inbound_rules=_as_inbound_rules(data.get("inbound_rules")),
     )
 
 
@@ -398,14 +448,6 @@ class BridgeAdapter(BasePlatformAdapter):
         self._bridge_configs: dict[str, BridgeConfig] = {}
         self._manifests: dict[str, BridgeManifest] = {}
 
-        # a2a digest states (T-061E): adaptive coalesce OUTSIDE unified
-        # threads — their own state file, loaded lazily on first access.
-        self._a2a_digest_states: Optional[dict] = None
-
-        # a2a pending bundles (T-061F): crash-safe outbox for digest bundles —
-        # persisted before dispatch, removed after successful hand-off.
-        self._a2a_pending: Optional[list] = None
-
         # Registry directory (single source of truth for bridge identity)
         self._registry_dir = (
             self._bridge_dir / REGISTRY_DIR_NAME if self._bridge_dir else None
@@ -416,7 +458,7 @@ class BridgeAdapter(BasePlatformAdapter):
         self._cleanup_task: Optional[asyncio.Task] = None
         self._status_task: Optional[asyncio.Task] = None
         self._registry_task: Optional[asyncio.Task] = None
-        self._silent_flush_task: Optional[asyncio.Task] = None
+        self._buffer_flush_task: Optional[asyncio.Task] = None
         self._running = False
         self._seen_files: set[str] = set()
         self._parse_failures: dict[str, int] = {}  # T-098 quarantine counter
@@ -526,10 +568,6 @@ class BridgeAdapter(BasePlatformAdapter):
         # restarts.
         self._load_usernames()
 
-        # Load a2a digest states (T-061E) so an open coalesce window and
-        # its buffered series survive an adapter restart.
-        self._load_a2a_digest_states()
-
         # Whether or not any bridges are registered yet, the adapter boots
         # and the registry loop keeps watching for manifests to appear at
         # runtime. Zero bridges now is NOT a failure — the new registry
@@ -539,8 +577,11 @@ class BridgeAdapter(BasePlatformAdapter):
         self._poll_task = asyncio.create_task(self._poll_loop())
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         self._status_task = asyncio.create_task(self._status_loop())
-        self._silent_flush_task = asyncio.create_task(self._silent_flush_loop())
-        self._a2a_flush_task = asyncio.create_task(self._a2a_flush_loop())
+        # T-183 P2: ONE flush task for all adaptive buffers (merged from
+        # the silent flush loop and the a2a flush loop; since T-183 P3 it
+        # sweeps the silent-mode threads only — the a2a digest runs in
+        # the wrapper's own engine).
+        self._buffer_flush_task = asyncio.create_task(self._buffer_flush_loop())
         self._mark_connected()
 
         if not self._bridges:
@@ -565,8 +606,7 @@ class BridgeAdapter(BasePlatformAdapter):
             self._cleanup_task,
             self._status_task,
             self._registry_task,
-            self._silent_flush_task,
-            self._a2a_flush_task,
+            self._buffer_flush_task,
         ):
             if task:
                 task.cancel()
@@ -578,8 +618,7 @@ class BridgeAdapter(BasePlatformAdapter):
         self._cleanup_task = None
         self._status_task = None
         self._registry_task = None
-        self._silent_flush_task = None
-        self._a2a_flush_task = None
+        self._buffer_flush_task = None
         self._mark_disconnected()
         logger.info("Bridge adapter disconnected")
 
@@ -838,10 +877,14 @@ class BridgeAdapter(BasePlatformAdapter):
     #
     # Receipt reasons (T-274 P5): dedupe_key_seen | duplicate_id |
     # missing_sender | mode_reactive_no_mention | mode_off |
-    # silent_buffered | protokoll_collected | a2a_digest_buffered |
+    # silent_buffered | protokoll_collected |
     # adaptive_digest_buffered | adaptive_frequency_buffered |
     # group_no_mention. Reactions and /unified commands have their own
     # reply/ack semantics → no receipt (documented, returns None).
+    # (T-183 P3: a2a_digest_buffered is gone with the core-side a2a
+    # digest — the wrapper coalesces BEFORE the inbox write, so the core
+    # sees only single-message or bundle files and always receipts the
+    # generic outcome.)
     DELIVERY_RECEIPT_CAP = 500
 
     def delivery_receipts_path(self, bridge: str) -> Path:
@@ -1851,17 +1894,9 @@ class BridgeAdapter(BasePlatformAdapter):
     ADAPTIVE_DIGEST_INTERVAL = 60  # seconds — flush after this
     PARSE_FAILURE_LIMIT = 3  # failed inbox parses before quarantine (T-098)
     ADAPTIVE_COOLDOWN = 10  # seconds post-flush cooldown
-
-    # ── a2a digest (T-061E) ── adaptive coalesce outside unified threads.
-    # Design (2026-11-01, discussion with NovaForge): the first message of
-    # a quiet channel dispatches immediately; a true series (a message
-    # arriving <= A2A_SERIE_GAP after the previous inbound) opens the
-    # digest window; buffered messages flush as ONE bundled turn when the
-    # window elapses (idle timer) or the burst cap is reached.
-    A2A_BRIDGE_DEFAULT = "a2a"  # override via A2A_DIGEST_BRIDGES env (csv); empty/"off" disables
-    A2A_SERIE_GAP = 20.0    # s — series detection
-    A2A_DIGEST_WINDOW = 25.0  # s — window once open, then flush
-    A2A_BURST_CAP = 8       # messages — flush regardless when reached
+    # T-183 P3: the a2a digest (T-061E) moved into the a2a WRAPPER — the
+    # core no longer coalesces a2a peer traffic and the A2A_DIGEST_BRIDGES
+    # env / A2A_* class constants are gone (opt-in = running the wrapper).
 
     def _adaptive_state(self, name: str) -> dict:
         """Return the adaptive state dict for a thread, initialising it.
@@ -1891,83 +1926,73 @@ class BridgeAdapter(BasePlatformAdapter):
         normally (thread is in ``active`` state, frequency is low) or
         ``"buffer"`` if the thread has flipped to ``digesting`` and the
         message was appended to the buffer instead.
+
+        T-183 P2: thin shell over the ONE generic buffer machine
+        (trigger="frequency", sliding window). Kept for unit tests and
+        non-ingress callers; ``_process_incoming`` talks to the machine
+        directly (bridge-scoped profile + flush-on-entry translation).
         """
         st = self._adaptive_state(name)
-        now = time.time()
-        st["last_msg_ts"] = now
-        # Sliding window: count messages in the last 30s / 60s.
-        recent_30 = [m for m in st["buffer"] if now - m["ts"] < self.ADAPTIVE_WINDOW_30]
-        recent_60 = [m for m in st["buffer"] if now - m["ts"] < self.ADAPTIVE_WINDOW_60]
-        if (
-            len(recent_30) >= self.ADAPTIVE_THRESHOLD_30
-            or len(recent_60) >= self.ADAPTIVE_THRESHOLD_60
-        ):
-            st["state"] = "digesting"
-            st["buffer"].append({"ts": now, "sender": sender, "text": text})
-            st["digest_until"] = now + self.ADAPTIVE_DIGEST_INTERVAL
-            self._save_unified_threads()
-            return "buffer"
-        st["state"] = "active"
-        st["buffer"].append({"ts": now, "sender": sender, "text": text})
-        self._save_unified_threads()
-        return "dispatch"
-
-    # ── a2a digest (T-061E): adaptive coalesce without unified threads ─
-
-    def _a2a_digest_bridges(self) -> frozenset:
-        """Bridges running the a2a digest (T-061E); A2A_DIGEST_BRIDGES env
-        csv overrides, empty/"off" disables."""
-        raw = os.getenv("A2A_DIGEST_BRIDGES", self.A2A_BRIDGE_DEFAULT)
-        if raw.strip().lower() in ("", "off", "0", "false", "no"):
-            return frozenset()
-        return frozenset(b.strip() for b in raw.split(",") if b.strip())
-
-    def _a2a_digest_path(self) -> Path:
-        return (self._bridge_dir or Path()) / "a2a_digest_states.json"
-
-    def _load_a2a_digest_states(self) -> None:
-        self._a2a_digest_states = {}
-        p = self._a2a_digest_path()
-        try:
-            if p.exists():
-                data = json.loads(p.read_text("utf-8"))
-                if isinstance(data, dict):
-                    self._a2a_digest_states = data
-        except (OSError, json.JSONDecodeError) as e:
-            logger.warning(
-                "a2a digest states unreadable: %s (%s) — starting fresh", p, e
-            )
-
-    def _save_a2a_digest_states(self) -> None:
-        if self._bridge_dir is None:
-            return
-        self._atomic_write_json(
-            self._a2a_digest_path(), self._a2a_digest_states or {}
+        act, detail = self._buffer_note(
+            st, sender, text, self._buffer_profile_frequency(""), peer=name,
         )
+        self._save_unified_threads()
+        if act == "flush":
+            # Unreachable for the legacy entry (a flush-on-entry needs the
+            # state ALREADY digesting and a due window — normal callers
+            # guard); hard-fail rather than silently swallow the bundle.
+            raise RuntimeError(
+                "adaptive flush via legacy entry — call the generic "
+                "machine paths (_buffer_note) instead"
+            )
+        return act
 
-    def _a2a_digest_state(self, peer: str) -> dict:
-        if self._a2a_digest_states is None:
-            self._a2a_digest_states = {}
-        return self._a2a_digest_states.setdefault(peer, {
-            "state": "active",
-            "buffer": [],
-            "last_inbound_ts": 0.0,
-            "digest_until": 0.0,
-            "cooldown_until": 0.0,
-            # T-182: provenance for the bundle dispatch — the source is
-            # built from the REAL bridge (``<bridge>~<peer>``, original
-            # chat_type), not a hardcoded a2a prefix.
-            "bridge": "",
-            "chat_type": "direct",
-        })
+    # ── Generic adaptive buffer machine (T-183 P2) ────────────────────
+    #
+    # ONE machine for the adaptive buffering regimes (T-061 unified
+    # adaptive, T-059 silent mode) instead of scattered hand-rolled
+    # reducers. Since T-183 P3 the a2a digest (T-061E) runs in the a2a
+    # wrapper (SDK engine ``a2a_digest.py``); this machine now serves the
+    # unified-thread regimes. Each call site hands the machine a profile
+    # dict (see ``_buffer_profile_*`` below) and its own state dict; the
+    # machine owns the state transitions, the window/burst/cooldown
+    # decisions and the ONE-turn bundle rendering:
+    #
+    #   trigger:
+    #     "frequency" — ``threshold_30`` messages within ``window_30`` (or
+    #                   ``threshold_60`` within ``window_60``) flip the
+    #                   thread to digesting (T-061). The buffer doubles
+    #                   as the recent-message ledger for the counts.
+    #     "always"    — every message is buffered (T-059 mute switch).
+    #     "series"    — a message arriving <= ``serie_gap`` after the
+    #                   previous inbound opens the digest window (generic
+    #                   series capability; no in-core caller since P3 —
+    #                   pinned by tests via hand-built profiles).
+    #   window:   ``digest_until`` — flush once elapsed; sliding profiles
+    #             re-arm the window on every buffered message (T-061),
+    #             fixed for series profiles.
+    #   burst:    flush immediately at ``burst_cap`` messages (0 = off,
+    #             v2.0.1 keeps unified buffers burst-free).
+    #   cooldown: post-flush cooldown defers the NEXT flush only (T-080)
+    #             — interactive single messages are never gated.
+    #   header/marker: bundle rendering — "[System: …]" for threads,
+    #             the read-only marker for silent flushes.
+    #
+    # Flows stay: inbox → auth → adaptive buffer → session. The machine
+    # NEVER persists (caller saves its store) and NEVER authorizes
+    # (callers gate unauthorized senders BEFORE buffering — unauthorized
+    # content is never buffered, v2.0.1 behavior).
 
-    def _a2a_param(self, bridge: str, key: str, default: float) -> float:
-        """Resolve an a2a digest tuning parameter for one bridge (T-182).
+    def _buffer_param(self, bridge: str, key: str, default: float) -> float:
+        """Resolve one adaptive-buffer knob (T-183 P2), v2.0.1 pattern.
 
-        Order: bridge config ``extra`` (``bridge_<name>_<key>`` or
-        ``<key>``), then the ``BRIDGE_<KEY>`` env, then the class default —
-        the same precedence as ``BridgeConfig._get_opt``. Lets different
-        a2a bridges run different windows without code changes.
+        Order: bridge config ``bridge_<name>_<key>`` / ``<key>``, then
+        the ``BRIDGE_<KEY>`` env, then the given default — the same
+        precedence as ``BridgeConfig._get_opt``. Keys carry the instance
+        family (``buffer_*`` for the unified-thread machine; the a2a
+        digest resolves its own ``A2A_*`` envs wrapper-side since T-183
+        P3). Lets different bridges run different windows without code
+        changes.
         """
         bc = self._bridge_configs.get(bridge) if bridge else None
         extra = getattr(self, "_extra", {}) or {}
@@ -1982,124 +2007,163 @@ class BridgeAdapter(BasePlatformAdapter):
         try:
             return float(raw)
         except (TypeError, ValueError):
-            logger.warning("Bad a2a param %s=%r for bridge %r — using default %s",
+            logger.warning("Bad buffer param %s=%r for bridge %r — using default %s",
                            key, raw, bridge, default)
             return float(default)
 
-    def _a2a_note_digest(
-        self, peer: str, sender: str, text: str,
-        bridge: str = "", chat_type: str = "direct",
-    ) -> str:
-        """Adaptive a2a coalesce (T-061E).
+    def _buffer_profile_frequency(self, bridge: str) -> dict:
+        """Unified-thread adaptive profile (T-061).
 
-        Returns ``"pass"`` to dispatch immediately (first message of a
-        quiet channel or an isolated message), ``"buffer"`` to swallow
-        the message into the open digest window, or the bundle text to
-        dispatch as one collected turn (burst cap or window elapsed on
-        entry).
-
-        T-182: the caller MUST verify the sender is authorized BEFORE
-        calling this — unauthorized traffic is never buffered (it falls
-        through to the normal path where the core gate decides). The
-        bridge name and original chat_type are recorded in the state so
-        the bundle dispatch builds its SessionSource from the real
-        bridge.
+        Knobs (new ``buffer_*`` family, defaults = the former class
+        constants): window_30/window_60 + threshold_30/threshold_60 open
+        the window, ``buffer_digest_window`` is the sliding flush window,
+        ``buffer_burst_cap`` (0 = off — v2.0.1 unified semantics) and
+        ``buffer_cooldown`` the post-flush cooldown. The bridge argument
+        is the bridge the arriving message came in on (a unified thread
+        spans bridges, so each message resolves against its own bridge).
         """
-        serie_gap = self._a2a_param(bridge, "a2a_serie_gap", self.A2A_SERIE_GAP)
-        digest_window = self._a2a_param(bridge, "a2a_digest_window", self.A2A_DIGEST_WINDOW)
-        burst_cap = int(self._a2a_param(bridge, "a2a_burst_cap", self.A2A_BURST_CAP))
-        st = self._a2a_digest_state(peer)
-        if bridge:
-            # Only the first-sighting bridge stamps provenance (the peer
-            # key is adapter-global; a same-peer collision on another
-            # bridge keeps its original).
-            if not st.get("bridge"):
-                st["bridge"] = bridge
-            if st.get("chat_type", "direct") == "direct" and chat_type != "direct":
-                st["chat_type"] = chat_type
+        return {
+            "trigger": "frequency",
+            "ts_key": "last_msg_ts",
+            "window_30": self._buffer_param(
+                bridge, "buffer_window_30", float(self.ADAPTIVE_WINDOW_30)),
+            "window_60": self._buffer_param(
+                bridge, "buffer_window_60", float(self.ADAPTIVE_WINDOW_60)),
+            "threshold_30": int(self._buffer_param(
+                bridge, "buffer_threshold_30", self.ADAPTIVE_THRESHOLD_30)),
+            "threshold_60": int(self._buffer_param(
+                bridge, "buffer_threshold_60", self.ADAPTIVE_THRESHOLD_60)),
+            "digest_window": self._buffer_param(
+                bridge, "buffer_digest_window", float(self.ADAPTIVE_DIGEST_INTERVAL)),
+            "burst_cap": int(self._buffer_param(bridge, "buffer_burst_cap", 0)),
+            "cooldown": self._buffer_param(
+                bridge, "buffer_cooldown", self.ADAPTIVE_COOLDOWN),
+            "sliding": True,
+            "serie_gap": 0.0,
+            "header": "[System: {n} messages from {users} users]",
+            "marker": "",
+        }
+
+    def _buffer_profile_always(self, bridge: str) -> dict:
+        """Silent-mode profile (T-059): buffer everything, flush as ONE
+        read-only turn — the marker tells the agent never to reply."""
+        p = self._buffer_profile_frequency(bridge)
+        p["trigger"] = "always"
+        p["marker"] = "\n\n[Silent digest — read only, do not reply]"
+        return p
+
+    def _buffer_note(
+        self, st: dict, sender: str, text: str, p: dict, peer: str = "",
+    ) -> tuple:
+        """THE decision machine behind every adaptive buffer (T-183 P2).
+
+        Mutates the state dict ``st`` in place. Persists NOTHING — the
+        caller owns the store (``_save_unified_threads`` for both unified
+        regimes; the a2a digest runs wrapper-side since T-183 P3).
+
+        Returns ``(action, detail)``:
+          ("dispatch", "")        deliver this message as a normal turn
+          ("buffer", "flip")      message opened the digest window
+          ("buffer", "wait")      window open, window/burst not due yet
+          ("buffer", "cool")      window/burst due, but the post-flush
+                                  cooldown is still active (T-080)
+          ("flush", bundle_text)  flush-on-entry — the bundle text for
+                                  ONE turn that includes THIS message;
+                                  the caller dispatches it on the
+                                  current message's path.
+
+        Timestamps: the machine reads ``p["ts_key"]`` (the key existing
+        states already carry — ``last_inbound_ts`` for series/legacy
+        states, ``last_msg_ts`` for unified threads) and writes BOTH keys, so
+        pre-machine persisted states keep working and states round-trip
+        across versions (versionless schema extension).
+        """
         now = time.time()
-        if st["state"] == "active":
-            gap = now - st.get("last_inbound_ts", 0.0)
-            st["last_inbound_ts"] = now
-            if gap <= serie_gap:
-                # True series: open the window, starting with this message.
+        prev_ts = float(st.get(p["ts_key"], 0.0) or 0.0)
+        st["last_msg_ts"] = now
+        st["last_inbound_ts"] = now
+        entry = {"ts": now, "sender": sender, "text": text}
+        buffer = st.setdefault("buffer", [])
+        if st.get("state") != "digesting":
+            open_window = False
+            if p["trigger"] == "always":
+                open_window = True
+            elif p["trigger"] == "series":
+                # Gap against the PREVIOUS inbound (read before the
+                # timestamp write above).
+                open_window = (now - prev_ts) <= float(p["serie_gap"])
+            else:  # frequency
+                n30 = sum(1 for m in buffer if now - m.get("ts", 0.0) < p["window_30"])
+                n60 = sum(1 for m in buffer if now - m.get("ts", 0.0) < p["window_60"])
+                open_window = (
+                    n30 >= p["threshold_30"] or n60 >= p["threshold_60"]
+                )
+            if open_window:
                 st["state"] = "digesting"
-                st["buffer"] = [{"ts": now, "sender": sender, "text": text}]
-                st["digest_until"] = now + digest_window
-                self._save_a2a_digest_states()
-                return "buffer"
-            return "pass"
-        # digesting
-        if now < st.get("cooldown_until", 0):  # T-080 semantics
-            st["buffer"].append({"ts": now, "sender": sender, "text": text})
-            self._save_a2a_digest_states()
-            return "buffer"
-        st["buffer"].append({"ts": now, "sender": sender, "text": text})
-        if now >= st["digest_until"] or len(st["buffer"]) >= burst_cap:
-            return self._a2a_flush(peer, st)
-        self._save_a2a_digest_states()
-        return "buffer"
+                buffer.append(entry)
+                st["digest_until"] = now + float(p["digest_window"])
+                return "buffer", "flip"
+            st["state"] = "active"
+            if p["trigger"] != "series":
+                # In frequency/always mode the buffer doubles as the
+                # recent-message ledger (T-061 semantics): entries stay
+                # until a flush clears them, they feed the window counts.
+                buffer.append(entry)
+            return "dispatch", ""
+        # digesting: a post-flush cooldown defers flushes (T-080);
+        # window and burst cap decide the flush otherwise.
+        buffer.append(entry)
+        cooldown_ok = now >= float(st.get("cooldown_until", 0.0) or 0.0)
+        window_due = now >= float(st.get("digest_until", 0.0) or 0.0)
+        burst = int(p.get("burst_cap") or 0)
+        burst_due = bool(burst) and len(buffer) >= burst
+        if cooldown_ok and (window_due or burst_due):
+            return "flush", self._buffer_render(st, p, peer=peer)
+        if p["sliding"]:
+            # Sliding window (T-061): every buffered message re-arms the
+            # flush deadline; fixed-window profiles (series) keep a hard
+            # deadline instead.
+            st["digest_until"] = now + float(p["digest_window"])
+        return "buffer", ("cool" if not cooldown_ok else "wait")
 
-    def _a2a_pending_path(self) -> Path:
-        return (self._bridge_dir or Path()) / "a2a_pending_bundles.json"
-
-    def _load_a2a_pending(self) -> None:
-        p = self._a2a_pending_path()
-        data: list = []
-        try:
-            if p.exists():
-                raw = json.loads(p.read_text("utf-8"))
-                # canonical: {"bundles": [...]} (dict, fits _atomic_write_json);
-                # a bare list is accepted for recovery/hand-edited files
-                if isinstance(raw, dict) and isinstance(raw.get("bundles"), list):
-                    data = raw["bundles"]
-                elif isinstance(raw, list):
-                    data = raw
-        except (OSError, json.JSONDecodeError) as e:
-            logger.warning("a2a pending bundles unreadable: %s (%s)", p, e)
-        self._a2a_pending = data
-
-    def _a2a_pending_entries(self) -> list:
-        if not isinstance(self._a2a_pending, list):
-            self._load_a2a_pending()
-        return self._a2a_pending if isinstance(self._a2a_pending, list) else []
-
-    def _save_a2a_pending(self) -> None:
-        if self._bridge_dir is None:
-            return
-        self._atomic_write_json(
-            self._a2a_pending_path(), {"bundles": self._a2a_pending_entries()}
-        )
-
-    def _a2a_flush(self, peer: str, st: dict) -> str:
-        """Empty the buffer into one bundle text; reset state + cooldown."""
-        buf = st["buffer"]
-        st["buffer"] = []
-        st["state"] = "active"
-        st["cooldown_until"] = time.time() + self.ADAPTIVE_COOLDOWN
-        self._save_a2a_digest_states()
+    def _buffer_render(self, st: dict, p: dict, peer: str = "") -> str:
+        """Empty the buffer into ONE bundle text; reset state + cooldown
+        (the flush primitive of the machine, T-183 P2)."""
+        now = time.time()
+        buf = st.get("buffer") or []
+        users = {str(m.get("sender", "")) for m in buf}
         lines = "\n".join(
             f"[{time.strftime('%H:%M', time.localtime(m['ts']))}] "
             f"[{m['sender']}] {m['text']}" for m in buf
         )
-        text = f"[a2a digest: {len(buf)} messages from {peer}]\n{lines}"
-        # T-061F: crash-safe outbox — persist the bundle BEFORE dispatch;
-        # _dispatch_a2a_bundle clears it after successful hand-off. A crash
-        # between flush and dispatch loses nothing: the flush timer's
-        # recovery pass re-dispatches undelivered entries (at-least-once;
-        # a crash after hand-off but before the clear can repeat a bundle —
-        # accepted, duplicate turns are harmless context noise).
-        entries = self._a2a_pending_entries()
-        entries.append({
-            "id": f"a2ab_{uuid.uuid4().hex[:12]}", "peer": peer,
-            # T-182: the recovery dispatch must rebuild the source from the
-            # same REAL bridge provenance, not a fallback prefix.
-            "bridge": st.get("bridge", ""), "chat_type": st.get("chat_type", "direct"),
-            "text": text, "ts": _now_iso(),
-        })
-        self._a2a_pending = entries
-        self._save_a2a_pending()
+        text = (
+            p["header"].format(n=len(buf), users=len(users), peer=peer)
+            + "\n" + lines + p.get("marker", "")
+        )
+        st["buffer"] = []
+        st["state"] = "active"
+        st["cooldown_until"] = now + float(p["cooldown"])
         return text
+
+    def _buffer_flush(self, st: dict, p: dict, peer: str = "") -> Optional[str]:
+        """Timer side of the machine: flush one due open window.
+
+        Returns ``None`` when nothing is due (cooldown deferral or
+        window not elapsed — no change), ``""`` when the buffer was
+        empty (state reset to ``active``, caller persists), or the
+        bundle text to dispatch as one turn.
+        """
+        now = time.time()
+        if st.get("state") != "digesting":
+            return None
+        if now < float(st.get("cooldown_until", 0.0) or 0.0):
+            return None
+        if now < float(st.get("digest_until", 0.0) or 0.0):
+            return None
+        if not st.get("buffer"):
+            st["state"] = "active"
+            return ""
+        return self._buffer_render(st, p, peer=peer)
 
     # ── protokoll lifecycle (T-059) ──────────────────────────────────
 
@@ -2371,6 +2435,56 @@ class BridgeAdapter(BasePlatformAdapter):
 
                 await self._process_incoming(bridge, data, filepath)
 
+    def _apply_inbound_rules(
+        self, bridge: str, data: dict, text: str
+    ) -> tuple[Optional[str], str]:
+        """Apply the manifest's ``inbound_rules`` (T-183). Drop-only.
+
+        Returns ``(drop_reason, effective_text)``: a reason string when the
+        message must be dropped (caller unlinks the inbox file and writes
+        the receipt), or ``None`` when it flows on. ``effective_text`` is
+        the possibly marker-stripped text to use downstream.
+
+        Rules (all fail-closed — a wrong rule deletes messages, it never
+        grants anything):
+        - ``echo_marker``: text starting with the marker is an echo copy of
+          a previously piped message. Empty payload → drop
+          (``echo_marker_empty``); real payload → marker stripped, flows on.
+        - ``drop_empty_from``: a pure-ack turn (empty text, no attachments)
+          from the declared service → drop (``echo_ack_dropped``). Media-only
+          messages (empty text + attachments) pass untouched.
+        - ``drop_own_sender``: a message whose raw sender id is in the
+          declared own-identity list → drop (``echo_own_sender``).
+
+        No authorization rule exists here by design (T-183 trust boundary:
+        a wrapper may only narrow its own stream; the gateway gates decide
+        what is authorized).
+        """
+        manifest = self._manifests.get(bridge)
+        rules = getattr(manifest, "inbound_rules", None) if manifest else None
+        if not rules:
+            return None, text
+        marker = rules.get("echo_marker")
+        if marker and text.strip().startswith(marker):
+            payload = text.strip()[len(marker):].strip()
+            if not payload:
+                return "echo_marker_empty", text
+            return None, payload
+        empty_from = rules.get("drop_empty_from")
+        if (
+            empty_from
+            and getattr(manifest, "service", None) == empty_from
+            and not text.strip()
+            and not data.get("attachments")
+        ):
+            return "echo_ack_dropped", text
+        own_senders = rules.get("drop_own_sender")
+        if own_senders:
+            sender = str(data.get("sender", "")).strip()
+            if sender and sender in own_senders:
+                return "echo_own_sender", text
+        return None, text
+
     async def _process_incoming(
         self, bridge: str, data: dict, filepath: Path
     ) -> Optional[dict]:
@@ -2437,48 +2551,25 @@ class BridgeAdapter(BasePlatformAdapter):
                 reason="duplicate_id",
             )
 
-        # ── A2A echo-loop guard (T-061G) ────────────────────────────────
-        # The a2a-service mirrors piped turns back into the inbox as echo
-        # copies stamped "[a2a-service echo] …" and emits pure-ack turns
-        # whose payload is empty. Dispatching either spawns a fresh agent
-        # turn; when that turn silences (NO_REPLY), the gateway's
-        # silence-rejection notice is itself mirrored back, feeding the
-        # double-echo loop observed with NovaForge on 2026-11-01. Rules:
-        #   1. marker + empty payload          → drop silently.
-        #   2. marker + real payload           → strip marker, deliver.
-        #   3. a2a-service + empty text, no
-        #      attachments                     → drop silently (ack/echo).
-        # Human bridges are untouched: silence behavior and media-only
-        # messages (empty text + attachments) keep working exactly as
-        # before. The guard must sit BEFORE the /unified handling so echo
-        # copies never enter thread bookkeeping.
-        manifest = self._manifests.get(bridge)
-        agent_service = bool(
-            manifest and getattr(manifest, "service", None) == A2A_AGENT_SERVICE
-        )
-        guard_text = text.strip()
-        if guard_text.startswith(A2A_ECHO_MARKER):
-            echo_payload = guard_text[len(A2A_ECHO_MARKER):].strip()
-            if not echo_payload:
-                logger.info(
-                    "A2A echo-loop guard: dropped marker turn with empty "
-                    "payload (bridge '%s'): %s", bridge, filepath,
-                )
-                self._unlink_inbox_file(filepath)
-                return self._write_delivery_receipt(
-                    bridge, data, filepath, delivered=False,
-                    reason="a2a_echo_marker_empty",
-                )
-            text = echo_payload
-        elif agent_service and not guard_text and not data.get("attachments"):
-            logger.info(
-                "A2A echo-loop guard: dropped empty-payload turn "
-                "(bridge '%s'): %s", bridge, filepath,
-            )
+        # ── inbound_rules echo hook (T-183): manifest-declared, drop-only ──
+        # The echo copy mechanism (T-061G, observed on NovaForge 2026-11-01)
+        # is generic now: the wrapper declares its own echo policy in the
+        # manifest. The rules can only NARROW what reaches the core (drop
+        # echo copies / ack turns / the wrapper's own echoes). There is no
+        # authorization rule and there never will be one here: grant rights
+        # stay operator-owned at the core gates. A manifest without rules
+        # behaves exactly like before. Sits BEFORE the /unified handling so
+        # dropped echoes never enter thread bookkeeping.
+        drop_reason, text = self._apply_inbound_rules(bridge, data, text)
+        if drop_reason:
             self._unlink_inbox_file(filepath)
+            logger.info(
+                "Dropped by inbound_rules (reason=%s, bridge '%s'): %s",
+                drop_reason, bridge, filepath,
+            )
             return self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
-                reason="a2a_echo_ack_dropped",
+                reason=drop_reason,
             )
 
         # /unified commands (T-058): treat as adapter command, not a normal
@@ -2523,53 +2614,6 @@ class BridgeAdapter(BasePlatformAdapter):
                 return None
             await self._handle_unified_command(bridge, data, filepath)
             return None
-
-        # a2a digest (T-061E): adaptive coalesce for A2A peer traffic,
-        # deliberately outside unified threads (`mode=a2a` — same digest
-        # machinery pattern, own state file, own flush loop). Attachments
-        # bypass the digest; /unified commands never reach it (handled
-        # above).
-        if not data.get("attachments") and bridge in self._a2a_digest_bridges():
-            peer = chat_id or sender
-            # T-182 (teknium review on PR #165859): authorize BEFORE
-            # buffering. Unauthorized senders are never buffered — the
-            # message falls through to the normal path, where the core
-            # gateway gate decides (pairing/decline/ignore). This keeps
-            # unauthorized content out of the persisted digest state while
-            # the general flow stays: inbox → auth → buffer → session.
-            sender_qualified = _qualified_user_id(bridge, sender)
-            authorized = self._is_user_allowed(bridge, sender_qualified)
-            if not authorized:
-                logger.info(
-                    "a2a digest: unauthorized sender %s on %s — skipping "
-                    "buffer (falls through to the gateway gate)", sender, bridge,
-                )
-            else:
-                act = self._a2a_note_digest(
-                    peer, sender, text, bridge=bridge, chat_type=chat_type,
-                )
-                if act == "buffer":
-                    self._unlink_inbox_file(filepath)
-                    return self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=False,
-                        reason="a2a_digest_buffered",
-                    )
-                if act and act != "pass":
-                    # Bundle: dispatch via the a2a outbox (T-061F — crash-safe,
-                    # pending cleared after hand-off). Authorization runs inside
-                    # handle_message (gateway framework), same as the direct
-                    # path. The buffered messages AND the current message are
-                    # already joined in the bundle text.
-                    await self._dispatch_a2a_bundle(
-                        peer, act, bridge=bridge, chat_type=chat_type,
-                    )
-                    self._unlink_inbox_file(filepath)
-                    return self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=True, reason=None,
-                    )
-                # act == "pass": fall through to the normal single-message path
-                # (interactive turn, deliberately instant — the post-flush
-                # cooldown gates flushes, never interactive single messages).
 
         # User authorization is handled by the Gateway framework
         # (authz_mixin._is_user_authorized), which reads BRIDGE_ALLOWED_USERS
@@ -2741,45 +2785,35 @@ class BridgeAdapter(BasePlatformAdapter):
                 # under high frequency), silent always buffers — it's a mute
                 # switch, not a load-shedder. (Distinct from `off`, which
                 # drops messages entirely.)
-                st = self._adaptive_state(unified_name)
-                now = time.time()
-                if (
-                    st["state"] == "digesting"
-                    and now >= st["digest_until"]
-                    and now >= st.get("cooldown_until", 0)  # T-080
-                ):
-                    # Flush the buffer as one bundled turn (agent reads along).
-                    buf = st["buffer"]
-                    buf.append({"ts": now, "sender": sender, "text": text})
-                    users = {m["sender"] for m in buf}
-                    lines = "\n".join(
-                        f"[{time.strftime('%H:%M', time.localtime(m['ts']))}] "
-                        f"[{m['sender']}] {m['text']}" for m in buf
+                # T-183 P2: silent mode runs on the ONE generic buffer
+                # machine (trigger="always", marker marks each flushed
+                # bundle read-only). Unauthorized traffic is never
+                # buffered (machine-wide rule, v2.0.1): it falls through
+                # to the normal path where the core gate decides.
+                sender_qualified = _qualified_user_id(bridge, sender)
+                if not self._is_user_allowed(bridge, sender_qualified):
+                    logger.info(
+                        "silent digest: unauthorized sender %s on %s — skipping "
+                        "buffer (falls through to the gateway gate)", sender, bridge,
                     )
-                    bundle_text = (
-                        f"[System: {len(buf)} messages from "
-                        f"{len(users)} users]\n{lines}"
-                    )
-                    st["buffer"] = []
-                    st["state"] = "active"
-                    st["cooldown_until"] = now + self.ADAPTIVE_COOLDOWN
-                    self._save_unified_threads()
-                    # Dispatch the bundle so the agent reads along, but mark
-                    # it as silent so the agent knows not to reply.
-                    text = bundle_text + "\n\n[Silent digest — read only, do not reply]"
                 else:
-                    # Always buffer in silent mode (mute), regardless of
-                    # frequency. Set the digest window so a flush is due.
-                    st["state"] = "digesting"
-                    st["buffer"].append({"ts": now, "sender": sender, "text": text})
-                    st["digest_until"] = now + self.ADAPTIVE_DIGEST_INTERVAL
-                    self._save_unified_threads()
-                    self._unlink_inbox_file(filepath)
-                    # Silence-guard (T-274 P5): buffered, no turn yet.
-                    return self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=False,
-                        reason="silent_buffered",
+                    st = self._adaptive_state(unified_name)
+                    act, detail = self._buffer_note(
+                        st, sender, text, self._buffer_profile_always(bridge),
+                        peer=unified_name,
                     )
+                    self._save_unified_threads()
+                    if act == "buffer":
+                        self._unlink_inbox_file(filepath)
+                        # Silence-guard (T-274 P5): buffered, no turn yet.
+                        return self._write_delivery_receipt(
+                            bridge, data, filepath, delivered=False,
+                            reason="silent_buffered",
+                        )
+                    # Flush-on-entry: the bundle (including THIS message
+                    # and the read-only marker) rides the current
+                    # message's dispatch = ONE turn.
+                    text = detail
                 # Fall through to dispatch (the agent reads the digest but
                 # is instructed not to reply).
             if mode == "protokoll":
@@ -2815,61 +2849,48 @@ class BridgeAdapter(BasePlatformAdapter):
         # messages from M users]`` header followed by the buffered lines).
         # The current message joins the bundle so the flush isn't a
         # separate turn.
+        #
+        # T-183 P2: this runs on the ONE generic buffer machine
+        # (trigger="frequency"). Unauthorized traffic is never buffered
+        # (machine-wide rule, v2.0.1): it falls through to the normal
+        # path where the gateway gate decides.
         if unified_name:
             mode = self._unified_threads[unified_name].get("mode", "participant")
             if mode == "participant":
-                st = self._adaptive_state(unified_name)
-                now = time.time()
-                if (
-                    st["state"] == "digesting"
-                    and now >= st["digest_until"]
-                    and now >= st.get("cooldown_until", 0)  # T-080
-                ):
-                    # Flush: append the current message, then dispatch the
-                    # whole buffer as one bundled turn.
-                    buf = st["buffer"]
-                    buf.append({"ts": now, "sender": sender, "text": text})
-                    users = {m["sender"] for m in buf}
-                    lines = "\n".join(
-                        f"[{time.strftime('%H:%M', time.localtime(m['ts']))}] "
-                        f"[{m['sender']}] {m['text']}" for m in buf
+                sender_qualified = _qualified_user_id(bridge, sender)
+                if not self._is_user_allowed(bridge, sender_qualified):
+                    logger.info(
+                        "adaptive digest: unauthorized sender %s on %s — skipping "
+                        "buffer (falls through to the gateway gate)", sender, bridge,
                     )
-                    bundle_text = (
-                        f"[System: {len(buf)} messages from "
-                        f"{len(users)} users]\n{lines}"
-                    )
-                    st["buffer"] = []
-                    st["state"] = "active"
-                    st["cooldown_until"] = now + self.ADAPTIVE_COOLDOWN
-                    self._save_unified_threads()
-                    # Swap the message text for the bundle and let the
-                    # normal dispatch path build the event + routing ctx.
-                    text = bundle_text
                 else:
-                    # If the thread is already ``digesting`` (flush deferred
-                    # either because the digest window hasn't elapsed OR
-                    # because a post-flush cooldown is still active — T-080),
-                    # append to the buffer and keep digesting. Otherwise let
-                    # _adaptive_note_message decide based on frequency.
-                    if st["state"] == "digesting":
-                        st["buffer"].append(
-                            {"ts": now, "sender": sender, "text": text}
+                    st = self._adaptive_state(unified_name)
+                    act, detail = self._buffer_note(
+                        st, sender, text, self._buffer_profile_frequency(bridge),
+                        peer=unified_name,
+                    )
+                    self._save_unified_threads()
+                    if act == "flush":
+                        # Flush-on-entry: the bundle (including THIS
+                        # message) rides the current dispatch = ONE turn.
+                        # Swap the message text for the bundle and let the
+                        # normal dispatch path build the event + routing ctx.
+                        text = detail
+                    elif act == "buffer":
+                        # "flip": the message opened the window (threshold
+                        # met); "wait"/"cool": the window was already open
+                        # (deferred — T-080 cooldown or unelapsed window).
+                        reason = (
+                            "adaptive_frequency_buffered"
+                            if detail == "flip"
+                            else "adaptive_digest_buffered"
                         )
-                        st["last_msg_ts"] = now
-                        st["digest_until"] = now + self.ADAPTIVE_DIGEST_INTERVAL
-                        self._save_unified_threads()
                         self._unlink_inbox_file(filepath)
                         return self._write_delivery_receipt(
                             bridge, data, filepath, delivered=False,
-                            reason="adaptive_digest_buffered",
+                            reason=reason,
                         )
-                    action = self._adaptive_note_message(unified_name, sender, text)
-                    if action == "buffer":
-                        self._unlink_inbox_file(filepath)
-                        return self._write_delivery_receipt(
-                            bridge, data, filepath, delivered=False,
-                            reason="adaptive_frequency_buffered",
-                        )
+                    # act == "dispatch": fall through to the normal path.
 
         effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
 
@@ -2912,6 +2933,14 @@ class BridgeAdapter(BasePlatformAdapter):
         # id, so ``_reply_anchor_for_event(event)`` returns it and the reply
         # map is registered under that same value.
 
+        # T-061G retained: agent-to-agent transports (service match, not the
+        # echo rules — shaping and transport semantics are separate concerns)
+        # keep reply_expected=False so intentional silence stays legitimate.
+        manifest_t = self._manifests.get(bridge)
+        agent_transport = bool(
+            manifest_t and getattr(manifest_t, "service", None) == A2A_AGENT_SERVICE
+        )
+
         event = MessageEvent(
             text=effective_text,
             message_type=msg_type,
@@ -2926,7 +2955,7 @@ class BridgeAdapter(BasePlatformAdapter):
             # replies. Without this the gateway rejects the silence marker
             # and sends an auto notice, which the a2a-service echoes back
             # (loop fuel).
-            reply_expected=False if agent_service else None,
+            reply_expected=False if agent_transport else None,
         )
 
         # Register the gateway_msg_id → {bridge, local_msg_id} mapping so
@@ -3211,65 +3240,52 @@ class BridgeAdapter(BasePlatformAdapter):
             except OSError:
                 continue
 
-    # ── Silent digest flush (T-059) ──────────────────────────────────
+    # ── Adaptive buffer flush timer (T-183 P2) ────────────────────────
 
-    async def _silent_flush_loop(self) -> None:
-        """Periodically flush silent-mode digest buffers.
+    async def _buffer_flush_loop(self) -> None:
+        """Idle flush for the adaptive buffers (T-183 P2).
 
-        The silent (mute) mode buffers every message and flushes it as one
-        bundled turn after ``digest_interval``. Without a timer, a single
-        message followed by silence would sit in the buffer forever — the
-        flush only fired on the NEXT inbound message. This loop checks every
-        ``digest_interval`` whether any silent-mode thread has a due digest
-        and flushes it. (Bug caught live 2026-08-10: silent-mode messages
-        never arrived because no timer existed.)
+        One merged task (formerly the silent flush loop, T-059, and the
+        a2a flush loop, T-061E/F — the a2a digest moved wrapper-side in
+        T-183 P3) ticking every 5 s: flushes every open silent-window
+        whose digest_until has elapsed. Cooldown defers each flush
+        (T-080 semantics). The tick is intentionally shorter than the
+        old silent loop: a due window now flushes within seconds of
+        elapsing instead of up to a full digest interval, while the
+        machine's own gating guarantees a window flushes no earlier than
+        before. Participant-mode adaptive windows (T-061) deliberately
+        stay entry-triggered (v2.0.1 semantics): their flush rides the
+        next inbound message.
         """
         while self._running:
             try:
-                await asyncio.sleep(self.ADAPTIVE_DIGEST_INTERVAL)
+                await asyncio.sleep(5.0)
                 await self._flush_due_silent_digests()
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning("Silent digest flush error: %s", e)
+                logger.warning("Adaptive buffer flush error: %s", e)
 
     async def _flush_due_silent_digests(self) -> None:
         """Flush any silent-mode thread whose digest window has elapsed."""
-        now = time.time()
         for name, thread in list(self._unified_threads.items()):
             if thread.get("mode") != "silent":
                 continue
             st = thread.get("_adaptive")
             if not st or st.get("state") != "digesting":
                 continue
-            if now < st.get("digest_until", 0):
+            # Machine timer pass (T-183 P2): flush-on-idle with the
+            # read-only marker; the silent profile resolves bridge-agnostic
+            # knobs here ("" — no manifest context on the timer side).
+            due = self._buffer_flush(st, self._buffer_profile_always(""))
+            if due is None:
                 continue
-            # T-080: defer the flush while a post-flush cooldown is still
-            # active so a burst right after a flush doesn't immediately
-            # dispatch again (the cooldown set after the last flush).
-            if now < st.get("cooldown_until", 0):
-                continue
-            buf = st.get("buffer", [])
-            if not buf:
-                st["state"] = "active"
-                self._save_unified_threads()
-                continue
-            users = {m["sender"] for m in buf}
-            lines = "\n".join(
-                f"[{time.strftime('%H:%M', time.localtime(m['ts']))}] "
-                f"[{m['sender']}] {m['text']}" for m in buf
-            )
-            bundle_text = (
-                f"[System: {len(buf)} messages from {len(users)} users]\n{lines}"
-                f"\n\n[Silent digest — read only, do not reply]"
-            )
-            st["buffer"] = []
-            st["state"] = "active"
-            st["cooldown_until"] = now + self.ADAPTIVE_COOLDOWN
             self._save_unified_threads()
+            if not due:
+                continue
             # Dispatch the digest to the shared session so the agent reads
             # along. Build a MessageEvent from the thread's first member.
-            await self._dispatch_silent_digest(name, bundle_text)
+            await self._dispatch_silent_digest(name, due)
 
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> None:
         """Dispatch a silent digest as a MessageEvent on the shared session."""
@@ -3297,112 +3313,6 @@ class BridgeAdapter(BasePlatformAdapter):
             raw_message={},
         )
         await self.handle_message(event)
-
-    async def _a2a_flush_loop(self) -> None:
-        """Idle flush for a2a digests (T-061E): tick every 5 s and flush
-        any open window whose digest_until has elapsed (flush-at-idle)."""
-        while self._running:
-            try:
-                await asyncio.sleep(5.0)
-                await self._flush_a2a_digests()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.warning("a2a digest flush error: %s", e)
-
-    async def _flush_a2a_digests(self) -> None:
-        """Timer side of the a2a digest (T-061F): recover undelivered
-        bundles, then flush idle windows; both defer during a post-flush
-        cooldown (T-080 semantics)."""
-        for entry in list(self._a2a_pending_entries()):
-            await self._dispatch_a2a_bundle(
-                entry["peer"], entry["text"],
-                bridge=entry.get("bridge", "") or self._a2a_state_bridge(entry["peer"]),
-                chat_type=entry.get("chat_type", "direct"),
-            )
-        if self._a2a_digest_states is None:
-            self._load_a2a_digest_states()
-        now = time.time()
-        for peer, st in list(self._a2a_digest_states.items()):
-            if not isinstance(st, dict) or st.get("state") != "digesting":
-                continue
-            if now < st.get("cooldown_until", 0):
-                continue
-            if now < st.get("digest_until", 0):
-                continue
-            if not st.get("buffer"):
-                st["state"] = "active"
-                self._save_a2a_digest_states()
-                continue
-            bundle = self._a2a_flush(peer, st)
-            await self._dispatch_a2a_bundle(
-                peer, bundle, bridge=st.get("bridge", ""),
-                chat_type=st.get("chat_type", "direct"),
-            )
-
-    def _a2a_state_bridge(self, peer: str) -> str:
-        """Best-effort bridge provenance for an existing digest state (T-182)."""
-        st = (self._a2a_digest_states or {}).get(peer)
-        return st.get("bridge", "") if isinstance(st, dict) else ""
-
-    async def _dispatch_a2a_bundle(
-        self, peer: str, bundle_text: str,
-        bridge: str = "", chat_type: str = "direct",
-    ) -> None:
-        """Dispatch a flushed a2a bundle to the peer's DM session (T-061F).
-
-        authorization runs inside handle_message (gateway framework), same
-        as the direct path. The matching pending-outbox entry is cleared
-        after the hand-off.
-
-        T-182 (teknium review on PR #165859): the source is built from the
-        REAL bridge — ``<bridge>~<target>`` with the original chat_type —
-        not the hardcoded ``a2a~`` prefix. The bridge name rides in the
-        digest state (stamped on first message) and in the pending entry.
-        Without recorded provenance (pre-2.0.1 states), the legacy
-        ``a2a~`` fallback applies.
-        """
-        if not bridge:
-            bridge = self._a2a_state_bridge(peer)
-        if bridge:
-            routable = f"{bridge}~{peer}"
-        else:
-            # Legacy fallback for states created before the provenance
-            # stamping existed.
-            routable = peer if "~" in peer else f"a2a~{peer}"
-        source = SessionSource(
-            platform=Platform("bridge-adapter"),
-            chat_id=routable,
-            chat_name=peer,
-            chat_type=chat_type or "direct",
-            user_id=routable,
-            user_name=peer,
-        )
-        event = MessageEvent(
-            text=bundle_text,
-            message_type=MessageType.TEXT,
-            source=source,
-            raw_message={},
-            # T-061G: the bundle is an agent-to-agent turn — silence stays
-            # legitimate.
-            reply_expected=False,
-        )
-        await self.handle_message(event)
-        # hand-off accepted — clear the matching pending entry, newest-first
-        entries = self._a2a_pending_entries()
-        for i in range(len(entries) - 1, -1, -1):
-            entry = entries[i]
-            if entry.get("peer") == peer and entry.get("text") == bundle_text:
-                del entries[i]
-                break
-        self._a2a_pending = entries
-        if entries:
-            self._save_a2a_pending()
-        else:
-            try:
-                self._a2a_pending_path().unlink(missing_ok=True)
-            except OSError:
-                pass
 
     # ── Cleanup ─────────────────────────────────────────────────────
 

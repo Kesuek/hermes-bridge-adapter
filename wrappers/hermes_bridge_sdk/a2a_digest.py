@@ -1,0 +1,464 @@
+"""A2A digest engine — adaptive coalesce on the wrapper side (T-183 P3).
+
+Since T-183 P3 the a2a digest lives in the WRAPPER, not the adapter core:
+requests are coalesced BEFORE the inbox write, so the core receives only
+single-message or bundle files and has no a2a digest code paths of its own
+(``A2A_DIGEST_BRIDGES`` env and the ``a2a_*`` knob family are gone).
+
+State machine (v2.0.1 semantics, defaults 20/25/8):
+
+  trigger  "series" — the first message of a quiet channel dispatches
+                     immediately; a message arriving <= ``serie_gap`` after
+                     the previous inbound opens the digest window.
+  window   once open, buffered messages flush as ONE bundled turn when the
+           window elapses (``digest_window``, fixed — not sliding).
+  burst    flush immediately when ``burst_cap`` messages are buffered.
+  cooldown post-flush cooldown defers the NEXT flush only (T-080); never
+           the interactive single message.
+
+The bundle is written as ONE ordinary inbox JSON file, so the core needs no
+a2a knowledge at all: the deterministic bundle id (``a2a_digest_<sha256>``
+over peer + rendered text) makes a crash-race re-write collapse into the
+same file, and the core's T-100 wrapper-id dedupe suppresses a bundle that
+was already consumed (at-least-once delivery with idempotent ids).
+
+State file (SDK pattern, T-090/T-094): ``<bridge_dir>/state/
+a2a_digest_states.json`` — atomic ``write_private`` (tmp + os.replace,
+0600), tolerant load (a corrupt file starts fresh, never crashes). The
+state carries BOTH timestamp keys (``last_msg_ts`` + ``last_inbound_ts``,
+mirrored — the versionless schema extension the core machine established in
+T-183 P2) plus a bounded ``_recent_ids`` ring so an ack-retry of a request
+whose message was already dispatched or buffered stays idempotent (T-100
+stable request ids).
+
+Strict mode (v2.0.1 rule "unauthorized traffic is never buffered" — the
+core machine's rule, which the wrapper-side digest must keep): set
+``A2A_DIGEST_ALLOWLIST`` to a csv of node ids and ONLY those peers are
+coalesced; every other peer passes through one-by-one (no digest state,
+no bundling) and the core gate decides per file. Unset = coalesce every
+peer (opt-in = running the wrapper; the core gate + pairing flow still
+decide per delivered file — an unauthorized sender never gets a turn,
+only its flush may arrive as one bundled file that the gate rejects).
+
+Legacy migration: if the state file does not exist yet but the pre-P3
+core's ``<bridge_dir>/a2a_digest_states.json`` does, its in-flight buffers
+are adopted per-peer (read-only — the legacy file is left untouched). The
+pre-P3 core's crash-safe outbox ``a2a_pending_bundles.json`` is recovered by
+:meth:`A2aDigest.take_legacy_pending` (file renamed ``*.recovered`` on take,
+entries returned for the wrapper to re-write as bundle inbox files —
+at-least-once, deterministic ids).
+"""
+
+import hashlib
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from typing import Optional
+
+from .files import load_last_seen, write_inbox_private, write_private
+
+logger = logging.getLogger("hermes_bridge_sdk.a2a_digest")
+
+# v2.0.1 a2a digest defaults (formerly the core's class constants
+# A2A_SERIE_GAP / A2A_DIGEST_WINDOW / A2A_BURST_CAP + ADAPTIVE_COOLDOWN):
+# overridable per deployment via the wrapper's A2A_* environment variables.
+DIGEST_SERIE_GAP = 20.0    # s — series detection
+DIGEST_WINDOW = 25.0       # s — window lifetime once open, then flush
+DIGEST_BURST_CAP = 8       # messages — flush regardless when reached
+DIGEST_COOLDOWN = 10.0     # s — post-flush cooldown (never gates singles)
+
+# v2.0.1 rule "unauthorized traffic is never buffered", wrapper-side:
+# the wrapper has no core-allowlist access, so a deployment that needs the
+# strict form enforces it here — only the listed peers (csv of node ids)
+# are ever coalesced; everyone else passes through one-by-one and the core
+# gate decides per file. Unset = coalesce every peer (opt-in = the wrapper
+# runs; the core gate + pairing flow still decide per delivered file —
+# never a turn for unauthorized traffic, only a delayed, bundled one).
+ALLOWLIST_ENV = "A2A_DIGEST_ALLOWLIST"
+
+STATE_FILE_NAME = "a2a_digest_states.json"
+STATE_DIR_NAME = "state"
+LEGACY_CORE_STATE_FILE_NAME = "a2a_digest_states.json"
+LEGACY_CORE_PENDING_FILE_NAME = "a2a_pending_bundles.json"
+
+RECENT_IDS_LIMIT = 256  # bounded idempotency ring (T-100-style)
+
+_HEADER = "[a2a digest: {n} messages from {peer}]"
+
+
+def _env_float(name: str, default: float) -> float:
+    """One digest knob: the ``A2A_<NAME>`` env if set and numeric, else default."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logger.warning("Bad %s=%r — using default %s", name, raw, default)
+        return default
+
+
+def _fresh_peer_state() -> dict:
+    """The initial per-peer digest state (same shape the core machine used)."""
+    return {
+        "state": "active",
+        "buffer": [],
+        "last_msg_ts": 0.0,
+        "last_inbound_ts": 0.0,
+        "digest_until": 0.0,
+        "cooldown_until": 0.0,
+    }
+
+
+def _render_bundle_text(buffer: list, peer: str) -> str:
+    """One-turn bundle text — byte-identical to the core machine's render
+    (``[a2a digest: N messages from PEER]`` header + ``[HH:MM] [sender]
+    text`` lines). Deterministic per buffer content, so the bundle id below
+    is stable across crash-race re-renders."""
+    lines = "\n".join(
+        f"[{time.strftime('%H:%M', time.localtime(m['ts']))}] "
+        f"[{m['sender']}] {m['text']}" for m in buffer
+    )
+    return f"{_HEADER.format(n=len(buffer), peer=peer)}\n{lines}"
+
+
+def _bundle_id(peer: str, text: str) -> str:
+    """Deterministic bundle id: hash over peer + rendered text (stable for
+    the same buffered series, so a crash-race rewrite produces the SAME
+    file name and the core's T-100 id dedupe collapses any redelivery)."""
+    digest = hashlib.sha256(f"{peer}|{text}".encode("utf-8")).hexdigest()
+    return f"a2a_digest_{digest[:12]}"
+
+
+class A2aDigest:
+    """Wrapper-side a2a digest (T-183 P3): coalesce requests before the
+    inbox write; the core receives only single-or-bundle files."""
+
+    def __init__(self, bridge_dir: Optional[Path] = None, bridge: str = "a2a"):
+        self._bridge = bridge
+        self._bridge_dir = Path(bridge_dir) if bridge_dir else None
+        self._states: Optional[dict] = None
+        self._state_path: Optional[Path] = None
+        if self._bridge_dir is not None:
+            self._state_path = self._state_file()
+
+    # ── knobs ────────────────────────────────────────────────────────
+
+    @property
+    def serie_gap(self) -> float:
+        return _env_float("A2A_SERIE_GAP", DIGEST_SERIE_GAP)
+
+    @property
+    def digest_window(self) -> float:
+        return _env_float("A2A_DIGEST_WINDOW", DIGEST_WINDOW)
+
+    @property
+    def burst_cap(self) -> int:
+        return max(0, int(_env_float("A2A_BURST_CAP", DIGEST_BURST_CAP)))
+
+    @property
+    def cooldown(self) -> float:
+        return _env_float("A2A_COOLDOWN", DIGEST_COOLDOWN)
+
+    @property
+    def allowlist(self) -> frozenset:
+        """Optional strict-mode peer list: only these peers are coalesced
+        (unauthorized traffic passes through one-by-one — never buffered)."""
+        raw = (os.getenv(ALLOWLIST_ENV) or "").strip()
+        if not raw:
+            return frozenset()
+        return frozenset(p.strip() for p in raw.split(",") if p.strip())
+
+    # ── state file (SDK pattern: atomic write, tolerant load) ────────
+
+    def _state_file(self) -> Path:
+        return (self._bridge_dir or Path()) / STATE_DIR_NAME / STATE_FILE_NAME
+
+    def _load(self) -> dict:
+        """Load the digest state; recover per the SDK state pattern.
+
+        Tolerant: a missing/unreadable file yields ``{}``. On first load
+        with only a legacy pre-P3 core state file present, adopt its
+        per-peer entries (in-flight buffers survive the hand-over; the
+        legacy file itself is left untouched — read-only adoption).
+        """
+        data: dict = {}
+        legacy_adopted = False
+        if self._state_path is not None:
+            data = load_last_seen(self._state_path)
+            if not isinstance(data, dict) or not data:
+                legacy_adopted = True  # no own state yet → try the legacy file
+        if legacy_adopted and self._bridge_dir is not None:
+            legacy = load_last_seen(
+                self._bridge_dir / LEGACY_CORE_STATE_FILE_NAME
+            )
+            if isinstance(legacy, dict) and legacy:
+                logger.info(
+                    "a2a digest: adopted legacy core state file %s (%d peer(s))",
+                    self._bridge_dir / LEGACY_CORE_STATE_FILE_NAME, len(legacy),
+                )
+                data = self._normalize_legacy_states(legacy)
+        if not isinstance(data, dict):
+            data = {}
+        return data
+
+    @staticmethod
+    def _normalize_legacy_states(legacy: dict) -> dict:
+        """Adopt pre-P3 core state entries: mirror the timestamp keys, fill
+        missing machine fields, keep unknown keys (harmless provenance)."""
+        out: dict = {}
+        for peer, st in legacy.items():
+            if peer.startswith("_") or not isinstance(st, dict):
+                continue
+            merged = _fresh_peer_state()
+            merged.update(st)
+            merged["last_msg_ts"] = float(
+                st.get("last_msg_ts", st.get("last_inbound_ts", 0.0)) or 0.0
+            )
+            merged["last_inbound_ts"] = float(
+                st.get("last_inbound_ts", 0.0) or 0.0
+            )
+            merged.setdefault("buffer", [])
+            out[peer] = merged
+        return out
+
+    def _save(self) -> None:
+        if self._state_path is None:
+            return
+        states = self._all_states()
+        payload = dict(states)
+        # the idempotency ring persists WITH the state (retry protection
+        # must survive a restart, not only a tick)
+        payload["_recent_ids"] = list(self._recent_ids)
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            write_private(
+                self._state_path,
+                json.dumps(payload, ensure_ascii=False, indent=2),
+            )
+        except OSError as e:
+            logger.warning("a2a digest: state save failed: %s", e)
+
+    def _all_states(self) -> dict:
+        if self._states is None:
+            self._states = self._load()
+            self._recent_ids = list(self._states.pop("_recent_ids", []) or [])
+        return self._states
+
+    def _recent(self) -> list:
+        self._all_states()  # ensures _recent_ids is initialized
+        return self._recent_ids
+
+    # ── the decision machine (mirrors the core's series profile) ─────
+
+    def state(self, peer: str) -> dict:
+        """Read-copy of one peer's digest state (auto-initialized)."""
+        states = self._all_states()
+        st = states.get(peer)
+        if not isinstance(st, dict):
+            st = _fresh_peer_state()
+            states[peer] = st
+        return st
+
+    def note(self, peer: str, sender: str, text: str, msg_id: str = "") -> str:
+        """One inbound request against the digest machine.
+
+        Returns ``"dispatch"`` (quiet-channel message — the wrapper writes
+        the single inbox file), ``"buffer"`` (swallowed into the open
+        window — NO inbox write, the request is acked) or ``"flush"`` (the
+        bundle — including THIS message — was already written to the
+        inbox as ONE file by this engine).
+
+        Idempotent per ``msg_id`` (T-100): an ack-retry of an already
+        dispatched or buffered request re-evaluates WITHOUT appending.
+        """
+        # Strict mode: peers outside the optional allowlist are never
+        # coalesced — their messages pass through one-by-one and the core
+        # gate decides per file ("unauthorized is never buffered", v2.0.1).
+        # Checked BEFORE the peer's state materializes: an unlisted peer
+        # leaves NO entry in the digest state at all.
+        allow = self.allowlist
+        if allow and peer.strip() not in allow:
+            return "dispatch"
+        st = self.state(peer)
+        now = time.time()
+        prev_ts = float(st.get("last_inbound_ts", 0.0) or 0.0)
+        entry = {"ts": now, "sender": sender, "text": text, "id": msg_id}
+        buffer = st.setdefault("buffer", [])
+        recent = self._recent()
+
+        # T-100: a stable request id seen before must never double-count.
+        if msg_id and (msg_id in recent or any(e.get("id") == msg_id for e in buffer)):
+            if st.get("state") == "digesting":
+                self._maybe_flush_entry(peer, st, now)
+                return "buffer"
+            return "dispatch"
+
+        st["last_msg_ts"] = now
+        st["last_inbound_ts"] = now
+        if st.get("state") != "digesting":
+            open_window = (now - prev_ts) <= self.serie_gap
+            if open_window:
+                st["state"] = "digesting"
+                buffer.append(entry)
+                st["digest_until"] = now + self.digest_window
+                self._remember(msg_id, recent)
+                self._save()
+                return "buffer"
+            st["state"] = "active"
+            self._remember(msg_id, recent)
+            self._save()
+            return "dispatch"
+        # digesting: window/burst decide the flush; cooldown defers it.
+        buffer.append(entry)
+        self._remember(msg_id, recent)
+        flushed = self._maybe_flush_entry(peer, st, now)
+        return "flush" if flushed else "buffer"
+
+    def _remember(self, msg_id: str, recent: list) -> None:
+        """Record a processed message id in the bounded idempotency ring."""
+        if msg_id:
+            recent.append(msg_id)
+            del recent[:-RECENT_IDS_LIMIT]
+
+    def _maybe_flush_entry(self, peer: str, st: dict, now: float) -> bool:
+        """Flush-on-entry evaluation for an open window (cooldown defers).
+        Returns True when a bundle file was written."""
+        buffer = st.get("buffer") or []
+        cooldown_ok = now >= float(st.get("cooldown_until", 0.0) or 0.0)
+        window_due = now >= float(st.get("digest_until", 0.0) or 0.0)
+        burst = self.burst_cap
+        burst_due = bool(burst) and len(buffer) >= burst
+        if cooldown_ok and (window_due or burst_due) and buffer:
+            self._flush_peer(peer, st, now, len(buffer))
+            return True
+        self._save()
+        return False
+
+    def _flush_peer(self, peer: str, st: dict, now: float, n: int) -> str:
+        """Render the buffer, write the bundle inbox file FIRST (crash-safe:
+        the state reset is persisted only after the file exists), then
+        reset state + cooldown. Returns the bundle text."""
+        buffer = st.get("buffer") or []
+        text = _render_bundle_text(buffer, peer)
+        self._write_bundle_file(peer, text, n)
+        st["buffer"] = []
+        st["state"] = "active"
+        st["cooldown_until"] = now + self.cooldown
+        self._save()
+        return text
+
+    def _write_bundle_file(
+        self, peer: str, text: str, n: int,
+        *, msg_id: Optional[str] = None, extra_meta: Optional[dict] = None,
+    ) -> Path:
+        """Write the bundle as ONE ordinary inbox JSON (the core receives it
+        on the generic path; the a2a-service manifest shaping keeps T-061G
+        reply_expected=False for the whole bridge). The deterministic
+        bundle id doubles as the ``metadata.dedupe_key`` (T-274): the core
+        records it at ingest and drops a redelivered copy as
+        ``dedupe_key_seen`` — at-least-once without duplicate turns."""
+        msg_id = msg_id or _bundle_id(peer, text)
+        msg = {
+            "id": msg_id,
+            "type": "message",
+            "sender": peer,
+            "text": text,
+            "chat": {"id": peer, "type": "direct", "name": peer},
+            "attachments": [],
+            "reply_to": None,
+            "metadata": {
+                "a2a_digest": True, "a2a_digest_count": n,
+                "dedupe_key": msg_id,
+            },
+        }
+        if extra_meta:
+            msg["metadata"].update(extra_meta)
+        inbox_dir = (self._bridge_dir or Path()) / "inbox" / self._bridge
+        path = write_inbox_private(self._bridge, msg, inbox_dir=inbox_dir)
+        logger.info("a2a digest: bundle %s written (%d msgs) for peer %s",
+                    path.name, n, peer)
+        return path
+
+    def write_legacy_bundle(self, entry: dict) -> Optional[Path]:
+        """Re-write one recovered legacy pending-bundle entry (pre-P3 core
+        crash-safe outbox) as a bundle inbox file. The id derives from the
+        entry id (or the bundle text when id-less) so a re-delivery of an
+        already-dispatched bundle collides with the core's ledger/dedupe —
+        at-least-once recovery without duplicate turns. Returns ``None``
+        for entries without peer or text."""
+        peer = str(entry.get("peer") or "").strip()
+        text = str(entry.get("text") or "").strip()
+        if not (peer and text):
+            return None
+        entry_id = str(entry.get("id") or "").strip()
+        msg_id = f"a2a_digest_recovered_{entry_id}" if entry_id else _bundle_id(peer, text)
+        lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
+        return self._write_bundle_file(
+            peer, text, lines or 1, msg_id=msg_id,
+            extra_meta={"a2a_digest_recovered": True},
+        )
+
+    # ── timer side ────────────────────────────────────────────────────
+
+    def flush_due(self) -> dict:
+        """Flush every open window whose deadline elapsed (cooldown defers).
+        Returns ``{peer: bundle_text}`` for the bundles written this pass."""
+        written: dict = {}
+        now = time.time()
+        states = self._all_states()
+        for peer, st in list(states.items()):
+            if peer.startswith("_") or not isinstance(st, dict):
+                continue
+            if st.get("state") != "digesting":
+                continue
+            if now < float(st.get("cooldown_until", 0.0) or 0.0):
+                continue
+            if now < float(st.get("digest_until", 0.0) or 0.0):
+                continue
+            if not st.get("buffer"):
+                st["state"] = "active"
+                self._save()
+                continue
+            written[peer] = self._flush_peer(peer, st, now, len(st["buffer"]))
+        return written
+
+    # ── legacy pending-bundles recovery (pre-P3 core crash outbox) ───
+
+    def take_legacy_pending(self) -> list:
+        """Recover undelivered bundles from the pre-P3 core's pending
+        outbox (``a2a_pending_bundles.json``). The file is renamed
+        ``*.recovered`` on take (the pre-P3 core only reads it at connect,
+        so a rename during the deploy window hands recovery to THIS
+        engine); entries are returned for the wrapper to re-write as
+        bundle inbox files with stable ids (at-least-once)."""
+        if self._bridge_dir is None:
+            return []
+        legacy = self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME
+        try:
+            raw = legacy.read_text("utf-8")
+        except OSError:
+            return []
+        bundles: list = []
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
+                bundles = parsed["bundles"]
+            elif isinstance(parsed, list):
+                bundles = parsed
+        except (json.JSONDecodeError, ValueError) as e:
+            logger.warning(
+                "a2a digest: legacy pending bundles unreadable (%s) — skipped", e
+            )
+        try:
+            legacy.rename(legacy.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered"))
+        except OSError as e:
+            logger.warning("a2a digest: legacy pending rename failed: %s", e)
+        if bundles:
+            logger.info(
+                "a2a digest: recovered %d legacy pending bundle(s) for re-write",
+                len(bundles),
+            )
+        return bundles

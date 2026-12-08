@@ -152,12 +152,14 @@ Every inbound *message* path produces a deliver receipt — returned by `_proces
 | `mode_off` | `off` mode |
 | `silent_buffered` | `silent` (mute) buffering — no turn *yet* |
 | `protokoll_collected` | Collected into an open protokoll session |
-| `a2a_digest_buffered` | Buffered into the a2a digest window (T-061E) |
-| `a2a_echo_marker_empty` | `[a2a-service echo]` copy with empty payload (T-061G echo-loop guard) |
-| `a2a_echo_ack_dropped` | a2a-service empty ack/echo turn (T-061G echo-loop guard) |
+| `echo_marker_empty` | `[<manifest echo_marker>]` copy with empty payload (generic `inbound_rules` echo-loop guard, T-061G shape) |
+| `echo_ack_dropped` | echo-service empty ack/echo turn (generic `inbound_rules`, T-061G shape) |
+| `echo_own_sender` | raw sender id is in the manifest's `drop_own_sender` list (the wrapper's own echo identity) |
 | `adaptive_digest_buffered` | Participant-mode adaptive window still open |
 | `adaptive_frequency_buffered` | Adaptive frequency threshold hit (T-061) |
 | `group_no_mention` | Non-direct chat without a mention |
+
+(There is no `a2a_digest_buffered` reason anymore: since T-183 P3 the a2a digest runs in the a2a wrapper and coalesces BEFORE the inbox write — the core receives only single-message or bundle files and always receipts their generic outcome.)
 
 Reactions and `/unified` commands produce no receipt (`_process_incoming` returns `None` — they have their own ack semantics). The receipt reflects the **agent side only**: a mode-gate drop still relays the copy to the other humans (T-063), and a `silent_buffered` message later lands inside the flushed digest bundle (that bundle turn receipts as `true`).
 
@@ -203,7 +205,7 @@ idle → active → digesting
 
 State + buffer persist in `unified_threads.json` (the `_adaptive` block), so a gateway restart doesn't lose the in-flight digest window. Adaptive only applies in **`participant`** mode. `silent` reuses the same buffer but always collects (mute switch), not just under high frequency.
 
-The thresholds and intervals are class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`).
+Since T-183 P2 the unified adaptive window and the silent buffer run on ONE generic buffer machine (`_buffer_note`/`_buffer_flush`; since T-183 P3 also serving only these two regimes in the core — the a2a digest moved into the a2a wrapper's own engine, `hermes_bridge_sdk/a2a_digest.py`, which coalesces requests before the inbox write and is covered by its own test file). The defaults stay the class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`); each knob can also be overridden per bridge with the v2.0.1 resolution pattern — bridge config `bridge_<name>_buffer_<knob>` / `buffer_<knob>` → env `BRIDGE_BUFFER_<KNOB>` → default (knobs: `window_30`, `window_60`, `threshold_30`, `threshold_60`, `digest_window`, `burst_cap` — `0` = off, v2.0.1 unified semantics — and `cooldown`). The machine writes both timestamp keys (`last_msg_ts` and `last_inbound_ts`) into the state, so pre-machine states keep working and states round-trip across versions (versionless schema extension). In a unified thread an **a2a member's mirrored messages keep working exactly as before** — the digest lives only on the wrapper-side request path, not on unified relay traffic.
 
 ## Reply-to chains across bridges
 
