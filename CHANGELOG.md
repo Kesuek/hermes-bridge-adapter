@@ -5,6 +5,38 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-08
+
+### Fixed
+- **Exact allowlist matching in the plugin gates** (`/unified`): the
+  plugin-internal authorization now compares the bridge-qualified sender
+  id (`<bridge>~<sender>`) with the same semantics as the core gateway
+  gate — a qualified entry authorizes only its own bridge; only a bare
+  entry keeps the legacy cross-bridge tolerance. (Review on the plugin
+  catalog admission, PR NousResearch/hermes-agent#165859.)
+- **a2a digest: authorize before buffering.** An unauthorized sender's
+  message no longer enters the persisted digest state; it falls through
+  to the normal path where the gateway gate decides (pairing/decline).
+  The general inbound flow is now: inbox → auth → adaptive buffer →
+  session.
+- **a2a digest bundles carry real bridge provenance:** the dispatched
+  `SessionSource` is built from the actual bridge
+  (`<bridge>~<target>`, original chat type) instead of the hardcoded
+  `a2a~` prefix. Bridge provenance rides in the digest state and in the
+  crash-safe pending entries; pre-existing states fall back to the old
+  prefix.
+
+### Added
+- **a2a digest parameters are configurable per bridge:** `a2a_serie_gap`,
+  `a2a_digest_window`, `a2a_burst_cap` — via bridge config
+  (`bridge_<name>_a2a_*`) or env (`BRIDGE_A2A_SERIE_GAP`,
+  `BRIDGE_A2A_DIGEST_WINDOW`, `BRIDGE_A2A_BURST_CAP`); defaults unchanged
+  (20 s / 25 s / 8).
+
+### Docs
+- README: new "Allowlist & authorization" section — qualified identity
+  semantics and the pre-2.0 → 2.0 allowlist migration.
+
 ## [2.0.0] - 2026-12-08
 
 ### Changed

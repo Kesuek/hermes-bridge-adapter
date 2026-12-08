@@ -1,12 +1,13 @@
-"""T-180: bridge-qualified allowlist identities (``<bridge>~<sender>``).
+"""T-180/T-182: bridge-qualified allowlist identities (``<bridge>~<sender>``).
 
-Before T-180 every inbound ``SessionSource`` carried the bare sender id
-(``sender@example.com``) while ``chat_id`` was already bridge-qualified
-(``mail~sender@example.com``). The gateway allowlist matcher compares ``user_id``
-only, so prefixed allowlist entries (``mail~sender@example.com``,
-``imsg~user@example.com``) could never match and per-bridge
-authorization was impossible. These tests pin the qualified sender id and the
-tolerant entry matching used during migration.
+T-180 introduced the qualified sender id on every inbound ``SessionSource``
+(``user_id = <bridge>~<sender>``) so per-bridge authorization became possible.
+
+T-182 (teknium review on PR #165859) aligned the plugin matcher with the
+core gateway gate (``authz_mixin._principal_matches_allowlist``): a
+QUALIFIED entry authorizes only the identical qualified id on that
+bridge; only a BARE entry keeps the legacy tolerance and matches its
+sender on any bridge. Callers pass ``_qualified_user_id(bridge, sender)``.
 """
 
 import sys
@@ -40,21 +41,32 @@ def test_qualified_user_id_handles_empty():
     assert _qualified_user_id("mail", "") == ""
 
 
-# --- BridgeConfig.is_user_allowed: qualified <-> bare tolerance --------------
+# --- BridgeConfig.is_user_allowed: exact-qualified (T-182) ------------------
 
-def test_qualified_entry_matches_qualified_id():
+def test_qualified_entry_matches_identical_qualified_id():
     assert _bridge("mail~sender@example.com").is_user_allowed("mail~sender@example.com")
 
 
-def test_qualified_entry_matches_bare_id():
-    # Migration tolerance: a qualified entry still authorizes the bare sender
-    # (e.g. the /unified command gate passes the raw sender).
-    assert _bridge("mail~sender@example.com").is_user_allowed("sender@example.com")
+def test_qualified_entry_does_NOT_match_bare_id():
+    # T-182: a qualified entry binds its sender to its own bridge; callers
+    # must pass the qualified form (the /unified gate does).
+    assert not _bridge("mail~sender@example.com").is_user_allowed("sender@example.com")
+
+
+def test_qualified_entry_is_bridge_scoped():
+    # A qualified entry on another bridge must NOT authorize this bridge's
+    # sender (the cross-bridge leak the review flagged).
+    assert not _bridge("imsg~sender@example.com").is_user_allowed("mail~sender@example.com")
 
 
 def test_bare_entry_matches_qualified_id():
-    # Old lists (pre-T-180) keep working after the sender id got qualified.
+    # Legacy tolerance: pre-T-180 bare lists keep working — a bare entry
+    # matches its sender on ANY bridge.
     assert _bridge("sender@example.com").is_user_allowed("mail~sender@example.com")
+
+
+def test_bare_entry_matches_bare_sender():
+    assert _bridge("sender@example.com").is_user_allowed("sender@example.com")
 
 
 def test_per_bridge_entries_coexist():
@@ -77,3 +89,7 @@ def test_allow_all_still_wins():
 
 def test_empty_allowlist_denies():
     assert not _bridge("").is_user_allowed("mail~sender@example.com")
+
+
+def test_empty_candidate_denied():
+    assert not _bridge("mail~sender@example.com").is_user_allowed("")

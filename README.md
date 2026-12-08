@@ -151,6 +151,40 @@ capabilities: [text]
 - **Routing fallback (T-053)** — `send()` validates the target; unroutable targets (unknown bridge / wrong format) return a clear `SendResult` error instead of silently misrouting
 - **Unified Threads (T-058–T-068) — the differentiator.** Because every bridge is wired to the adapter through the same JSON-file contract, multiple bridges can share a **single agent session** — one conversation across iMessage, Talk, and any other wrapper. Native gateway adapters are isolated from each other; the Bridge Adapter turns them into one thread. `/unified` commands (with `/u` alias shortcuts), 5 participant modes, cross-bridge reply chains, adaptive bundling, member dedup, **message relay** that mirrors every inbound message to the other member bridges so all humans see the full conversation, plus **active-thread switching**, **one-shot send** (T-064), **identity-claim challenge-response** to authorize a user-mapping across bridges (T-065), **unified handles** (T-066) that decouple the on-thread identity from the raw bridge identity (`unified~<username>`, agent handle from config), and **exit** (T-067/T-068) to pause a member chat back into the normal per-bridge DM. **→ [Full docs: `UNIFIED_THREADS.md`](UNIFIED_THREADS.md)**
 
+## Allowlist & authorization
+
+Every inbound sender carries a **bridge-qualified identity**:
+``user_id = <bridge>~<sender>`` (e.g. ``mail~sender@example.com``). The
+gateway allowlist (`BRIDGE_ALLOWED_USERS`) matches **exactly** against
+that qualified id — a qualified entry authorizes only its own bridge.
+
+- **Qualified entry** (`mail~sender@example.com`) → matches only
+  `mail~sender@example.com` on the mail bridge.
+- **Bare entry** (`sender@example.com`) → legacy tolerance: matches its
+  sender on **any** bridge. Bare entries are still matched by the
+  plugin-internal gates (e.g. `/unified`); the core gateway gate is
+  exact, so plan to migrate them.
+
+**Migration from pre-2.0 lists:** rewrite every `BRIDGE_ALLOWED_USERS`
+entry as `<bridge>~<id>` (one per bridge you want to authorize) and
+re-approve paired users if needed — bare entries authorize nobody at the
+gateway gate after 2.0.
+
+**a2a digest tuning** (per bridge, precedence: bridge config
+`bridge_<name>_a2a_*` → env → default):
+
+| Parameter | Env | Default | Meaning |
+|-----------|-----|---------|---------|
+| `a2a_serie_gap` | `BRIDGE_A2A_SERIE_GAP` | `20` | seconds — gap under which messages count as a series (opens the digest window) |
+| `a2a_digest_window` | `BRIDGE_A2A_DIGEST_WINDOW` | `25` | seconds — window lifetime once open, then flush |
+| `a2a_burst_cap` | `BRIDGE_A2A_BURST_CAP` | `8` | messages — flush immediately when reached |
+
+Authorization happens **before** buffering: an unauthorized sender's
+message never enters the digest state — it falls through to the normal
+path, where the gateway gate decides (pairing / decline / ignore). Digest
+bundles dispatch with the **real** bridge provenance
+(`<bridge>~<target>`, original chat type), not a synthetic prefix.
+
 ## Installation
 
 1. Install the plugin:

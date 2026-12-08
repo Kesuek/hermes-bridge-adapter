@@ -365,3 +365,143 @@ def test_human_bridge_turns_keep_reply_expected_none(tmp_path):
     asyncio.run(run())
     event = a.handle_message.await_args[0][0]
     assert event.reply_expected is None
+
+
+# ── T-182: auth BEFORE buffering + real-bridge bundle source ──────────
+
+
+def _a2a_adapter(tmp_path: Path, allowed: str = "") -> BridgeAdapter:
+    """BridgeAdapter with bridge_dir + a2a in the digest set."""
+    from gateway.config import PlatformConfig
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(exist_ok=True)
+    extra = {"bridge_dir": str(bridge_dir), "allowed_users": allowed}
+    cfg = PlatformConfig(enabled=True, extra=extra)
+    return BridgeAdapter(cfg)
+
+
+def test_bridge_provenance_stamped_in_state(tmp_path):
+    """T-182: the digest state records the real bridge + chat_type."""
+    a = _make_adapter(tmp_path)
+    assert a._a2a_note_digest("P1", "P1", "m1", bridge="novaforge") == "pass"
+    a._a2a_note_digest("P1", "P1", "m2", bridge="novaforge")
+    st = a._a2a_digest_state("P1")
+    assert st["bridge"] == "novaforge"
+    assert st["chat_type"] == "direct"
+
+
+def test_burst_pending_entry_carries_bridge(tmp_path):
+    """T-182: the crash-safe pending entry keeps bridge provenance."""
+    a = _make_adapter(tmp_path)
+    a._a2a_note_digest("P1", "P1", "m1", bridge="novaforge")  # pass
+    text = ""
+    for i in range(2, a.A2A_BURST_CAP + 2):  # buffer reaches burst cap → flush
+        out = a._a2a_note_digest("P1", "P1", f"m{i}", bridge="novaforge")
+        text = out
+    assert text.startswith("[a2a digest:")
+    entry = a._a2a_pending_entries()[-1]
+    assert entry["bridge"] == "novaforge"
+    assert entry["chat_type"] == "direct"
+
+
+def test_bundle_source_uses_real_bridge(tmp_path):
+    """T-182 (teknium #3): bundle source = <bridge>~<peer>, original
+    chat_type — no hardcoded a2a~ prefix."""
+    a = _make_adapter(tmp_path)
+    a.handle_message = AsyncMock()
+    asyncio.run(a._dispatch_a2a_bundle(
+        "P1", "bundle", bridge="novaforge", chat_type="group",
+    ))
+    ev = a.handle_message.await_args.args[0]
+    assert ev.source.chat_id == "novaforge~P1"
+    assert ev.source.chat_type == "group"
+    assert ev.source.user_id == "novaforge~P1"
+
+
+def test_bundle_source_falls_back_to_state_provenance(tmp_path):
+    """T-182: recovery pass without explicit bridge reads the state."""
+    a = _make_adapter(tmp_path)
+    a._a2a_note_digest("P1", "P1", "m1", bridge="novaforge")
+    a.handle_message = AsyncMock()
+    asyncio.run(a._dispatch_a2a_bundle("P1", "recovered"))
+    ev = a.handle_message.await_args.args[0]
+    assert ev.source.chat_id == "novaforge~P1"
+
+
+def test_unauthorized_sender_is_not_buffered(tmp_path, monkeypatch):
+    """T-182 (teknium #3): authorize BEFORE buffering — an unauthorized
+    sender's message never enters the digest state; it falls through to
+    the normal path where the core gate decides."""
+    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "a2a")
+    a = _a2a_adapter(tmp_path, allowed="a2a~P1")
+    a.handle_message = AsyncMock()
+
+    async def run():
+        return await a._process_incoming("a2a", {
+            "sender": "P2", "text": "hi",
+            "chat": {"id": "P2", "type": "direct"},
+        }, tmp_path / "u1.json")
+
+    asyncio.run(run())
+    # not buffered...
+    state = a._a2a_digest_state("P2")
+    assert state["buffer"] == []
+    assert state["state"] == "active"
+    # ...and dispatched straight down the normal path (core gate decides)
+    assert a.handle_message.await_count == 1
+
+
+def test_authorized_sender_is_still_buffered(tmp_path, monkeypatch):
+    """T-182: the general flow stays auth → buffer for authorized senders."""
+    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "a2a")
+    a = _a2a_adapter(tmp_path, allowed="a2a~P1")
+    a.handle_message = AsyncMock()
+
+    async def send(peer, text):
+        return await a._process_incoming("a2a", {
+            "sender": peer, "text": text,
+            "chat": {"id": peer, "type": "direct"},
+        }, tmp_path / f"u_{peer}_{text}.json")
+
+    # m1: quiet channel → immediate pass-through dispatch (1 turn)
+    asyncio.run(send("P1", "hello"))
+    # m2 within the series gap → opens the digest window, buffered
+    asyncio.run(send("P1", "second"))
+    assert a.handle_message.await_count == 1
+    state = a._a2a_digest_state("P1")
+    assert state["state"] == "digesting"
+    assert state["buffer"][0]["text"] == "second"
+    assert state["bridge"] == "a2a"
+
+
+# ── T-182: a2a digest parameters configurable per bridge ─────────────
+
+
+def test_a2a_param_env_override(tmp_path, monkeypatch):
+    a = _make_adapter(tmp_path)
+    monkeypatch.setenv("BRIDGE_A2A_SERIE_GAP", "5")
+    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 5.0
+
+
+def test_a2a_param_bridge_extra_wins_over_env(tmp_path, monkeypatch):
+    from gateway.config import PlatformConfig
+
+    monkeypatch.setenv("BRIDGE_A2A_SERIE_GAP", "5")
+    cfg = PlatformConfig(enabled=True, extra={
+        "bridge_dir": str(tmp_path / "b"),
+        "bridge_a2a_a2a_serie_gap": "3",
+    })
+    a = BridgeAdapter(cfg)
+    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 3.0
+
+
+def test_a2a_param_bad_value_uses_default(tmp_path, monkeypatch):
+    a = _make_adapter(tmp_path)
+    monkeypatch.setenv("BRIDGE_A2A_BURST_CAP", "banana")
+    assert a._a2a_param("a2a", "a2a_burst_cap", 8.0) == 8.0
+
+
+def test_a2a_param_default_when_unset(tmp_path):
+    a = _make_adapter(tmp_path)
+    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 20.0

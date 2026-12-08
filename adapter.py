@@ -322,10 +322,12 @@ class BridgeConfig:
     def is_user_allowed(self, user_id: str) -> bool:
         """Check if a user is allowed on this bridge.
 
-        T-180: entries and the checked id may be bridge-qualified
-        (``mail~sender@example.com``) or bare (``sender@example.com``); both forms
-        authorize the same principal so a migration never locks anyone out.
-        The bare comparison strips the ``<bridge>~`` prefix on both sides.
+        T-182 (teknium review on PR #165859, 2026-12-08): match semantics
+        aligned with the core gateway gate (``authz_mixin._principal_matches_allowlist``)
+        — a **qualified** entry (``<bridge>~<sender>``) authorizes only the
+        identical qualified id on that bridge; a **bare** entry keeps the
+        legacy tolerance and matches its sender on any bridge. Callers pass
+        the qualified form (``_qualified_user_id(bridge, sender)``).
         """
         if self.allow_all.lower() in ("true", "1", "yes"):
             return True
@@ -333,10 +335,14 @@ class BridgeConfig:
         if not entries:
             return False
         candidate = str(user_id or "").strip()
+        if not candidate:
+            return False
         if candidate in entries:
             return True
         bare = candidate.split("~", 1)[1] if "~" in candidate else candidate
-        return any((e.split("~", 1)[1] if "~" in e else e) == bare for e in entries)
+        # Only BARE entries may match across bridges (legacy tolerance);
+        # a qualified entry binds its sender to its own bridge.
+        return any(e == bare for e in entries if "~" not in e)
 
 
 class BridgeAdapter(BasePlatformAdapter):
@@ -1948,9 +1954,42 @@ class BridgeAdapter(BasePlatformAdapter):
             "last_inbound_ts": 0.0,
             "digest_until": 0.0,
             "cooldown_until": 0.0,
+            # T-182: provenance for the bundle dispatch — the source is
+            # built from the REAL bridge (``<bridge>~<peer>``, original
+            # chat_type), not a hardcoded a2a prefix.
+            "bridge": "",
+            "chat_type": "direct",
         })
 
-    def _a2a_note_digest(self, peer: str, sender: str, text: str) -> str:
+    def _a2a_param(self, bridge: str, key: str, default: float) -> float:
+        """Resolve an a2a digest tuning parameter for one bridge (T-182).
+
+        Order: bridge config ``extra`` (``bridge_<name>_<key>`` or
+        ``<key>``), then the ``BRIDGE_<KEY>`` env, then the class default —
+        the same precedence as ``BridgeConfig._get_opt``. Lets different
+        a2a bridges run different windows without code changes.
+        """
+        bc = self._bridge_configs.get(bridge) if bridge else None
+        extra = getattr(self, "_extra", {}) or {}
+        if bc is None:
+            # Same fallback as _is_user_allowed: honor .env-style setup
+            # without a registered manifest.
+            bc = BridgeConfig(bridge or "", extra)
+        raw = bc._get_opt(
+            extra, f"bridge_{bridge}_", key, f"BRIDGE_{key.upper()}",
+            fallback=str(default),
+        )
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            logger.warning("Bad a2a param %s=%r for bridge %r — using default %s",
+                           key, raw, bridge, default)
+            return float(default)
+
+    def _a2a_note_digest(
+        self, peer: str, sender: str, text: str,
+        bridge: str = "", chat_type: str = "direct",
+    ) -> str:
         """Adaptive a2a coalesce (T-061E).
 
         Returns ``"pass"`` to dispatch immediately (first message of a
@@ -1958,17 +1997,35 @@ class BridgeAdapter(BasePlatformAdapter):
         the message into the open digest window, or the bundle text to
         dispatch as one collected turn (burst cap or window elapsed on
         entry).
+
+        T-182: the caller MUST verify the sender is authorized BEFORE
+        calling this — unauthorized traffic is never buffered (it falls
+        through to the normal path where the core gate decides). The
+        bridge name and original chat_type are recorded in the state so
+        the bundle dispatch builds its SessionSource from the real
+        bridge.
         """
+        serie_gap = self._a2a_param(bridge, "a2a_serie_gap", self.A2A_SERIE_GAP)
+        digest_window = self._a2a_param(bridge, "a2a_digest_window", self.A2A_DIGEST_WINDOW)
+        burst_cap = int(self._a2a_param(bridge, "a2a_burst_cap", self.A2A_BURST_CAP))
         st = self._a2a_digest_state(peer)
+        if bridge:
+            # Only the first-sighting bridge stamps provenance (the peer
+            # key is adapter-global; a same-peer collision on another
+            # bridge keeps its original).
+            if not st.get("bridge"):
+                st["bridge"] = bridge
+            if st.get("chat_type", "direct") == "direct" and chat_type != "direct":
+                st["chat_type"] = chat_type
         now = time.time()
         if st["state"] == "active":
             gap = now - st.get("last_inbound_ts", 0.0)
             st["last_inbound_ts"] = now
-            if gap <= self.A2A_SERIE_GAP:
+            if gap <= serie_gap:
                 # True series: open the window, starting with this message.
                 st["state"] = "digesting"
                 st["buffer"] = [{"ts": now, "sender": sender, "text": text}]
-                st["digest_until"] = now + self.A2A_DIGEST_WINDOW
+                st["digest_until"] = now + digest_window
                 self._save_a2a_digest_states()
                 return "buffer"
             return "pass"
@@ -1978,7 +2035,7 @@ class BridgeAdapter(BasePlatformAdapter):
             self._save_a2a_digest_states()
             return "buffer"
         st["buffer"].append({"ts": now, "sender": sender, "text": text})
-        if now >= st["digest_until"] or len(st["buffer"]) >= self.A2A_BURST_CAP:
+        if now >= st["digest_until"] or len(st["buffer"]) >= burst_cap:
             return self._a2a_flush(peer, st)
         self._save_a2a_digest_states()
         return "buffer"
@@ -2035,6 +2092,9 @@ class BridgeAdapter(BasePlatformAdapter):
         entries = self._a2a_pending_entries()
         entries.append({
             "id": f"a2ab_{uuid.uuid4().hex[:12]}", "peer": peer,
+            # T-182: the recovery dispatch must rebuild the source from the
+            # same REAL bridge provenance, not a fallback prefix.
+            "bridge": st.get("bridge", ""), "chat_type": st.get("chat_type", "direct"),
             "text": text, "ts": _now_iso(),
         })
         self._a2a_pending = entries
@@ -2450,8 +2510,11 @@ class BridgeAdapter(BasePlatformAdapter):
             # comment below), these commands must NEVER run for an
             # unauthorized sender: they would let an unapproved user push
             # outbound traffic to any target. Gate here, before dispatch.
+            # T-182: the gate compares the QUALIFIED sender id (same-exact
+            # semantics as the core gateway gate) so ``<bridge>~<sender>``
+            # entries only authorize their own bridge.
             sender_id = data.get("sender", "")
-            if not self._is_user_allowed(bridge, sender_id):
+            if not self._is_user_allowed(bridge, _qualified_user_id(bridge, sender_id)):
                 logger.warning(
                     "Rejecting /unified command from unauthorized sender %s "
                     "(bridge=%s)", sender_id, bridge,
@@ -2468,27 +2531,45 @@ class BridgeAdapter(BasePlatformAdapter):
         # above).
         if not data.get("attachments") and bridge in self._a2a_digest_bridges():
             peer = chat_id or sender
-            act = self._a2a_note_digest(peer, sender, text)
-            if act == "buffer":
-                self._unlink_inbox_file(filepath)
-                return self._write_delivery_receipt(
-                    bridge, data, filepath, delivered=False,
-                    reason="a2a_digest_buffered",
+            # T-182 (teknium review on PR #165859): authorize BEFORE
+            # buffering. Unauthorized senders are never buffered — the
+            # message falls through to the normal path, where the core
+            # gateway gate decides (pairing/decline/ignore). This keeps
+            # unauthorized content out of the persisted digest state while
+            # the general flow stays: inbox → auth → buffer → session.
+            sender_qualified = _qualified_user_id(bridge, sender)
+            authorized = self._is_user_allowed(bridge, sender_qualified)
+            if not authorized:
+                logger.info(
+                    "a2a digest: unauthorized sender %s on %s — skipping "
+                    "buffer (falls through to the gateway gate)", sender, bridge,
                 )
-            if act and act != "pass":
-                # Bundle: dispatch via the a2a outbox (T-061F — crash-safe,
-                # pending cleared after hand-off). Authorization runs inside
-                # handle_message (gateway framework), same as the direct
-                # path. The buffered messages AND the current message are
-                # already joined in the bundle text.
-                await self._dispatch_a2a_bundle(peer, act)
-                self._unlink_inbox_file(filepath)
-                return self._write_delivery_receipt(
-                    bridge, data, filepath, delivered=True, reason=None,
+            else:
+                act = self._a2a_note_digest(
+                    peer, sender, text, bridge=bridge, chat_type=chat_type,
                 )
-            # act == "pass": fall through to the normal single-message path
-            # (interactive turn, deliberately instant — the post-flush
-            # cooldown gates flushes, never interactive single messages).
+                if act == "buffer":
+                    self._unlink_inbox_file(filepath)
+                    return self._write_delivery_receipt(
+                        bridge, data, filepath, delivered=False,
+                        reason="a2a_digest_buffered",
+                    )
+                if act and act != "pass":
+                    # Bundle: dispatch via the a2a outbox (T-061F — crash-safe,
+                    # pending cleared after hand-off). Authorization runs inside
+                    # handle_message (gateway framework), same as the direct
+                    # path. The buffered messages AND the current message are
+                    # already joined in the bundle text.
+                    await self._dispatch_a2a_bundle(
+                        peer, act, bridge=bridge, chat_type=chat_type,
+                    )
+                    self._unlink_inbox_file(filepath)
+                    return self._write_delivery_receipt(
+                        bridge, data, filepath, delivered=True, reason=None,
+                    )
+                # act == "pass": fall through to the normal single-message path
+                # (interactive turn, deliberately instant — the post-flush
+                # cooldown gates flushes, never interactive single messages).
 
         # User authorization is handled by the Gateway framework
         # (authz_mixin._is_user_authorized), which reads BRIDGE_ALLOWED_USERS
@@ -3234,7 +3315,11 @@ class BridgeAdapter(BasePlatformAdapter):
         bundles, then flush idle windows; both defer during a post-flush
         cooldown (T-080 semantics)."""
         for entry in list(self._a2a_pending_entries()):
-            await self._dispatch_a2a_bundle(entry["peer"], entry["text"])
+            await self._dispatch_a2a_bundle(
+                entry["peer"], entry["text"],
+                bridge=entry.get("bridge", "") or self._a2a_state_bridge(entry["peer"]),
+                chat_type=entry.get("chat_type", "direct"),
+            )
         if self._a2a_digest_states is None:
             self._load_a2a_digest_states()
         now = time.time()
@@ -3250,27 +3335,46 @@ class BridgeAdapter(BasePlatformAdapter):
                 self._save_a2a_digest_states()
                 continue
             bundle = self._a2a_flush(peer, st)
-            await self._dispatch_a2a_bundle(peer, bundle)
+            await self._dispatch_a2a_bundle(
+                peer, bundle, bridge=st.get("bridge", ""),
+                chat_type=st.get("chat_type", "direct"),
+            )
 
-    async def _dispatch_a2a_bundle(self, peer: str, bundle_text: str) -> None:
+    def _a2a_state_bridge(self, peer: str) -> str:
+        """Best-effort bridge provenance for an existing digest state (T-182)."""
+        st = (self._a2a_digest_states or {}).get(peer)
+        return st.get("bridge", "") if isinstance(st, dict) else ""
+
+    async def _dispatch_a2a_bundle(
+        self, peer: str, bundle_text: str,
+        bridge: str = "", chat_type: str = "direct",
+    ) -> None:
         """Dispatch a flushed a2a bundle to the peer's DM session (T-061F).
 
         authorization runs inside handle_message (gateway framework), same
         as the direct path. The matching pending-outbox entry is cleared
         after the hand-off.
+
+        T-182 (teknium review on PR #165859): the source is built from the
+        REAL bridge — ``<bridge>~<target>`` with the original chat_type —
+        not the hardcoded ``a2a~`` prefix. The bridge name rides in the
+        digest state (stamped on first message) and in the pending entry.
+        Without recorded provenance (pre-2.0.1 states), the legacy
+        ``a2a~`` fallback applies.
         """
-        # T-061G: a2a digest bundles must keep the ROUTABLE chat_id
-        # (<bridge>~<target>, T-056) — a bare peer id creates a session
-        # whose replies cannot route (the 02:18 digest turns delivered
-        # to bare "PEERONE"; the 1759-char reply was lost). The a2a
-        # digest is scoped to a2a-service bridges; the prefix is the
-        # bridge name's routable form.
-        routable = peer if "~" in peer else f"a2a~{peer}"
+        if not bridge:
+            bridge = self._a2a_state_bridge(peer)
+        if bridge:
+            routable = f"{bridge}~{peer}"
+        else:
+            # Legacy fallback for states created before the provenance
+            # stamping existed.
+            routable = peer if "~" in peer else f"a2a~{peer}"
         source = SessionSource(
             platform=Platform("bridge-adapter"),
             chat_id=routable,
             chat_name=peer,
-            chat_type="direct",
+            chat_type=chat_type or "direct",
             user_id=routable,
             user_name=peer,
         )
