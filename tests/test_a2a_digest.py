@@ -238,12 +238,18 @@ def test_single_message_after_flush_is_not_gated_by_cooldown(tmp_path):
 # ── T-061G: a2a echo-loop guard + routable bundle sessions ────────────
 
 
-def _with_manifest(a, bridge: str, service: str):
+def _with_manifest(a, bridge: str, service: str, inbound_rules=None):
     from adapter import BridgeManifest
 
+    if inbound_rules is None:
+        inbound_rules = {
+            "echo_marker": "[a2a-service echo]",
+            "drop_empty_from": service,
+        }
     a._manifests[bridge] = BridgeManifest(
         name=bridge, service=service,
         target_format=["chat_id"], capabilities=["text"],
+        inbound_rules=inbound_rules,
     )
 
 
@@ -262,7 +268,7 @@ def test_echo_marker_empty_payload_dropped(tmp_path):
     receipt = asyncio.run(run())
     assert a.handle_message.await_count == 0
     assert receipt["delivered_to_agent"] is False
-    assert receipt["drop_reason"] == "a2a_echo_marker_empty"
+    assert receipt["drop_reason"] == "echo_marker_empty"
 
 
 def test_echo_marker_real_payload_delivered_stripped(tmp_path):
@@ -302,7 +308,7 @@ def test_agent_service_empty_ack_dropped_media_only_passes(tmp_path):
 
     receipt = asyncio.run(run1())
     assert a.handle_message.await_count == 0
-    assert receipt["drop_reason"] == "a2a_echo_ack_dropped"
+    assert receipt["drop_reason"] == "echo_ack_dropped"
 
     async def run2():
         return await a._process_incoming("a2a", {

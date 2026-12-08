@@ -59,11 +59,10 @@ STATUS_POLL_INTERVAL = 60  # 1min
 REGISTRY_POLL_INTERVAL = 5.0  # seconds
 REGISTRY_DIR_NAME = "registry"
 MANIFEST_FIELDS = ["name", "service", "host", "target_format", "capabilities"]
-# Marker the a2a-service stamps on turns it mirrors back into the inbox as
-# echo copies of previously piped messages (observed on the NovaForge
-# bridge, 2026-11-01). See the echo-loop guard in _process_incoming.
-# (T-061G, ported from the deployed hotfix chain onto T-274.)
-A2A_ECHO_MARKER = "[a2a-service echo]"
+# T-183: whitelist for the manifest-declared ``inbound_rules`` echo hook.
+# Drop-only by design — a wrapper may narrow what reaches the core, never
+# widen what is authorized (authorization stays core-owned, no hook).
+INBOUND_RULE_KEYS = ("echo_marker", "drop_empty_from", "drop_own_sender")
 # The manifest service type for agent-to-agent transports: agents may
 # intentionally stay silent (NO_REPLY), so these turns carry
 # reply_expected=False instead of the human-chat default (unknown → silence
@@ -136,12 +135,16 @@ class BridgeManifest:
         host: str = "",
         target_format: Optional[list] = None,
         capabilities: Optional[list] = None,
+        inbound_rules: Optional[dict] = None,
     ):
         self.name = name
         self.service = service or name
         self.host = host or ""
         self.target_format = list(target_format) if target_format else []
         self.capabilities = list(capabilities) if capabilities else []
+        # T-183: manifest-declared ingest echo rules (drop-only). Defaults
+        # to empty — a manifest without rules behaves exactly like before.
+        self.inbound_rules = dict(inbound_rules) if inbound_rules else {}
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
         return (
@@ -227,12 +230,59 @@ def load_manifest(data: dict) -> BridgeManifest:
         # scalar → single-element list
         return [str(val)]
 
+    def _as_inbound_rules(raw) -> dict:
+        """Parse + validate manifest ``inbound_rules`` (T-183).
+
+        Drop-only whitelist: unknown/misdirected keys are ignored with a
+        warning (fail-permissive for shaping, never for authorization —
+        there IS no authorization rule here, by design).
+        """
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Manifest 'inbound_rules' must be a mapping, got {type(raw).__name__}"
+            )
+        unknown = [k for k in raw.keys() if k not in INBOUND_RULE_KEYS]
+        if unknown:
+            logger.warning(
+                "Manifest inbound_rules: unknown keys %s ignored "
+                "(allowed: %s)", unknown, INBOUND_RULE_KEYS,
+            )
+        rules: dict = {}
+        marker = str(raw.get("echo_marker", "") or "").strip()
+        if marker:
+            rules["echo_marker"] = marker
+        drop_from = str(raw.get("drop_empty_from", "") or "").strip()
+        if drop_from:
+            rules["drop_empty_from"] = _safe_manifest_field(drop_from, "service")
+        own = raw.get("drop_own_sender")
+        if own is not None:
+            if isinstance(own, (list, tuple)):
+                ids = [str(s).strip() for s in own if str(s).strip()]
+            else:
+                text = str(own).strip()
+                lower = text.lower()
+                if lower in ("true", "1", "yes", "on"):
+                    logger.warning(
+                        "Manifest inbound_rules.drop_own_sender=%r has no "
+                        "identity to compare against — declare the wrapper's "
+                        "own sender id(s) as a list. Rule ignored.", own,
+                    )
+                    ids = []
+                else:
+                    ids = [text] if lower not in ("", "false", "none", "0", "no") else []
+            if ids:
+                rules["drop_own_sender"] = ids
+        return rules
+
     return BridgeManifest(
         name=name,
         service=_safe_manifest_field(str(data.get("service", "")).strip(), "service"),
         host=_safe_manifest_field(str(data.get("host", "")).strip(), "host"),
         target_format=_as_list("target_format"),
         capabilities=_as_list("capabilities"),
+        inbound_rules=_as_inbound_rules(data.get("inbound_rules")),
     )
 
 
@@ -2371,6 +2421,56 @@ class BridgeAdapter(BasePlatformAdapter):
 
                 await self._process_incoming(bridge, data, filepath)
 
+    def _apply_inbound_rules(
+        self, bridge: str, data: dict, text: str
+    ) -> tuple[Optional[str], str]:
+        """Apply the manifest's ``inbound_rules`` (T-183). Drop-only.
+
+        Returns ``(drop_reason, effective_text)``: a reason string when the
+        message must be dropped (caller unlinks the inbox file and writes
+        the receipt), or ``None`` when it flows on. ``effective_text`` is
+        the possibly marker-stripped text to use downstream.
+
+        Rules (all fail-closed — a wrong rule deletes messages, it never
+        grants anything):
+        - ``echo_marker``: text starting with the marker is an echo copy of
+          a previously piped message. Empty payload → drop
+          (``echo_marker_empty``); real payload → marker stripped, flows on.
+        - ``drop_empty_from``: a pure-ack turn (empty text, no attachments)
+          from the declared service → drop (``echo_ack_dropped``). Media-only
+          messages (empty text + attachments) pass untouched.
+        - ``drop_own_sender``: a message whose raw sender id is in the
+          declared own-identity list → drop (``echo_own_sender``).
+
+        No authorization rule exists here by design (T-183 trust boundary:
+        a wrapper may only narrow its own stream; the gateway gates decide
+        what is authorized).
+        """
+        manifest = self._manifests.get(bridge)
+        rules = getattr(manifest, "inbound_rules", None) if manifest else None
+        if not rules:
+            return None, text
+        marker = rules.get("echo_marker")
+        if marker and text.strip().startswith(marker):
+            payload = text.strip()[len(marker):].strip()
+            if not payload:
+                return "echo_marker_empty", text
+            return None, payload
+        empty_from = rules.get("drop_empty_from")
+        if (
+            empty_from
+            and getattr(manifest, "service", None) == empty_from
+            and not text.strip()
+            and not data.get("attachments")
+        ):
+            return "echo_ack_dropped", text
+        own_senders = rules.get("drop_own_sender")
+        if own_senders:
+            sender = str(data.get("sender", "")).strip()
+            if sender and sender in own_senders:
+                return "echo_own_sender", text
+        return None, text
+
     async def _process_incoming(
         self, bridge: str, data: dict, filepath: Path
     ) -> Optional[dict]:
@@ -2437,48 +2537,25 @@ class BridgeAdapter(BasePlatformAdapter):
                 reason="duplicate_id",
             )
 
-        # ── A2A echo-loop guard (T-061G) ────────────────────────────────
-        # The a2a-service mirrors piped turns back into the inbox as echo
-        # copies stamped "[a2a-service echo] …" and emits pure-ack turns
-        # whose payload is empty. Dispatching either spawns a fresh agent
-        # turn; when that turn silences (NO_REPLY), the gateway's
-        # silence-rejection notice is itself mirrored back, feeding the
-        # double-echo loop observed with NovaForge on 2026-11-01. Rules:
-        #   1. marker + empty payload          → drop silently.
-        #   2. marker + real payload           → strip marker, deliver.
-        #   3. a2a-service + empty text, no
-        #      attachments                     → drop silently (ack/echo).
-        # Human bridges are untouched: silence behavior and media-only
-        # messages (empty text + attachments) keep working exactly as
-        # before. The guard must sit BEFORE the /unified handling so echo
-        # copies never enter thread bookkeeping.
-        manifest = self._manifests.get(bridge)
-        agent_service = bool(
-            manifest and getattr(manifest, "service", None) == A2A_AGENT_SERVICE
-        )
-        guard_text = text.strip()
-        if guard_text.startswith(A2A_ECHO_MARKER):
-            echo_payload = guard_text[len(A2A_ECHO_MARKER):].strip()
-            if not echo_payload:
-                logger.info(
-                    "A2A echo-loop guard: dropped marker turn with empty "
-                    "payload (bridge '%s'): %s", bridge, filepath,
-                )
-                self._unlink_inbox_file(filepath)
-                return self._write_delivery_receipt(
-                    bridge, data, filepath, delivered=False,
-                    reason="a2a_echo_marker_empty",
-                )
-            text = echo_payload
-        elif agent_service and not guard_text and not data.get("attachments"):
-            logger.info(
-                "A2A echo-loop guard: dropped empty-payload turn "
-                "(bridge '%s'): %s", bridge, filepath,
-            )
+        # ── inbound_rules echo hook (T-183): manifest-declared, drop-only ──
+        # The echo copy mechanism (T-061G, observed on NovaForge 2026-11-01)
+        # is generic now: the wrapper declares its own echo policy in the
+        # manifest. The rules can only NARROW what reaches the core (drop
+        # echo copies / ack turns / the wrapper's own echoes). There is no
+        # authorization rule and there never will be one here: grant rights
+        # stay operator-owned at the core gates. A manifest without rules
+        # behaves exactly like before. Sits BEFORE the /unified handling so
+        # dropped echoes never enter thread bookkeeping.
+        drop_reason, text = self._apply_inbound_rules(bridge, data, text)
+        if drop_reason:
             self._unlink_inbox_file(filepath)
+            logger.info(
+                "Dropped by inbound_rules (reason=%s, bridge '%s'): %s",
+                drop_reason, bridge, filepath,
+            )
             return self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
-                reason="a2a_echo_ack_dropped",
+                reason=drop_reason,
             )
 
         # /unified commands (T-058): treat as adapter command, not a normal
@@ -2912,6 +2989,14 @@ class BridgeAdapter(BasePlatformAdapter):
         # id, so ``_reply_anchor_for_event(event)`` returns it and the reply
         # map is registered under that same value.
 
+        # T-061G retained: agent-to-agent transports (service match, not the
+        # echo rules — shaping and transport semantics are separate concerns)
+        # keep reply_expected=False so intentional silence stays legitimate.
+        manifest_t = self._manifests.get(bridge)
+        agent_transport = bool(
+            manifest_t and getattr(manifest_t, "service", None) == A2A_AGENT_SERVICE
+        )
+
         event = MessageEvent(
             text=effective_text,
             message_type=msg_type,
@@ -2926,7 +3011,7 @@ class BridgeAdapter(BasePlatformAdapter):
             # replies. Without this the gateway rejects the silence marker
             # and sends an auto notice, which the a2a-service echoes back
             # (loop fuel).
-            reply_expected=False if agent_service else None,
+            reply_expected=False if agent_transport else None,
         )
 
         # Register the gateway_msg_id → {bridge, local_msg_id} mapping so
