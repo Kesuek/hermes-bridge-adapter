@@ -208,6 +208,15 @@ allowlist access). Digest bundles dispatch with the **real** bridge
 provenance (`<bridge>~<target>`, original chat type), not a synthetic
 prefix.
 
+**Upgrading from 2.0.x:** deployments that ran the a2a digest in the
+core now need the a2a wrapper running (opt-in = running the wrapper).
+Its engine adopts the old core `state/a2a_digest_states.json` on first
+start (same path, read-only) and recovers legacy pending bundles once.
+Core envs `A2A_DIGEST_BRIDGES` and `BRIDGE_A2A_*` are gone — tuning
+lives in the wrapper's `A2A_*` envs above, and the echo guard is
+declared per manifest under `inbound_rules` (drop-only narrowing).
+Other deployments need no action; buffer states load unchanged.
+
 ## Installation
 
 1. Install the plugin:

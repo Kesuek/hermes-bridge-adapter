@@ -5,12 +5,42 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.5.0] - 2026-12-08
+
+### Migration (from 2.0.x)
+
+- **The a2a digest is wrapper-side now — nothing coalesces in the core.**
+  Deployments that relied on the digest need the a2a wrapper running
+  (running the wrapper IS the opt-in). On first start the wrapper's engine
+  adopts the old core state file `state/a2a_digest_states.json` (same
+  path; adopted read-only — the carried-over peers survive unchanged) and
+  recovers pending entries from a legacy `a2a_pending_bundles.json` once,
+  re-writing them as recovered bundles with stable ids. After that the
+  state file belongs to the wrapper and the core ignores it completely.
+- **Core environments removed:** `A2A_DIGEST_BRIDGES` and the a2a knob
+  family (`BRIDGE_A2A_SERIE_GAP`, `BRIDGE_A2A_DIGEST_WINDOW`,
+  `BRIDGE_A2A_BURST_CAP`, `BRIDGE_A2A_COOLDOWN`, including the
+  bridge-config `a2a_*` keys they were reachable through). Tuning lives
+  wrapper-side now: `A2A_SERIE_GAP`, `A2A_DIGEST_WINDOW`,
+  `A2A_BURST_CAP`, `A2A_COOLDOWN`, plus optional strict mode
+  `A2A_DIGEST_ALLOWLIST` (csv of node ids; unset = coalesce every peer).
+- **The echo guard is manifest-declared.** The hardcoded a2a echo
+  handling (`[a2a-service echo]` marker) is gone from the core; an
+  a2a-style wrapper declares its echo policy in its registry manifest
+  under `inbound_rules` — drop-only narrowing (echo copies, pure-ack
+  turns, the wrapper's own echoes); see README "Bridge
+  Self-Registration". Receipt reasons renamed:
+  `a2a_echo_marker_empty` → `echo_marker_empty`,
+  `a2a_echo_ack_dropped` → `echo_ack_dropped`; new reason
+  `echo_own_sender`. Update any monitoring that greps receipt reasons.
+- **Buffer states need no action.** Pre-existing buffer states load
+  unchanged (the machine writes both timestamp keys versionlessly, so
+  states round-trip across adapter versions).
 
 ### Changed
-- **ONE generic adaptive buffer machine (T-183 P2):** the scattered
-  buffering implementations — unified adaptive digest (T-061) and the
-  silent-mode buffer (T-059) — run on a single machine
+- **ONE generic adaptive buffer machine:** the scattered
+  buffering implementations — unified adaptive digest and the
+  silent-mode buffer — run on a single machine
   (`_buffer_note`/`_buffer_flush`) with per-regime profiles
   (frequency/always trigger, window, burst cap, post-flush cooldown,
   ONE-turn bundle rendering). Observable per-path behavior is unchanged;
@@ -21,32 +51,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within seconds of elapsing instead of up to a full digest interval;
   the machine's window/cooldown gating is unchanged, so a window still
   flushes no earlier than before. Participant-mode adaptive windows keep
-  the entry-triggered flush (v2.0.1 semantics). Since T-183 P3 the timer
-  sweeps the silent-mode thread store only — a2a digestion runs in the
-  wrapper's own engine (below).
-- **a2a digest moved into the wrapper (T-183 P3):** the a2a wrapper
-  coalesces peer requests BEFORE the inbox write — the core receives
-  only single-message or bundle files and no longer runs any digest of
-  its own. The a2a-service transport shaping is retained end to end
-  (T-061G: bundle and single turns keep `reply_expected=False`), as are
-  the generic `inbound_rules` echo hook (P1) and the T-274 ingest ledger,
-  which is independent of the digest and still sees every file that
-  reaches the core (bundle + echo copies alike).
+  the entry-triggered flush (v2.0.1 semantics). The timer sweeps the
+  silent-mode thread store only — a2a digestion runs in the wrapper's
+  own engine (below).
+- **a2a digest moved into the wrapper:** the a2a wrapper coalesces peer
+  requests BEFORE the inbox write — the core receives only
+  single-message or bundle files and no longer runs any digest of its
+  own. The a2a-service transport shaping is retained end to end (bundle
+  and single turns keep `reply_expected=False`), as are the generic
+  `inbound_rules` echo hook and the ingest ledger, which is independent
+  of the digest and still sees every file that reaches the core (bundle
+  + echo copies alike).
 
 ### Added
 - **`hermes_bridge_sdk.a2a_digest` — the wrapper-side digest engine**
-  (T-061E semantics, v2.0.1 defaults 20/25/8): serie gap 20 s opens the
-  window, 25 s fixed window then flush, burst cap 8, post-flush cooldown
-  10 s (gates flushes, never interactive singles; T-080 divergence).
-  Knobs via the wrapper's envs `A2A_SERIE_GAP` / `A2A_DIGEST_WINDOW` /
-  `A2A_BURST_CAP` / `A2A_COOLDOWN`. The engine keeps its own state file
-  at `state/a2a_digest_states.json` following the SDK state pattern
+  (v2.0.1 defaults 20/25/8): serie gap 20 s opens the window, 25 s fixed
+  window then flush, burst cap 8, post-flush cooldown 10 s (gates
+  flushes, never interactive singles). Knobs via the wrapper's envs
+  `A2A_SERIE_GAP` / `A2A_DIGEST_WINDOW` / `A2A_BURST_CAP` /
+  `A2A_COOLDOWN`. The engine keeps its own state file at
+  `state/a2a_digest_states.json` following the SDK state pattern
   (atomic 0600 write, tolerant load) and is idempotent per request id
-  (T-100 stable request ids — ack retries never double-count). A flushed
+  (stable request ids — ack retries never double-count). A flushed
   bundle is ONE ordinary inbox JSON with a deterministic id
   (`a2a_digest_<hash>` over peer + rendered bundle text) that doubles as
   `metadata.dedupe_key`: a crash-race rewrite overwrites the same file
-  and the core's ingest ledger (T-274) collides any replayed copy as
+  and the core's ingest ledger collides any replayed copy as
   `dedupe_key_seen` — at-least-once delivery without duplicate turns.
 - **Adaptive-buffer knobs are configurable per bridge** following the
   v2.0.1 pattern (`bridge_<name>_<key>` / `<key>` → env → default).
@@ -54,17 +84,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buffer_window_60`, `buffer_threshold_30`, `buffer_threshold_60`,
   `buffer_digest_window`, `buffer_burst_cap` (new, default off = v2.0.1
   semantics) and `buffer_cooldown`; envs `BRIDGE_BUFFER_*`.
-- **Migration without break:** pre-machine states keep working (the
-  `adaptive` blocks in `unified_threads.json` load unchanged and legacy
-  a2a states adopt into the wrapper engine (below)). The machine writes
-  both the native and the mirrored timestamp key (`last_msg_ts` /
+- **States migrate without break:** pre-machine states keep working
+  (the `adaptive` blocks in `unified_threads.json` load unchanged and
+  legacy a2a states adopt into the wrapper engine (below)). The machine
+  writes both the native and the mirrored timestamp key (`last_msg_ts` /
   `last_inbound_ts`) into every state — versionless schema extension,
   so states round-trip across adapter versions.
 
 ### Removed
-- **Core a2a digest code paths (T-183 P3):** the `A2A_DIGEST_BRIDGES`
-  env is gone (opt-in = running the a2a wrapper), plus the `a2a_*` knob
-  family (`BRIDGE_A2A_SERIE_GAP`, `BRIDGE_A2A_DIGEST_WINDOW`,
+- **Core a2a digest code paths:** the `A2A_DIGEST_BRIDGES` env is gone
+  (opt-in = running the a2a wrapper), plus the `a2a_*` knob family
+  (`BRIDGE_A2A_SERIE_GAP`, `BRIDGE_A2A_DIGEST_WINDOW`,
   `BRIDGE_A2A_BURST_CAP`, `BRIDGE_A2A_COOLDOWN`) and the core-side
   readers for `a2a_digest_states.json` / `a2a_pending_bundles.json`.
   The `a2a_digest_buffered` receipt reason is gone with them — the core
@@ -76,17 +106,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v2.0.1 rule (a2a digest authorizes before buffering) is applied
   machine-wide in the core: silent and participant-adaptive buffers skip
   unauthorized senders, whose messages fall through to the normal path
-  where the gateway gate decides (pairing / decline / ignore). With the
-  digest moving to the wrapper (T-183 P3), the wrapper side keeps the
-  rule as far as the wrapper CAN know it: the engine never coalesces
-  peers outside an optional `A2A_DIGEST_ALLOWLIST` (csv of node ids) —
-  strict-mode deployments list their approved peers and everyone else
-  passes through one-by-one. Without the env, coalescing follows the
-  relay-verified peer identity and the core gate still decides per
-  delivered file (unauthorized senders never get a turn); see the known
-  gap note in the P3 card for the residual (content can persist in the
-  wrapper digest state until the flush, same trust domain as the request
-  files the wrapper already holds).
+  where the gateway gate decides (pairing / decline / ignore). On the
+  wrapper side the rule holds as far as the wrapper CAN know it: the
+  engine never coalesces peers outside an optional `A2A_DIGEST_ALLOWLIST`
+  (csv of node ids) — strict-mode deployments list their approved peers
+  and everyone else passes through one-by-one. Without the env,
+  coalescing follows the relay-verified peer identity and the core gate
+  still decides per delivered file (unauthorized senders never get a
+  turn). Residual: without strict mode, coalesced content persists in
+  the wrapper digest state until the flush — the same trust domain as
+  the request files the wrapper already holds.
 
 ### Docs
 - README: "a2a digest tuning" → "Adaptive buffer tuning" for the core
