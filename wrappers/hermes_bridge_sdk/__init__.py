@@ -30,13 +30,27 @@ from .files import (
 )
 from .loops import drain_outbox_once, heartbeat_loop, outbox_loop
 from .a2a_digest import A2aDigest
+from .node_cli import (
+    DELIVERED_FAILED,
+    DELIVERED_OK,
+    DELIVERED_SKIPPED,
+    resolve_node_cli,
+    stamp_delivery,
+    submit_stage,
+)
 
 __all__ = [
     "A2aDigest",
     "BridgeRunner",
+    "DELIVERED_FAILED",
+    "DELIVERED_OK",
+    "DELIVERED_SKIPPED",
     "load_last_seen",
     "save_last_seen",
+    "resolve_node_cli",
+    "stamp_delivery",
     "strip_bridge_prefix",
+    "submit_stage",
     "write_inbox",
     "write_inbox_private",
     "write_manifest",
