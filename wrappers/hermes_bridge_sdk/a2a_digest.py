@@ -350,14 +350,17 @@ class A2aDigest:
         self._save()
         return text
 
-    def _write_bundle_file(self, peer: str, text: str, n: int) -> Path:
+    def _write_bundle_file(
+        self, peer: str, text: str, n: int,
+        *, msg_id: Optional[str] = None, extra_meta: Optional[dict] = None,
+    ) -> Path:
         """Write the bundle as ONE ordinary inbox JSON (the core receives it
         on the generic path; the a2a-service manifest shaping keeps T-061G
         reply_expected=False for the whole bridge). The deterministic
         bundle id doubles as the ``metadata.dedupe_key`` (T-274): the core
         records it at ingest and drops a redelivered copy as
         ``dedupe_key_seen`` — at-least-once without duplicate turns."""
-        msg_id = _bundle_id(peer, text)
+        msg_id = msg_id or _bundle_id(peer, text)
         msg = {
             "id": msg_id,
             "type": "message",
@@ -371,11 +374,32 @@ class A2aDigest:
                 "dedupe_key": msg_id,
             },
         }
+        if extra_meta:
+            msg["metadata"].update(extra_meta)
         inbox_dir = (self._bridge_dir or Path()) / "inbox" / self._bridge
         path = write_inbox_private(self._bridge, msg, inbox_dir=inbox_dir)
         logger.info("a2a digest: bundle %s written (%d msgs) for peer %s",
                     path.name, n, peer)
         return path
+
+    def write_legacy_bundle(self, entry: dict) -> Optional[Path]:
+        """Re-write one recovered legacy pending-bundle entry (pre-P3 core
+        crash-safe outbox) as a bundle inbox file. The id derives from the
+        entry id (or the bundle text when id-less) so a re-delivery of an
+        already-dispatched bundle collides with the core's ledger/dedupe —
+        at-least-once recovery without duplicate turns. Returns ``None``
+        for entries without peer or text."""
+        peer = str(entry.get("peer") or "").strip()
+        text = str(entry.get("text") or "").strip()
+        if not (peer and text):
+            return None
+        entry_id = str(entry.get("id") or "").strip()
+        msg_id = f"a2a_digest_recovered_{entry_id}" if entry_id else _bundle_id(peer, text)
+        lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
+        return self._write_bundle_file(
+            peer, text, lines or 1, msg_id=msg_id,
+            extra_meta={"a2a_digest_recovered": True},
+        )
 
     # ── timer side ────────────────────────────────────────────────────
 

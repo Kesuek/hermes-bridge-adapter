@@ -449,6 +449,29 @@ def test_legacy_pending_bare_list_shape_accepted(tmp_path):
     assert e.take_legacy_pending()[0]["peer"] == "PX"
 
 
+def test_recovered_legacy_bundle_is_rewritten_as_inbox_file(tmp_path):
+    """write_legacy_bundle turns one recovered pending entry into an
+    ordinary bundle inbox file with a STABLE recovered id (a re-delivery
+    of an already-dispatched bundle collides with the core ledger)."""
+    d = _bridge(tmp_path)
+    e = A2aDigest(d)
+    entry = {"id": "a2ab_deadbeef", "peer": "P9", "text": "[a2a digest: 1 messages from P9]\n[10:00] [P9] hi"}
+    p = e.write_legacy_bundle(entry)
+    assert p is not None and p.exists()
+    msg = json.loads(p.read_text("utf-8"))
+    assert msg["id"] == "a2a_digest_recovered_a2ab_deadbeef"
+    assert msg["sender"] == "P9"
+    assert msg["metadata"]["a2a_digest"] is True
+    assert msg["metadata"]["a2a_digest_recovered"] is True
+    assert msg["metadata"]["dedupe_key"] == msg["id"]
+    # id-less entry → deterministic text hash id (same scheme as live flush)
+    p2 = e.write_legacy_bundle({"peer": "PX", "text": "[a2a digest: t]"})
+    assert json.loads(p2.read_text("utf-8"))["id"].startswith("a2a_digest_")
+    # junk entries are skipped
+    assert e.write_legacy_bundle({"peer": "", "text": "x"}) is None
+    assert e.write_legacy_bundle({"peer": "P", "text": ""}) is None
+
+
 def test_no_legacy_files_no_problem(tmp_path):
     e = A2aDigest(_bridge(tmp_path))
     assert e.take_legacy_pending() == []
