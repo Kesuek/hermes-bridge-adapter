@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **T-180 — Bridge-qualified allowlist identities:** every inbound
+  `SessionSource.user_id` is now ``<bridge>~<sender>`` (e.g.
+  ``mail~ronny@rpon.eu``), mirroring the routable ``chat_id`` convention.
+  Bridge allowlists can therefore authorize per bridge
+  (``mail~…``, ``imsg~…``, ``a2a~<node>``) in one env var; legacy bare
+  entries still match (both directions tolerated in
+  ``BridgeConfig.is_user_allowed``). Digest dispatches (silent-digest,
+  a2a bundles) carry qualified ids too.
+
 ### Added
 - **T-274 P2 — Mirror dedupe_key:** every unified-thread mirror copy
   carries a stable `metadata.dedupe_key` (hash of the dispatched
