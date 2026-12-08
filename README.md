@@ -191,7 +191,9 @@ follow the same v2.0.1 pattern. The **a2a digest runs in the a2a
 wrapper** since T-183 P3 (SDK engine `hermes_bridge_sdk/a2a_digest.py`,
 v2.0.1 defaults kept): the wrapper coalesces peer requests before the
 inbox write, so the core sees only single-message or bundle files. Its
-knobs live on the wrapper's environment:
+knobs live on the wrapper's environment (and the full engine guide lives
+in [`WRAPPER_GUIDE.md`](WRAPPER_GUIDE.md), section
+"Wrapper-side coalescing (A2aDigest)"):
 
 | Parameter | Wrapper env | Default | Meaning |
 |-----------|-------------|---------|---------|
