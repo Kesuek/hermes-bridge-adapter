@@ -1,0 +1,455 @@
+"""Tests for the wrapper-side a2a digest engine (T-183 P3).
+
+The engine (``wrappers/hermes_bridge_sdk/a2a_digest.py``) coalesces a2a
+requests BEFORE the inbox write: the core receives only single-message or
+bundle files and no longer holds any a2a digest code paths of its own.
+These tests pin the v2.0.1 semantics (defaults 20/25/8, cooldown 10, the
+T-080 divergence — cooldown gates flushes, never interactive singles), the
+SDK state-file pattern (atomic write + tolerant load + legacy migration)
+and the deterministic bundle id (crash-race idempotency, T-100).
+"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "wrappers"))
+
+from hermes_bridge_sdk.a2a_digest import (  # noqa: E402
+    A2aDigest,
+    DIGEST_BURST_CAP,
+    DIGEST_COOLDOWN,
+    DIGEST_SERIE_GAP,
+    DIGEST_WINDOW,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    """Digest knobs default off-env for every test (single-knob tests opt in)."""
+    for name in ("A2A_SERIE_GAP", "A2A_DIGEST_WINDOW", "A2A_BURST_CAP",
+                 "A2A_COOLDOWN", "A2A_DIGEST_ALLOWLIST"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _bridge(tmp_path: Path) -> Path:
+    d = tmp_path / "bridge"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def _inbox_files(d: Path) -> list:
+    inbox = d / "inbox" / "a2a"
+    return sorted(inbox.glob("*.json")) if inbox.exists() else []
+
+
+def _read_all(d: Path) -> list:
+    return [json.loads(p.read_text("utf-8")) for p in _inbox_files(d)]
+
+
+# ── defaults + knobs ─────────────────────────────────────────────────
+
+
+def test_v201_defaults(tmp_path):
+    """The v2.0.1 a2a digest defaults travel with the engine: 20/25/8 (+10)."""
+    assert DIGEST_SERIE_GAP == 20.0
+    assert DIGEST_WINDOW == 25.0
+    assert DIGEST_BURST_CAP == 8
+    assert DIGEST_COOLDOWN == 10.0
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.serie_gap == 20.0
+    assert d.digest_window == 25.0
+    assert d.burst_cap == 8
+    assert d.cooldown == 10.0
+
+
+def test_knob_env_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("A2A_SERIE_GAP", "5")
+    monkeypatch.setenv("A2A_BURST_CAP", "3")
+    monkeypatch.setenv("A2A_COOLDOWN", "0")
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.serie_gap == 5.0
+    assert d.burst_cap == 3
+    assert d.cooldown == 0.0
+
+
+def test_knob_bad_env_uses_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("A2A_DIGEST_WINDOW", "banana")
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.digest_window == 25.0
+
+
+# ── decision machine (v2.0.1 series semantics) ───────────────────────
+
+
+def test_first_message_dispatches_quiet_channel(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.note("P1", "P1", "hello") == "dispatch"
+    assert _inbox_files(tmp_path / "bridge") == []  # wrapper writes singles
+
+
+def test_series_opens_window_and_buffers(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.note("P1", "P1", "m1") == "dispatch"
+    assert d.note("P1", "P1", "m2") == "buffer"
+    st = d.state("P1")
+    assert st["state"] == "digesting"
+    assert len(st["buffer"]) == 1
+    assert st["buffer"][0]["text"] == "m2"
+
+
+def test_isolated_message_dispatches_again(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    # backdate the previous inbound so the gap exceeds the series gap
+    d.state("P1")["last_inbound_ts"] = time.time() - 120
+    assert d.note("P1", "P1", "m2") == "dispatch"
+
+
+def test_burst_cap_flushes_regardless(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    assert d.note("P1", "P1", "m2") == "buffer"
+    d.state("P1")["digest_until"] = time.time() + 9999  # only the cap decides
+    for i in range(6):
+        assert d.note("P1", "P1", f"b{i}") == "buffer"
+    assert d.note("P1", "P1", "b7") == "flush"
+    st = d.state("P1")
+    assert st["state"] == "active" and st["buffer"] == []
+    assert st["cooldown_until"] > time.time()  # post-flush cooldown armed
+    files = _inbox_files(tmp_path / "bridge")
+    assert len(files) == 1
+    msg = json.loads(files[0].read_text("utf-8"))
+    assert msg["text"].startswith("[a2a digest: 8 messages from P1]")
+    assert "m2" in msg["text"] and "b7" in msg["text"]
+
+
+def test_cooldown_defers_flush_but_never_the_single(tmp_path):
+    """T-080 divergence: the post-flush cooldown gates only flushes — an
+    isolated message during cooldown still dispatches immediately."""
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    assert d.note("P1", "P1", "m2") == "buffer"
+    d.state("P1")["digest_until"] = time.time() - 1
+    assert d.note("P1", "P1", "m3") == "flush"  # cooldown armed
+    assert d.state("P1")["cooldown_until"] > time.time()
+    # isolated message (gap > series gap) during the cooldown: dispatch
+    d.state("P1")["last_inbound_ts"] = time.time() - 60
+    assert d.note("P1", "P1", "solo") == "dispatch"
+
+
+# ── bundle inbox file contract ───────────────────────────────────────
+
+
+def test_bundle_file_is_one_ordinary_inbox_json(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("PEER", "PEER", "m1")
+    assert d.note("PEER", "PEER", "m2") == "buffer"
+    d.state("PEER")["digest_until"] = time.time() - 1
+    assert d.note("PEER", "PEER", "m3") == "flush"
+    files = _inbox_files(tmp_path / "bridge")
+    assert len(files) == 1
+    msg = json.loads(files[0].read_text("utf-8"))
+    assert msg["type"] == "message"
+    assert msg["sender"] == "PEER"
+    assert msg["chat"] == {"id": "PEER", "type": "direct", "name": "PEER"}
+    assert msg["attachments"] == []
+    assert msg["reply_to"] is None
+    assert msg["metadata"]["a2a_digest"] is True
+    assert msg["metadata"]["a2a_digest_count"] == 2  # the buffered series (m2+m3)
+    # T-274: the bundle id doubles as the ingest-ledger key
+    assert msg["metadata"]["dedupe_key"] == msg["id"]
+    assert msg["id"].startswith("a2a_digest_")
+    # 0600 + no temp litter (SDK state/file contract)
+    assert (files[0].stat().st_mode & 0o777) == 0o600
+    assert not list((tmp_path / "bridge" / "inbox" / "a2a").glob("*.tmp"))
+
+
+def test_window_elapsed_next_entry_flushes_bundle_with_both_texts(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    assert d.note("P1", "P1", "m2") == "buffer"
+    d.state("P1")["digest_until"] = time.time() - 1  # elapsed before m3
+    assert d.note("P1", "P1", "m3") == "flush"
+    msg = json.loads(_inbox_files(tmp_path / "bridge")[0].read_text("utf-8"))
+    assert msg["text"].startswith("[a2a digest: 2 messages from P1]")
+    assert "m2" in msg["text"] and "m3" in msg["text"]
+    assert "[HH:MM]" not in msg["text"]  # real local timestamps
+
+
+# ── state file: atomic write, both ts keys, tolerant load ────────────
+
+
+def test_state_file_exists_0600_and_mirrors_both_ts_keys(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    sf = tmp_path / "bridge" / "state" / "a2a_digest_states.json"
+    assert sf.exists()
+    assert (sf.stat().st_mode & 0o777) == 0o600
+    data = json.loads(sf.read_text("utf-8"))
+    st = data["P1"]
+    now = time.time()
+    # versionless schema extension (P2 contract): BOTH ts keys written
+    assert now - 5 <= st["last_inbound_ts"] <= now + 5
+    assert now - 5 <= st["last_msg_ts"] <= now + 5
+    assert st["state"] == "active"
+
+
+def test_state_survives_engine_reload(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    assert d.note("P1", "P1", "m2") == "buffer"
+    b = A2aDigest(_bridge(tmp_path))
+    st = b.state("P1")
+    assert st["state"] == "digesting"
+    assert st["buffer"][0]["text"] == "m2"
+
+
+def test_corrupt_state_file_starts_fresh(tmp_path):
+    d = _bridge(tmp_path)
+    sf = d / "state" / "a2a_digest_states.json"
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text("{ broken json", encoding="utf-8")
+    e = A2aDigest(d)
+    assert e.note("P1", "P1", "m1") == "dispatch"  # no crash, fresh state
+
+
+def test_recent_ids_ring_is_bounded(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    for i in range(300):
+        d.note(f"P{i}", f"P{i}", f"m{i}", msg_id=f"id{i}")
+    sf = tmp_path / "bridge" / "state" / "a2a_digest_states.json"
+    data = json.loads(sf.read_text("utf-8"))
+    assert len(data["_recent_ids"]) <= 256
+    assert data["_recent_ids"][-1] == "id299"
+
+
+# ── idempotency (T-100: ack-retry must not double-count) ─────────────
+
+
+def test_retry_of_dispatched_request_is_idempotent(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.note("P1", "P1", "m1", msg_id="a2a_req1") == "dispatch"
+    # same id again (request file survived a crash before the ack)
+    assert d.note("P1", "P1", "m1", msg_id="a2a_req1") == "dispatch"
+    assert len(_inbox_files(tmp_path / "bridge")) == 0  # singles ride wrapper
+    st = d.state("P1")
+    assert st["buffer"] == []
+    # the retry did NOT count as a series: a follow-up msg 1 s later must
+    # open the window fresh and buffer exactly ONE entry (m2), not two
+    assert d.note("P1", "P1", "m2", msg_id="a2a_req2") == "buffer"
+    assert len(d.state("P1")["buffer"]) == 1
+
+
+def test_retry_of_buffered_request_is_idempotent(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="a2a_req1")
+    assert d.note("P1", "P1", "m2", msg_id="a2a_req2") == "buffer"
+    # request m2 retries (ack lost): no second buffer entry
+    assert d.note("P1", "P1", "m2", msg_id="a2a_req2") == "buffer"
+    assert len(d.state("P1")["buffer"]) == 1
+
+
+def test_bundle_id_stable_and_deterministic(tmp_path):
+    """The bundle id is a pure function of (peer, rendered text): two
+    flushes of a byte-identical buffered series produce the same file name,
+    so a crash-race rewrite overwrites in place and the core's T-100 id
+    dedupe collapses any already-consumed redelivery (at-least-once)."""
+    from hermes_bridge_sdk.a2a_digest import _bundle_id, _render_bundle_text
+
+    buffer = [
+        {"ts": time.time() - 3, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": time.time() - 1, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    text = _render_bundle_text(buffer, "P1")
+    assert _bundle_id("P1", text) == _bundle_id("P1", text)
+    # a different peer → a different id even for identical text
+    assert _bundle_id("P2", text) != _bundle_id("P1", text)
+
+
+def test_bundle_first_then_state_reset_crash_race(tmp_path):
+    """Crash-safety: the bundle file is written BEFORE the state reset is
+    persisted. A crash in between leaves a digesting state on disk; the
+    re-flush re-renders the identical buffer → identical bundle id → the
+    SAME file name (no phantom second bundle for the same series)."""
+    d = _bridge(tmp_path)
+    fixed_buffer = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000002.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    state = {
+        "P1": {
+            "state": "digesting",
+            "buffer": fixed_buffer,
+            "last_msg_ts": 1700000002.0,
+            "last_inbound_ts": 1700000002.0,
+            "digest_until": 1700000002.0 - 1,  # window already elapsed
+            "cooldown_until": 0.0,
+        }
+    }
+    sf = d / "state" / "a2a_digest_states.json"
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text(json.dumps(state), encoding="utf-8")
+
+    e1 = A2aDigest(d)
+    written = e1.flush_due()
+    assert set(written) == {"P1"}
+    first = json.loads(_inbox_files(d)[0].read_text("utf-8"))
+
+    # crash-race replay: the on-disk state reverts to the unchanged
+    # digesting snapshot and the timer re-flushes it
+    sf.write_text(json.dumps(state), encoding="utf-8")
+    e2 = A2aDigest(d)
+    e2.flush_due()
+    files = _inbox_files(d)
+    assert len(files) == 1  # deterministic id → byte-identical overwrite
+    again = json.loads(files[0].read_text("utf-8"))
+    assert again["id"] == first["id"]
+    assert again["text"] == first["text"]
+
+
+# ── timer side ───────────────────────────────────────────────────────
+
+
+def test_timer_flushes_idle_bundle(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="r1")
+    d.note("P1", "P1", "m2", msg_id="r2")
+    d.state("P1")["digest_until"] = time.time() - 1
+    written = d.flush_due()
+    assert set(written) == {"P1"}
+    assert "[a2a digest: 1 messages from P1]" in written["P1"]
+    assert "m2" in written["P1"]  # m1 was a live single, only m2 buffered
+    assert d.state("P1")["state"] == "active"
+
+
+def test_timer_defers_during_cooldown(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="r1")
+    d.note("P1", "P1", "m2", msg_id="r2")
+    d.state("P1")["cooldown_until"] = time.time() + 9999
+    assert d.flush_due() == {}
+    assert d.state("P1")["state"] == "digesting"
+
+
+def test_timer_resets_window_without_buffer_without_file(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="r1")
+    d.note("P1", "P1", "m2", msg_id="r2")
+    st = d.state("P1")
+    st["digest_until"] = time.time() - 1
+    st["buffer"] = []  # degenerate: window due but nothing buffered
+    assert d.flush_due() == {}
+    assert d.state("P1")["state"] == "active"
+    assert _inbox_files(tmp_path / "bridge") == []
+
+
+def test_timer_multi_peer_sweep(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    for peer in ("PA", "PB"):
+        d.note(peer, peer, "m1", msg_id=f"{peer}1")
+        d.note(peer, peer, "m2", msg_id=f"{peer}2")
+        d.state(peer)["digest_until"] = time.time() - 1
+    written = d.flush_due()
+    assert set(written) == {"PA", "PB"}
+    assert len(_inbox_files(tmp_path / "bridge")) == 2
+
+
+def test_allowlist_strict_mode_never_buffers_unlisted(tmp_path, monkeypatch):
+    """Strict mode (v2.0.1 rule held wrapper-side): with A2A_DIGEST_ALLOWLIST
+    set, listed peers coalesce; an unlisted peer NEVER gets buffered, never
+    bundled, and leaves NO state entry — the core gate decides per file."""
+    monkeypatch.setenv("A2A_DIGEST_ALLOWLIST", "E4W3CBWQ,  RYBFNMET")
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.allowlist == frozenset({"E4W3CBWQ", "RYBFNMET"})
+    assert d.note("E4W3CBWQ", "E4W3CBWQ", "m1") == "dispatch"
+    assert d.note("E4W3CBWQ", "E4W3CBWQ", "m2") == "buffer"
+    # unlisted peer: rapid series → always dispatch, zero state footprint
+    for i in range(5):
+        assert d.note("UNKNOWN", "UNKNOWN", f"f{i}", msg_id=f"u{i}") == "dispatch"
+    data = json.loads(
+        (tmp_path / "bridge" / "state" / "a2a_digest_states.json").read_text("utf-8")
+    )
+    assert "UNKNOWN" not in data
+    assert len(_inbox_files(tmp_path / "bridge")) == 0
+
+
+def test_allowlist_unset_coalesces_everyone(tmp_path):
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.allowlist == frozenset()
+    assert d.note("ANY", "ANY", "m1") == "dispatch"
+    assert d.note("ANY", "ANY", "m2") == "buffer"
+
+
+# ── legacy migration (pre-P3 core state + crash-safe pending) ────────
+
+
+def test_legacy_core_state_adopted_on_first_load(tmp_path):
+    d = _bridge(tmp_path)
+    # the pre-P3 core's state file at the bridge_dir root (old schema)
+    (d / "a2a_digest_states.json").write_text(
+        json.dumps({"P1": {
+            "state": "digesting",
+            "buffer": [{"ts": time.time() - 2, "sender": "P1", "text": "alt"}],
+            "last_inbound_ts": time.time() - 5,
+            "digest_until": time.time() - 1,
+            "cooldown_until": 0.0,
+            "bridge": "a2a", "chat_type": "direct",
+        }}),
+        encoding="utf-8",
+    )
+    e = A2aDigest(d)
+    st = e.state("P1")
+    assert st["state"] == "digesting"
+    assert st["buffer"][0]["text"] == "alt"
+    # both ts keys mirrored; legacy provenance keys preserved
+    assert st["last_msg_ts"] == pytest.approx(st["last_inbound_ts"])
+    assert st["bridge"] == "a2a"
+    # the adopted window flushes as a bundle containing the old message
+    assert e.note("P1", "P1", "neu", msg_id="n1") == "flush"
+    msg = json.loads(_inbox_files(d)[0].read_text("utf-8"))
+    assert "[a2a digest: 2 messages from P1]" in msg["text"]
+    assert "alt" in msg["text"] and "neu" in msg["text"]
+    # the legacy file itself is left untouched (read-only adoption)
+    assert (d / "a2a_digest_states.json").exists()
+
+
+def test_legacy_pending_bundles_recovered(tmp_path):
+    d = _bridge(tmp_path)
+    (d / "a2a_pending_bundles.json").write_text(
+        json.dumps({"bundles": [
+            {"id": "a2ab_deadbeef", "peer": "P9", "text": "recovered bundle",
+             "bridge": "a2a", "chat_type": "direct", "ts": "x"},
+        ]}),
+        encoding="utf-8",
+    )
+    e = A2aDigest(d)
+    bundles = e.take_legacy_pending()
+    assert len(bundles) == 1
+    assert bundles[0]["peer"] == "P9"
+    assert bundles[0]["text"] == "recovered bundle"
+    # file handed over (renamed) — a second take finds nothing
+    assert (d / "a2a_pending_bundles.json.recovered").exists()
+    assert not (d / "a2a_pending_bundles.json").exists()
+    assert e.take_legacy_pending() == []
+
+
+def test_legacy_pending_bare_list_shape_accepted(tmp_path):
+    d = _bridge(tmp_path)
+    (d / "a2a_pending_bundles.json").write_text(
+        json.dumps([{"id": "a2ab_1", "peer": "PX", "text": "t"}]),
+        encoding="utf-8",
+    )
+    e = A2aDigest(d)
+    assert e.take_legacy_pending()[0]["peer"] == "PX"
+
+
+def test_no_legacy_files_no_problem(tmp_path):
+    e = A2aDigest(_bridge(tmp_path))
+    assert e.take_legacy_pending() == []
+    assert e.state("P1")["state"] == "active"

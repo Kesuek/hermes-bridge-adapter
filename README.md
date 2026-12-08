@@ -172,17 +172,21 @@ gateway gate after 2.0.
 
 **Adaptive buffer tuning** (per bridge, precedence: bridge config
 `bridge_<name>_<key>` / `<key>` → env → default). Since T-183 P2 ONE
-machine backs every buffering regime — the a2a digest (series trigger),
-unified adaptive (frequency trigger) and silent mode (always trigger) —
-and its knobs follow the same v2.0.1 pattern. The a2a digest keeps its
-`a2a_*` family unchanged:
+machine backs every buffering regime in the core — unified adaptive
+(frequency trigger) and silent mode (always trigger) — and its knobs
+follow the same v2.0.1 pattern. The **a2a digest runs in the a2a
+wrapper** since T-183 P3 (SDK engine `hermes_bridge_sdk/a2a_digest.py`,
+v2.0.1 defaults kept): the wrapper coalesces peer requests before the
+inbox write, so the core sees only single-message or bundle files. Its
+knobs live on the wrapper's environment:
 
-| Parameter | Env | Default | Meaning |
-|-----------|-----|---------|---------|
-| `a2a_serie_gap` | `BRIDGE_A2A_SERIE_GAP` | `20` | seconds — gap under which messages count as a series (opens the digest window) |
-| `a2a_digest_window` | `BRIDGE_A2A_DIGEST_WINDOW` | `25` | seconds — window lifetime once open, then flush |
-| `a2a_burst_cap` | `BRIDGE_A2A_BURST_CAP` | `8` | messages — flush immediately when reached |
-| `a2a_cooldown` | `BRIDGE_A2A_COOLDOWN` | `10` | seconds — post-flush cooldown (defers the next flush, never single messages) |
+| Parameter | Wrapper env | Default | Meaning |
+|-----------|-------------|---------|---------|
+| `A2A_SERIE_GAP` | — | `20` | seconds — gap under which messages count as a series (opens the digest window) |
+| `A2A_DIGEST_WINDOW` | — | `25` | seconds — window lifetime once open, then flush |
+| `A2A_BURST_CAP` | — | `8` | messages — flush immediately when reached |
+| `A2A_COOLDOWN` | — | `10` | seconds — post-flush cooldown (defers the next flush, never single messages) |
+| `A2A_DIGEST_ALLOWLIST` | — | unset | optional strict mode: csv of node ids — only these peers are coalesced; unlisted peers pass through one-by-one (unauthorized traffic is never buffered) |
 
 Unified threads (adaptive + silent modes) use the `buffer_*` family,
 resolved against the bridge the message arrived on:
@@ -197,10 +201,12 @@ resolved against the bridge the message arrived on:
 
 Authorization happens **before** buffering on every path: an
 unauthorized sender's message never enters any adaptive buffer — it
-falls through to the normal
-path, where the gateway gate decides (pairing / decline / ignore). Digest
-bundles dispatch with the **real** bridge provenance
-(`<bridge>~<target>`, original chat type), not a synthetic prefix.
+falls through to the normal path, where the gateway gate decides
+(pairing / decline / ignore). On the a2a wrapper this maps to the
+`A2A_DIGEST_ALLOWLIST` strict mode above (the wrapper has no core
+allowlist access). Digest bundles dispatch with the **real** bridge
+provenance (`<bridge>~<target>`, original chat type), not a synthetic
+prefix.
 
 ## Installation
 

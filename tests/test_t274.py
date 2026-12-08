@@ -420,32 +420,56 @@ def test_group_no_mention_receipt(tmp_path):
     assert receipt["drop_reason"] == "group_no_mention"
 
 
-def test_a2a_digest_buffer_and_bundle_receipts(tmp_path, monkeypatch):
-    """a2a digest buffering (no turn) and the flush (one bundle turn)."""
-    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "a2a")
+def test_a2a_bundle_and_echo_reach_ingest_ledger(tmp_path):
+    """T-183 P3: a2a traffic is wrapper-digested, so the core sees only
+    single-or-bundle files. The ingest ledger layer (T-274) is INDEPENDENT
+    of the digest and stays double-entry: the wrapper-engine bundle is
+    keyed + delivered as one turn, and a relay-stamped echo copy is keyed
+    + dropped — the ledger saw both."""
     a = _make_adapter(tmp_path)
+    from adapter import BridgeManifest
+
+    a._manifests["a2a"] = BridgeManifest(
+        name="a2a", service="a2a-service", target_format=["chat_id"],
+        capabilities=["text"],
+        inbound_rules={
+            "echo_marker": "[a2a-service echo]",
+            "drop_empty_from": "a2a-service",
+        },
+    )
     a._extra["allow_all"] = "true"
     a.handle_message = AsyncMock()
 
-    # Frame the first message as mid-series → buffered, no turn.
-    msg = {
-        "sender": "PEERTWO", "text": "von peer", "id": "p1",
-        "chat": {"id": "PEERTWO", "type": "direct"},
+    # the wrapper engine's bundle shape (deterministic id doubles as key)
+    bundle = {
+        "id": "a2a_digest_deadbeef", "type": "message", "sender": "PEERTWO",
+        "text": "[a2a digest: 2 messages from PEERTWO]\n[10:42] [PEERTWO] x",
+        "chat": {"id": "PEERTWO", "type": "direct", "name": "PEERTWO"},
+        "attachments": [], "reply_to": None,
+        "metadata": {"a2a_digest": True, "dedupe_key": "a2a_digest_deadbeef"},
     }
-    st = a._a2a_digest_state("PEERTWO")
-    st["last_inbound_ts"] = time.time()
-    r1 = _proc(a, "a2a", msg, tmp_path / "p1.json")
-    assert r1["delivered_to_agent"] is False
-    assert r1["drop_reason"] == "a2a_digest_buffered"
+    r1 = _proc(a, "a2a", bundle, tmp_path / "bundle.json")
+    assert r1["delivered_to_agent"] is True
+    assert r1["drop_reason"] is None
+    assert r1["dedupe_key"] == "a2a_digest_deadbeef"
+    assert a._is_seen_dedupe_key("a2a_digest_deadbeef")
 
-    # Expire the window; the next message triggers the bundle flush.
-    st2 = a._a2a_digest_state("PEERTWO")
-    st2["digest_until"] = time.time() - 1
-    st2["cooldown_until"] = 0.0
-    r2 = _proc(a, "a2a", {**msg, "id": "p2"}, tmp_path / "p2.json")
-    assert a.handle_message.await_count == 1, "bundle is one read-only turn"
-    assert r2["delivered_to_agent"] is True
-    assert r2["drop_reason"] is None
+    # a relay-stamped echo copy: ledger records at ingest, THEN drops
+    echo = {
+        "sender": "PEERTWO",
+        "text": "[a2a-service echo]   ",
+        "chat": {"id": "PEERTWO", "type": "direct"},
+        "metadata": {"dedupe_key": "hop-echo-key"},
+    }
+    r2 = _proc(a, "a2a", echo, tmp_path / "echo.json")
+    assert r2["delivered_to_agent"] is False
+    assert r2["drop_reason"] == "echo_marker_empty"
+    assert r2["dedupe_key"] == "hop-echo-key"
+    assert a._is_seen_dedupe_key("hop-echo-key")
+
+    # ONE agent turn total (the bundle); the echo never became one
+    assert a.handle_message.await_count == 1
+    assert "a2a digest:" in a.handle_message.await_args.args[0].text
 
 
 def test_receipt_jsonl_shape(tmp_path):

@@ -29,8 +29,10 @@ from .files import (
     write_status,
 )
 from .loops import drain_outbox_once, heartbeat_loop, outbox_loop
+from .a2a_digest import A2aDigest
 
 __all__ = [
+    "A2aDigest",
     "BridgeRunner",
     "load_last_seen",
     "save_last_seen",

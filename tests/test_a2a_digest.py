@@ -1,15 +1,21 @@
-"""Tests for the a2a digest (T-061E): adaptive coalesce outside unified threads.
+"""Tests for the a2a digest distribution (T-061E → T-183 P3).
 
-``mode=a2a`` — same digest machinery pattern as T-080/T-061, but with its
-own state file (``a2a_digest_states.json``), its own flush loop, and no
-unified-thread involvement. Runs against the ``adapter`` module directly,
-mirroring ``test_unified.py``.
+Since P3 the a2a digest lives in the WRAPPER (SDK engine
+``wrappers/hermes_bridge_sdk/a2a_digest.py``, covered in depth by
+``test_a2a_digest_engine.py``): requests are coalesced BEFORE the inbox
+write, so the core receives only single-message or bundle files and
+holds NO a2a digest code paths of its own (``A2A_DIGEST_BRIDGES`` env
+and the ``a2a_*`` knob family are gone — opt-in = running the wrapper).
 
-T-061F additions: crash-safe bundle outbox (persist before dispatch, clear
-after hand-off, timer recovery pass) and the deliberate post-flush cooldown
-divergence — the cooldown gates flushes, never interactive single messages
-(direct-messaging design goal: fast interactive turns between agents; the
-unified T-080 buffering rule belongs to the mute/read-only regime).
+This file pins the core side of that contract:
+
+- core passthrough  — a2a messages dispatch one-by-one (no buffering,
+  no buffered receipts) even if a client still sets the legacy env;
+- removal proof     — no digest symbols on the adapter;
+- bundle files      — an ordinary inbox JSON bundle dispatches as ONE
+  routable turn (T-061G: reply_expected=False via the service match);
+- T-274 layers      — the ingest ledger and the generic inbound_rules
+  echo hook are independent of the digest and keep firing.
 """
 import asyncio
 import json
@@ -61,181 +67,9 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
     from gateway.config import PlatformConfig
 
     bridge_dir = tmp_path / "bridge"
-    bridge_dir.mkdir()
+    bridge_dir.mkdir(exist_ok=True)
     cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir)})
     return BridgeAdapter(cfg)
-
-
-def _seed_series(a: BridgeAdapter, peer: str = "P1"):
-    """pass + buffer pair, then force the window open (elapsed)."""
-    assert a._a2a_note_digest(peer, peer, "m1") == "pass"
-    assert a._a2a_note_digest(peer, peer, "m2") == "buffer"
-    st = a._a2a_digest_state(peer)
-    st["digest_until"] = time.time() - 1  # window elapsed before m3 arrives
-
-
-# ── Bridge selection ────────────────────────────────────────────────
-
-
-def test_default_bridge_is_a2a(tmp_path):
-    a = _make_adapter(tmp_path)
-    assert a._a2a_digest_bridges() == frozenset({"a2a"})
-
-
-def test_env_off_disables_digest(tmp_path, monkeypatch):
-    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "off")
-    a = _make_adapter(tmp_path)
-    assert a._a2a_digest_bridges() == frozenset()
-
-
-# ── Decision machine ────────────────────────────────────────────────
-
-
-def test_first_message_passes_quiet_channel(tmp_path):
-    a = _make_adapter(tmp_path)
-    assert a._a2a_note_digest("PEERONE", "PEERONE", "hello") == "pass"
-
-
-def test_isolated_message_passes_again(tmp_path):
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1")
-    # backdate the previous inbound so the gap exceeds A2A_SERIE_GAP
-    a._a2a_digest_state("P1")["last_inbound_ts"] = time.time() - 120
-    assert a._a2a_note_digest("P1", "P1", "m2") == "pass"
-
-
-def test_series_opens_window_and_buffers(tmp_path):
-    a = _make_adapter(tmp_path)
-    assert a._a2a_note_digest("P1", "P1", "m1") == "pass"
-    assert a._a2a_note_digest("P1", "P1", "m2") == "buffer"
-    st = a._a2a_digest_state("P1")
-    assert st["state"] == "digesting"
-    assert len(st["buffer"]) == 1
-    assert st["buffer"][0]["text"] == "m2"
-
-
-def test_window_elapsed_next_entry_flushes_bundle(tmp_path):
-    a = _make_adapter(tmp_path)
-    _seed_series(a)
-    out = a._a2a_note_digest("P1", "P1", "m3")
-    assert out.startswith("[a2a digest: 2 messages")
-    assert "m2" in out and "m3" in out
-
-
-def test_burst_cap_flushes_regardless(tmp_path):
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1")
-    assert a._a2a_note_digest("P1", "P1", "m2") == "buffer"
-    st = a._a2a_digest_state("P1")
-    st["digest_until"] = time.time() + 9999  # window open forever → cap decides
-    for i in range(6):
-        assert a._a2a_note_digest("P1", "P1", f"b{i}") == "buffer"
-    out = a._a2a_note_digest("P1", "P1", "b7")
-    assert out.startswith("[a2a digest: 8 messages")
-
-
-def test_state_survives_adapter_reload(tmp_path):
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1")
-    a._a2a_note_digest("P1", "P1", "m2")
-    from gateway.config import PlatformConfig
-
-    cfg = PlatformConfig(
-        enabled=True, extra={"bridge_dir": str(tmp_path / "bridge")}
-    )
-    b = BridgeAdapter(cfg)
-    b._load_a2a_digest_states()
-    st = b._a2a_digest_state("P1")
-    assert st["state"] == "digesting"
-    assert st["buffer"][0]["text"] == "m2"
-
-
-# ── Timer side ──────────────────────────────────────────────────────
-
-
-def test_timer_flushes_idle_bundle(tmp_path):
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1")
-    a._a2a_note_digest("P1", "P1", "m2")
-    st = a._a2a_digest_state("P1")
-    st["digest_until"] = time.time() - 1
-    a.handle_message = AsyncMock()
-    asyncio.run(a._flush_a2a_digests())
-    a.handle_message.assert_awaited_once()
-    ev = a.handle_message.await_args.args[0]
-    assert "m2" in ev.text
-    assert ev.source.chat_id == "a2a~P1"  # T-061G: routable session
-    assert ev.source.chat_type == "direct"
-    assert a._a2a_digest_state("P1")["state"] == "active"
-
-
-def test_timer_defers_during_cooldown(tmp_path):
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1")
-    a._a2a_note_digest("P1", "P1", "m2")
-    st = a._a2a_digest_state("P1")
-    st["cooldown_until"] = time.time() + 9999
-    a.handle_message = AsyncMock()
-    asyncio.run(a._flush_a2a_digests())
-    a.handle_message.assert_not_awaited()
-    assert a._a2a_digest_state("P1")["state"] == "digesting"
-
-
-# ── T-061F: crash-safe bundle outbox ────────────────────────────────
-
-
-def test_flush_persists_pending_outbox_then_clears_after_handoff(tmp_path):
-    a = _make_adapter(tmp_path)
-    _seed_series(a)
-    text = a._a2a_note_digest("P1", "P1", "m3")
-    assert text.startswith("[a2a digest: 2 messages")
-    # the flush left the bundle in the pending outbox file until hand-off
-    pending_file = tmp_path / "bridge" / "a2a_pending_bundles.json"
-    raw = json.loads(pending_file.read_text("utf-8"))
-    assert len(raw["bundles"]) == 1
-    assert raw["bundles"][0]["peer"] == "P1"
-    assert raw["bundles"][0]["text"] == text
-    # hand-off: dispatch clears the entry — and the file, when it is empty
-    a.handle_message = AsyncMock()
-    asyncio.run(a._dispatch_a2a_bundle("P1", text))
-    assert a._a2a_pending_entries() == []
-    assert not pending_file.exists()
-
-
-def test_flush_timer_recovers_undelivered_bundle(tmp_path):
-    a = _make_adapter(tmp_path)
-    # simulate a crash between flush and dispatch: a stale pending entry
-    stale = {"id": "a2ab_deadbeef", "peer": "P9", "text": "recovered bundle", "ts": "x"}
-    (tmp_path / "bridge" / "a2a_pending_bundles.json").write_text(
-        json.dumps([stale]), encoding="utf-8"
-    )
-    a.handle_message = AsyncMock()
-    asyncio.run(a._flush_a2a_digests())
-    a.handle_message.assert_awaited_once()
-    ev = a.handle_message.await_args.args[0]
-    assert ev.text == "recovered bundle"
-    assert ev.source.chat_id == "a2a~P9"  # T-061G: routable session
-    # delivered → recovered entry cleared
-    assert a._a2a_pending_entries() == []
-
-
-# ── T-061F: deliberately divergent cooldown (interactive stays instant) ──
-
-
-def test_single_message_after_flush_is_not_gated_by_cooldown(tmp_path):
-    a = _make_adapter(tmp_path)
-    _seed_series(a)
-    text = a._a2a_note_digest("P1", "P1", "m3")
-    assert text.startswith("[a2a digest:")  # flushed → cooldown_until set
-    st = a._a2a_digest_state("P1")
-    assert st["cooldown_until"] > time.time()  # post-flush cooldown active
-    # an isolated message within the cooldown window (gap > series gap):
-    # the interactive turn must dispatch immediately — the post-flush
-    # cooldown gates flushes, never interactive single messages
-    st["last_inbound_ts"] = time.time() - 60  # not a series
-    assert a._a2a_note_digest("P1", "P1", "solo") == "pass"
-
-# ── T-061G: a2a echo-loop guard + routable bundle sessions ────────────
 
 
 def _with_manifest(a, bridge: str, service: str, inbound_rules=None):
@@ -251,6 +85,121 @@ def _with_manifest(a, bridge: str, service: str, inbound_rules=None):
         target_format=["chat_id"], capabilities=["text"],
         inbound_rules=inbound_rules,
     )
+
+
+# ── Removal proof: the core holds no a2a digest code paths ───────────
+
+
+def test_core_has_no_a2a_digest_codepaths(tmp_path):
+    a = _make_adapter(tmp_path)
+    forgone = (
+        "_a2a_note_digest", "_a2a_digest_bridges", "_a2a_digest_state",
+        "_a2a_param", "_dispatch_a2a_bundle", "_flush_a2a_digests",
+        "_a2a_pending_append", "_load_a2a_digest_states",
+        "_buffer_profile_series",
+    )
+    for name in forgone:
+        assert not hasattr(a, name), f"core still has {name}"
+    for const in ("A2A_BRIDGE_DEFAULT", "A2A_SERIE_GAP", "A2A_DIGEST_WINDOW", "A2A_BURST_CAP"):
+        assert not hasattr(a, const), f"core still has {const}"
+
+
+def test_legacy_digest_env_is_ignored_no_buffering(tmp_path, monkeypatch):
+    """A client that still sets A2A_DIGEST_BRIDGES gets pass-through:
+    both rapid series messages dispatch as their own turns (no bundle,
+    no a2a_digest_buffered receipt)."""
+    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "a2a")
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    a.handle_message = AsyncMock()
+
+    async def send(i):
+        return await a._process_incoming("a2a", {
+            "sender": "PEER", "text": f"m{i}", "id": f"m{i}",
+            "chat": {"id": "PEER", "type": "direct"},
+        }, tmp_path / f"m{i}.json")
+
+    r1 = asyncio.run(send(1))
+    r2 = asyncio.run(send(2))
+    assert a.handle_message.await_count == 2
+    assert r1["delivered_to_agent"] is True and r1["drop_reason"] is None
+    assert r2["delivered_to_agent"] is True and r2["drop_reason"] is None
+    # no digest state file was written
+    assert not (tmp_path / "bridge" / "a2a_digest_states.json").exists()
+
+
+# ── Bundle files dispatch on the generic path ────────────────────────
+
+
+def test_bundle_file_dispatches_as_one_routable_turn(tmp_path):
+    """A bundle inbox file (the wrapper engine's exact shape) is ONE turn:
+    routable session (a2a~<peer>), T-061G silence semantics, and the
+    generic dispatch path's routing context."""
+    a = _make_adapter(tmp_path)
+    _with_manifest(a, "a2a", "a2a-service")
+    a._extra["allow_all"] = "true"
+    a.handle_message = AsyncMock()
+    bundle_text = (
+        "[a2a digest: 2 messages from PEER]\n"
+        "[10:42] [PEER] first\n"
+        "[10:43] [PEER] second"
+    )
+    bundle_id = "a2a_digest_abc123"
+
+    async def run():
+        return await a._process_incoming("a2a", {
+            "id": bundle_id,
+            "type": "message",
+            "sender": "PEER",
+            "text": bundle_text,
+            "chat": {"id": "PEER", "type": "direct", "name": "PEER"},
+            "attachments": [],
+            "reply_to": None,
+            "metadata": {"a2a_digest": True, "a2a_digest_count": 2,
+                         "dedupe_key": bundle_id},  # engine-stamped (T-274)
+        }, tmp_path / "bundle.json")
+
+    receipt = asyncio.run(run())
+    assert a.handle_message.await_count == 1
+    ev = a.handle_message.await_args.args[0]
+    assert bundle_text in ev.text
+    assert "Message from PEER, bridge a2a, reply to a2a~PEER" in ev.text
+    assert ev.source.chat_id == "a2a~PEER"  # T-061G: routable session
+    assert ev.reply_expected is False       # T-061G: silence legitimate
+    assert receipt["delivered_to_agent"] is True
+    assert receipt["drop_reason"] is None
+    assert receipt["dedupe_key"] == bundle_id  # ledger keyed this bundle
+    assert a._is_seen_dedupe_key(bundle_id)    # recorded at ingest
+
+
+def test_bundle_redelivery_is_dropped_by_the_ledger(tmp_path):
+    """A replayed bundle file (crash-race redelivery, same engine-stamped
+    key) hits the persisted T-274 ledger and is dropped — one turn total."""
+    a = _make_adapter(tmp_path)
+    _with_manifest(a, "a2a", "a2a-service")
+    a._extra["allow_all"] = "true"
+    a.handle_message = AsyncMock()
+    bundle_id = "a2a_digest_abc123"
+    data = {
+        "id": bundle_id, "type": "message", "sender": "PEER",
+        "text": "[a2a digest: 2 messages from PEER]\n[10:42] [PEER] x",
+        "chat": {"id": "PEER", "type": "direct", "name": "PEER"},
+        "attachments": [], "reply_to": None,
+        "metadata": {"a2a_digest": True, "dedupe_key": bundle_id},
+    }
+
+    async def send():
+        return await a._process_incoming("a2a", dict(data), tmp_path / "bundle.json")
+
+    r1 = asyncio.run(send())
+    assert r1["delivered_to_agent"] is True
+    r2 = asyncio.run(send())
+    assert a.handle_message.await_count == 1  # still ONE turn
+    assert r2["delivered_to_agent"] is False
+    assert r2["drop_reason"] == "dedupe_key_seen"  # T-274 layer, not T-100
+
+
+# ── T-061G/T-274: echo layers unchanged by the digest deletion ───────
 
 
 def test_echo_marker_empty_payload_dropped(tmp_path):
@@ -293,6 +242,27 @@ def test_echo_marker_real_payload_delivered_stripped(tmp_path):
     assert event.reply_expected is False
 
 
+def test_echo_files_still_reach_the_ingest_ledger(tmp_path):
+    """Echo-Doppelschicht: a relay-stamped echo copy's ingest ledger entry
+    was recorded BEFORE the rules drop (T-274 — the ledger saw it even
+    though the turn never happened)."""
+    a = _make_adapter(tmp_path)
+    _with_manifest(a, "a2a", "a2a-service")
+    a.handle_message = AsyncMock()
+
+    async def run():
+        return await a._process_incoming("a2a", {
+            "sender": "P1", "text": "[a2a-service echo]   ",
+            "chat": {"id": "P1", "type": "direct"},
+            "metadata": {"dedupe_key": "hop-echo-key"},  # relay-stamped copy
+        }, tmp_path / "e1.json")
+
+    receipt = asyncio.run(run())
+    assert receipt["drop_reason"] == "echo_marker_empty"
+    assert receipt["dedupe_key"] == "hop-echo-key"  # ledger keyed it at ingest
+    assert a._is_seen_dedupe_key("hop-echo-key")
+
+
 def test_agent_service_empty_ack_dropped_media_only_passes(tmp_path):
     """a2a-service empty payload (no attachments) → ack-drop; a media-only
     message (empty text + attachments) still flows."""
@@ -323,20 +293,6 @@ def test_agent_service_empty_ack_dropped_media_only_passes(tmp_path):
     # Every a2a-service turn is an agent-transport turn: silence OK.
     event = a.handle_message.await_args[0][0]
     assert event.reply_expected is False
-
-
-def test_bundle_session_is_routable_and_silent_ok(tmp_path):
-    """T-061G: digest bundle turns carry the ROUTABLE chat_id
-    (a2a~<peer>) + reply_expected=False — a bare peer id made every
-    digest turn a reply-less, non-routable session."""
-    a = _make_adapter(tmp_path)
-    a.handle_message = AsyncMock()
-    asyncio.run(a._dispatch_a2a_bundle("PEERTWO", "[a2a digest: 1 messages from PEERTWO]\nx"))
-    event = a.handle_message.await_args[0][0]
-    assert event.source.chat_id == "a2a~PEERTWO"
-    assert event.reply_expected is False
-    # Crash-safe pending entry cleared after the hand-off.
-    assert a._a2a_pending_entries() == []
 
 
 def test_human_bridge_media_message_is_not_dropped(tmp_path):
@@ -371,143 +327,3 @@ def test_human_bridge_turns_keep_reply_expected_none(tmp_path):
     asyncio.run(run())
     event = a.handle_message.await_args[0][0]
     assert event.reply_expected is None
-
-
-# ── T-182: auth BEFORE buffering + real-bridge bundle source ──────────
-
-
-def _a2a_adapter(tmp_path: Path, allowed: str = "") -> BridgeAdapter:
-    """BridgeAdapter with bridge_dir + a2a in the digest set."""
-    from gateway.config import PlatformConfig
-
-    bridge_dir = tmp_path / "bridge"
-    bridge_dir.mkdir(exist_ok=True)
-    extra = {"bridge_dir": str(bridge_dir), "allowed_users": allowed}
-    cfg = PlatformConfig(enabled=True, extra=extra)
-    return BridgeAdapter(cfg)
-
-
-def test_bridge_provenance_stamped_in_state(tmp_path):
-    """T-182: the digest state records the real bridge + chat_type."""
-    a = _make_adapter(tmp_path)
-    assert a._a2a_note_digest("P1", "P1", "m1", bridge="novaforge") == "pass"
-    a._a2a_note_digest("P1", "P1", "m2", bridge="novaforge")
-    st = a._a2a_digest_state("P1")
-    assert st["bridge"] == "novaforge"
-    assert st["chat_type"] == "direct"
-
-
-def test_burst_pending_entry_carries_bridge(tmp_path):
-    """T-182: the crash-safe pending entry keeps bridge provenance."""
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1", bridge="novaforge")  # pass
-    text = ""
-    for i in range(2, a.A2A_BURST_CAP + 2):  # buffer reaches burst cap → flush
-        out = a._a2a_note_digest("P1", "P1", f"m{i}", bridge="novaforge")
-        text = out
-    assert text.startswith("[a2a digest:")
-    entry = a._a2a_pending_entries()[-1]
-    assert entry["bridge"] == "novaforge"
-    assert entry["chat_type"] == "direct"
-
-
-def test_bundle_source_uses_real_bridge(tmp_path):
-    """T-182 (teknium #3): bundle source = <bridge>~<peer>, original
-    chat_type — no hardcoded a2a~ prefix."""
-    a = _make_adapter(tmp_path)
-    a.handle_message = AsyncMock()
-    asyncio.run(a._dispatch_a2a_bundle(
-        "P1", "bundle", bridge="novaforge", chat_type="group",
-    ))
-    ev = a.handle_message.await_args.args[0]
-    assert ev.source.chat_id == "novaforge~P1"
-    assert ev.source.chat_type == "group"
-    assert ev.source.user_id == "novaforge~P1"
-
-
-def test_bundle_source_falls_back_to_state_provenance(tmp_path):
-    """T-182: recovery pass without explicit bridge reads the state."""
-    a = _make_adapter(tmp_path)
-    a._a2a_note_digest("P1", "P1", "m1", bridge="novaforge")
-    a.handle_message = AsyncMock()
-    asyncio.run(a._dispatch_a2a_bundle("P1", "recovered"))
-    ev = a.handle_message.await_args.args[0]
-    assert ev.source.chat_id == "novaforge~P1"
-
-
-def test_unauthorized_sender_is_not_buffered(tmp_path, monkeypatch):
-    """T-182 (teknium #3): authorize BEFORE buffering — an unauthorized
-    sender's message never enters the digest state; it falls through to
-    the normal path where the core gate decides."""
-    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "a2a")
-    a = _a2a_adapter(tmp_path, allowed="a2a~P1")
-    a.handle_message = AsyncMock()
-
-    async def run():
-        return await a._process_incoming("a2a", {
-            "sender": "P2", "text": "hi",
-            "chat": {"id": "P2", "type": "direct"},
-        }, tmp_path / "u1.json")
-
-    asyncio.run(run())
-    # not buffered...
-    state = a._a2a_digest_state("P2")
-    assert state["buffer"] == []
-    assert state["state"] == "active"
-    # ...and dispatched straight down the normal path (core gate decides)
-    assert a.handle_message.await_count == 1
-
-
-def test_authorized_sender_is_still_buffered(tmp_path, monkeypatch):
-    """T-182: the general flow stays auth → buffer for authorized senders."""
-    monkeypatch.setenv("A2A_DIGEST_BRIDGES", "a2a")
-    a = _a2a_adapter(tmp_path, allowed="a2a~P1")
-    a.handle_message = AsyncMock()
-
-    async def send(peer, text):
-        return await a._process_incoming("a2a", {
-            "sender": peer, "text": text,
-            "chat": {"id": peer, "type": "direct"},
-        }, tmp_path / f"u_{peer}_{text}.json")
-
-    # m1: quiet channel → immediate pass-through dispatch (1 turn)
-    asyncio.run(send("P1", "hello"))
-    # m2 within the series gap → opens the digest window, buffered
-    asyncio.run(send("P1", "second"))
-    assert a.handle_message.await_count == 1
-    state = a._a2a_digest_state("P1")
-    assert state["state"] == "digesting"
-    assert state["buffer"][0]["text"] == "second"
-    assert state["bridge"] == "a2a"
-
-
-# ── T-182: a2a digest parameters configurable per bridge ─────────────
-
-
-def test_a2a_param_env_override(tmp_path, monkeypatch):
-    a = _make_adapter(tmp_path)
-    monkeypatch.setenv("BRIDGE_A2A_SERIE_GAP", "5")
-    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 5.0
-
-
-def test_a2a_param_bridge_extra_wins_over_env(tmp_path, monkeypatch):
-    from gateway.config import PlatformConfig
-
-    monkeypatch.setenv("BRIDGE_A2A_SERIE_GAP", "5")
-    cfg = PlatformConfig(enabled=True, extra={
-        "bridge_dir": str(tmp_path / "b"),
-        "bridge_a2a_a2a_serie_gap": "3",
-    })
-    a = BridgeAdapter(cfg)
-    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 3.0
-
-
-def test_a2a_param_bad_value_uses_default(tmp_path, monkeypatch):
-    a = _make_adapter(tmp_path)
-    monkeypatch.setenv("BRIDGE_A2A_BURST_CAP", "banana")
-    assert a._a2a_param("a2a", "a2a_burst_cap", 8.0) == 8.0
-
-
-def test_a2a_param_default_when_unset(tmp_path):
-    a = _make_adapter(tmp_path)
-    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 20.0

@@ -1,17 +1,23 @@
 """Tests for T-183 P2: ONE generic adaptive buffer machine.
 
-T-061 (unified adaptive), T-061E (a2a digest) and T-059 (silent mode)
-are unified onto ``_buffer_note``/``_buffer_render``/``_buffer_flush``
-with per-bridge profiles resolved via the v2.0.1 pattern
+T-061 (unified adaptive) and T-059 (silent mode) are unified onto
+``_buffer_note``/``_buffer_render``/``_buffer_flush`` with per-bridge
+profiles resolved via the v2.0.1 pattern
 (``bridge_<name>_<key>`` → env → default).
+
+T-183 P3: the a2a digest (T-061E) moved into the wrapper (SDK engine
+``a2a_digest.py``, covered by ``test_a2a_digest_engine.py``). The core
+machine keeps its GENERIC series trigger (no in-core caller anymore —
+pinned here via hand-built profiles), serves the unified regimes only,
+and the one flush timer sweeps silent-mode threads only.
 
 P2 acceptance groups (task body):
 - Relay vor Buffer   — the T-063 relay fires BEFORE a message is buffered.
 - silent-Flush-Marker — every silent flush carries the read-only marker.
 - T-274-Keys         — the dedupe ledger precedes the buffer; buffered
   messages keep their ledger entry (replay → dedupe_key_seen).
-- Migration          — pre-machine states (a2a_digest_states.json,
-  adaptive blocks in unified_threads.json) still load and continue.
+- Migration          — pre-machine states (adaptive blocks in
+  unified_threads.json) still load and continue.
 - Unauthorized never buffered — machine-wide rule (v2.0.1 a2a behavior).
 """
 import asyncio
@@ -321,11 +327,68 @@ def test_buffer_param_bad_value_uses_default(tmp_path, monkeypatch):
     assert a._buffer_param("imsg", "buffer_cooldown", 10.0) == 10.0
 
 
-def test_a2a_params_still_resolve_via_a2a_family(tmp_path, monkeypatch):
-    """Zero break: the a2a instance keeps its ``a2a_*`` knob family."""
+def test_series_trigger_generic_profile(tmp_path):
+    """The machine's generic series trigger stays a machine capability
+    (no in-core caller since T-183 P3 — the a2a wrapper runs its own
+    engine) and keeps its fixed-window semantics: gap <= serie_gap opens
+    the window, the buffer flushes on the fixed deadline."""
     a = _make_adapter(tmp_path)
-    monkeypatch.setenv("BRIDGE_A2A_SERIE_GAP", "9")
-    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 9.0
+    series = {
+        "trigger": "series", "ts_key": "last_inbound_ts",
+        "serie_gap": 20.0, "digest_window": 25.0, "burst_cap": 8,
+        "cooldown": 10.0, "sliding": False,
+        "window_30": 0.0, "window_60": 0.0, "threshold_30": 0, "threshold_60": 0,
+        "header": "[Series: {n} messages from {peer}]", "marker": "",
+    }
+    st = _adaptive_blank()
+    now = time.time()
+    st["last_inbound_ts"] = now - 120  # isolated → gap far over the series gap
+    act, detail = a._buffer_note(st, "u1", "m1", series, peer="P1")
+    assert (act, detail) == ("dispatch", "")
+    act, detail = a._buffer_note(st, "u1", "m2", series, peer="P1")
+    assert act == "buffer" and detail == "flip"
+    # fixed window: buffering more does NOT re-arm the deadline
+    act, detail = a._buffer_note(st, "u1", "m3", series, peer="P1")
+    assert act == "buffer"
+    st["digest_until"] = time.time() - 1  # window elapsed → due
+    out = a._buffer_flush(st, series, peer="P1")
+    assert out is not None and out.startswith("[Series: 2 messages from P1]")
+    assert "m2" in out and "m3" in out
+    assert st["state"] == "active" and st["buffer"] == []
+
+
+def test_series_trigger_sliding_off_keeps_hard_deadline(tmp_path):
+    """sliding=False: buffered messages never push the flush deadline out."""
+    a = _make_adapter(tmp_path)
+    series = {
+        "trigger": "series", "ts_key": "last_inbound_ts",
+        "serie_gap": 20.0, "digest_window": 25.0, "burst_cap": 0,
+        "cooldown": 0.0, "sliding": False,
+        "window_30": 0.0, "window_60": 0.0, "threshold_30": 0, "threshold_60": 0,
+        "header": "[Series: {n}]", "marker": "",
+    }
+    st = _adaptive_blank()
+    now = time.time()
+    st["last_inbound_ts"] = now - 5  # gap under the series gap → flip
+    act, detail = a._buffer_note(st, "u1", "m1", series, peer="P1")
+    assert act == "buffer" and detail == "flip"
+    st = _adaptive_blank()
+    st["state"] = "digesting"
+    st["digest_until"] = now + 1.0
+    st["last_inbound_ts"] = now
+    for i in range(3):
+        a._buffer_note(st, "u1", f"x{i}", series, peer="P1")
+    # the deadline did NOT move out after 3 more buffered messages
+    assert st["digest_until"] == pytest.approx(now + 1.0)
+
+
+def _adaptive_blank() -> dict:
+    """A blank machine state (the shape _adaptive_state initializes)."""
+    return {
+        "state": "active", "buffer": [],
+        "last_msg_ts": 0.0, "last_inbound_ts": 0.0,
+        "digest_until": 0.0, "cooldown_until": 0.0,
+    }
 
 
 def test_unified_burst_cap_off_by_default(tmp_path):
@@ -417,42 +480,6 @@ def test_legacy_unified_adaptive_state_still_works(tmp_path):
     assert r2["delivered_to_agent"] is True
 
 
-def test_legacy_a2a_digest_state_still_works(tmp_path):
-    """A pre-machine a2a digest state (no last_msg_ts) continues: the
-    open window flushes as one a2a bundle on the next inbound."""
-    a = _make_adapter(tmp_path)
-    a._extra["allow_all"] = "true"
-    a.handle_message = AsyncMock()
-    a._a2a_digest_states = {
-        "P1": {
-            "state": "digesting",
-            "buffer": [{"ts": time.time() - 2, "sender": "P1", "text": "alt"}],
-            "last_inbound_ts": time.time() - 40,
-            "digest_until": time.time() - 1,  # window elapsed
-            "cooldown_until": 0.0,
-            "bridge": "a2a",
-            "chat_type": "direct",
-        },
-    }
-    a._save_a2a_digest_states()
-    # fresh adapter + reload proves the persisted legacy state round-trips
-    from gateway.config import PlatformConfig
-
-    b = BridgeAdapter(PlatformConfig(
-        enabled=True, extra={"bridge_dir": str(tmp_path / "bridge")}
-    ))
-    b._extra["allow_all"] = "true"
-    b.handle_message = AsyncMock()
-    b._load_a2a_digest_states()  # (normally done by connect())
-
-    text = b._a2a_note_digest("P1", "P1", "neu", bridge="a2a", chat_type="direct")
-    assert text.startswith("[a2a digest: 2 messages from P1]")
-    assert "alt" in text and "neu" in text
-    assert b._a2a_digest_state("P1")["state"] == "active"
-    # the bundle is persisted in the crash-safe outbox before hand-off
-    assert len(b._a2a_pending_entries()) == 1
-
-
 def test_machine_writes_both_timestamp_keys(tmp_path):
     """Versionless schema extension: the machine keeps the native key
     per family and mirrors it, so old states load under new code and
@@ -464,17 +491,13 @@ def test_machine_writes_both_timestamp_keys(tmp_path):
     assert st1["last_msg_ts"] >= now - 5
     assert st1["last_inbound_ts"] >= now - 5  # mirrored for round-trips
 
-    a._a2a_note_digest("P1", "P1", "hello")
-    st2 = a._a2a_digest_state("P1")
-    assert st2["last_inbound_ts"] >= now - 5
-    assert st2["last_msg_ts"] >= now - 5  # mirrored for round-trips
-
 
 # ── ONE flush timer ──────────────────────────────────────────────────
 
 
-def test_merged_flush_timer_sweeps_a2a_and_silent(tmp_path):
-    """_flush_due_buffers covers BOTH stores (a2a + silent threads)."""
+def test_flush_timer_sweeps_silent_windows(tmp_path):
+    """The ONE flush task's sweep covers the silent-mode thread store
+    (since T-183 P3 the a2a digest timers live in the wrapper engine)."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
@@ -485,17 +508,9 @@ def test_merged_flush_timer_sweeps_a2a_and_silent(tmp_path):
     _proc(a, "imsg", _msg("solo"), tmp_path / "f1.json")
     ast = a._adaptive_state(name)
     ast["digest_until"] = time.time() - 1
-    # a2a peer: open window, due — m1 was already a pass-through turn, so
-    # the sweep bundle contains only the buffered series message (m2).
-    a._a2a_note_digest("P1", "P1", "m1")
-    a._a2a_note_digest("P1", "P1", "m2")
-    a2a_st = a._a2a_digest_state("P1")
-    a2a_st["digest_until"] = time.time() - 1
-    a2a_st["last_inbound_ts"] = time.time() - 1
 
-    asyncio.run(a._flush_due_buffers())
+    asyncio.run(a._flush_due_silent_digests())
 
-    assert a.handle_message.await_count == 2
+    a.handle_message.assert_awaited_once()
     texts = [c.args[0].text for c in a.handle_message.await_args_list]
-    assert any("[a2a digest: 1 messages" in t and "m2" in t for t in texts)
     assert any(SILENT_MARKER in t for t in texts)
