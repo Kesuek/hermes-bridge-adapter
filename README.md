@@ -281,3 +281,22 @@ People who took the time to report bugs and fix them — this project is better 
 | [@teknium1](https://github.com/teknium1) | [#1](https://github.com/Kesuek/hermes-bridge-adapter/pull/1) — `hermes_yaml` import falls back to `pyyaml` when unavailable (Hermes v0.21.5 compatibility) |
 | [@ivan-rivera-projects](https://github.com/ivan-rivera-projects) | [#2](https://github.com/Kesuek/hermes-bridge-adapter/issues/2) — detailed report of the YAML-list `mention_patterns` crash; [#3](https://github.com/Kesuek/hermes-bridge-adapter/pull/3) — fix: YAML-list options stay lists, one bad mention pattern no longer aborts polling |
 
+## Disclosure
+
+- The adapter runs inside the Hermes gateway and touches only files under its
+  `BRIDGE_DIR` (`registry/`, `inbox/`, `outbox/`, `status/`, `media/`) plus its
+  own persistence files there. No telemetry, no calls to third-party services.
+- The bundled **wrappers** (`wrappers/imsg-wrapper.py`, `wrappers/talk-wrapper.py`,
+  `wrappers/mail-wrapper.py`, shared SDK in `wrappers/hermes_bridge_sdk/`) are
+  separate long-running services an operator starts (e.g. as systemd user
+  services). On the operator's behalf they may:
+  - open outbound network connections to the configured platform (SSH to a
+    remote Mac for iMessage, the Nextcloud Talk API, IMAP/SMTP for mail via the
+    `himalaya` CLI),
+  - read and write the shared bridge directories and cached attachments under
+    `media/<bridge>/`,
+  - run their platform CLI tools (`imsg`, `himalaya`) as configured.
+- Credentials (SSH keys, macOS sign-in, `himalaya` config) live only in each
+  wrapper's own configuration/environment as the operator chooses; the adapter
+  never stores, reads or forwards platform credentials.
+
