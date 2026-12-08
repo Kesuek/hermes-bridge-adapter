@@ -203,7 +203,7 @@ idle → active → digesting
 
 State + buffer persist in `unified_threads.json` (the `_adaptive` block), so a gateway restart doesn't lose the in-flight digest window. Adaptive only applies in **`participant`** mode. `silent` reuses the same buffer but always collects (mute switch), not just under high frequency.
 
-The thresholds and intervals are class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`).
+Since T-183 P2 the unified adaptive window, the silent buffer and the a2a digest all run on ONE generic buffer machine (`_buffer_note`/`_buffer_flush`). The defaults stay the class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`); each knob can also be overridden per bridge with the v2.0.1 resolution pattern — bridge config `bridge_<name>_buffer_<knob>` / `buffer_<knob>` → env `BRIDGE_BUFFER_<KNOB>` → default (knobs: `window_30`, `window_60`, `threshold_30`, `threshold_60`, `digest_window`, `burst_cap` — `0` = off, v2.0.1 unified semantics — and `cooldown`). The machine writes both timestamp keys (`last_msg_ts` and `last_inbound_ts`) into the state, so pre-machine states keep working and states round-trip across versions (versionless schema extension).
 
 ## Reply-to chains across bridges
 

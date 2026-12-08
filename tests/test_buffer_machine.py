@@ -1,0 +1,501 @@
+"""Tests for T-183 P2: ONE generic adaptive buffer machine.
+
+T-061 (unified adaptive), T-061E (a2a digest) and T-059 (silent mode)
+are unified onto ``_buffer_note``/``_buffer_render``/``_buffer_flush``
+with per-bridge profiles resolved via the v2.0.1 pattern
+(``bridge_<name>_<key>`` → env → default).
+
+P2 acceptance groups (task body):
+- Relay vor Buffer   — the T-063 relay fires BEFORE a message is buffered.
+- silent-Flush-Marker — every silent flush carries the read-only marker.
+- T-274-Keys         — the dedupe ledger precedes the buffer; buffered
+  messages keep their ledger entry (replay → dedupe_key_seen).
+- Migration          — pre-machine states (a2a_digest_states.json,
+  adaptive blocks in unified_threads.json) still load and continue.
+- Unauthorized never buffered — machine-wide rule (v2.0.1 a2a behavior).
+"""
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from adapter import BridgeAdapter  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _register_platform():
+    """Register ``bridge-adapter`` so Platform("bridge-adapter") resolves."""
+    from gateway.platform_registry import platform_registry
+    from adapter import register
+
+    class _Ctx:
+        def __init__(self):
+            self.names = []
+
+        def register_platform(self, *, name, **kwargs):
+            from gateway.platform_registry import PlatformEntry
+
+            entry = PlatformEntry(
+                name=name,
+                adapter_factory=kwargs.get("adapter_factory"),
+                check_fn=kwargs.get("check_fn"),
+                **{
+                    k: v for k, v in kwargs.items()
+                    if k not in ("adapter_factory", "check_fn")
+                },
+            )
+            platform_registry.register(entry)
+            self.names.append(name)
+
+    if not platform_registry.is_registered("bridge-adapter"):
+        register(_Ctx())
+    yield
+
+
+def _make_adapter(tmp_path: Path, extra: dict = None) -> BridgeAdapter:
+    """Build a BridgeAdapter wired to a temporary bridge_dir."""
+    from gateway.config import PlatformConfig
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(exist_ok=True)
+    base = {"bridge_dir": str(bridge_dir)}
+    base.update(extra or {})
+    cfg = PlatformConfig(enabled=True, extra=base)
+    return BridgeAdapter(cfg)
+
+
+SILENT_MARKER = "[Silent digest — read only, do not reply]"
+
+
+def _mk_thread(a: BridgeAdapter, name: str = "team") -> str:
+    """imsg+talk members; a2a member too (mirrors test_t274)."""
+    a._load_unified_threads()
+    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, name)
+    a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, name)
+    a._cmd_unified_join("a2a", {"sender": "n1", "chat": {"id": "n1"}}, name)
+    return name
+
+
+def _proc(a: BridgeAdapter, bridge: str, data: dict, filepath: Path):
+    """Run _process_incoming and return its receipt."""
+
+    async def run():
+        return await a._process_incoming(bridge, dict(data), filepath)
+
+    return asyncio.run(run())
+
+
+def _msg(text: str, chat_id: str = "u1", **kw) -> dict:
+    d = {"sender": "ronny", "text": text, "chat": {"id": chat_id, "type": "direct"}}
+    d.update(kw)
+    return d
+
+
+def _all_outbox(a: BridgeAdapter, bridge: str) -> list[dict]:
+    d = a._bridge_dir / "outbox" / bridge
+    if not d.exists():
+        return []
+    return [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    ]
+
+
+# ── Relay vor Buffer (T-063 relay runs BEFORE buffering) ─────────────
+
+
+def test_relay_fires_before_buffer_swallows(tmp_path):
+    """Silent mode buffers the agent turn — the HUMAN relay copy must
+    still reach the other member bridges."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    receipt = _proc(a, "imsg", _msg("moin zusammen"), tmp_path / "r1.json")
+
+    assert receipt["drop_reason"] == "silent_buffered"
+    assert a.handle_message.await_count == 0  # no agent turn
+    relay_copies = [
+        d for d in _all_outbox(a, "talk") if "moin zusammen" in d.get("text", "")
+    ]
+    assert relay_copies, "relay must fire BEFORE the buffer swallows"
+    assert "[ronny]" in relay_copies[0]["text"]  # unified handle display
+
+
+def test_relay_fires_before_buffer_swallows_adaptive(tmp_path):
+    """participant mode + open window: buffer receipt, relay still out."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a.handle_message = AsyncMock()
+    st = a._adaptive_state(name)
+    st["state"] = "digesting"
+    st["digest_until"] = time.time() + 60
+    st["cooldown_until"] = 0.0
+
+    receipt = _proc(a, "imsg", _msg("hi from imsg"), tmp_path / "r2.json")
+
+    assert receipt["drop_reason"] == "adaptive_digest_buffered"
+    assert a.handle_message.await_count == 0
+    relay_copies = [
+        d for d in _all_outbox(a, "talk") if "hi from imsg" in d.get("text", "")
+    ]
+    assert relay_copies, "relay must fire even while the thread is digesting"
+
+
+# ── silent-Flush-Marker ──────────────────────────────────────────────
+
+
+def test_silent_idle_flush_carries_read_only_marker(tmp_path):
+    """Timer-side silent flush: one turn, [System:] header + marker."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    _proc(a, "imsg", _msg("eins"), tmp_path / "s1.json")
+    _proc(a, "imsg", _msg("zwei"), tmp_path / "s2.json")
+    st = a._unified_threads[name]["_adaptive"]
+    assert st["state"] == "digesting" and len(st["buffer"]) == 2
+
+    # window elapsed, cooldown clear → the merged timer flushes it
+    st["digest_until"] = time.time() - 1
+    asyncio.run(a._flush_due_silent_digests())
+
+    a.handle_message.assert_awaited_once()
+    ev = a.handle_message.await_args.args[0]
+    assert "[System: 2 messages from 1 users]" in ev.text
+    assert SILENT_MARKER in ev.text
+    assert "eins" in ev.text and "zwei" in ev.text
+    st = a._unified_threads[name]["_adaptive"]
+    assert st["state"] == "active"
+    assert st["buffer"] == []
+    assert st["cooldown_until"] > time.time()  # T-080: next flush deferred
+
+
+def test_silent_entry_flush_carries_read_only_marker(tmp_path):
+    """Entry-side silent flush: the bundle rides the CURRENT dispatch."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    _proc(a, "imsg", _msg("eins"), tmp_path / "s1.json")
+    st = a._unified_threads[name]["_adaptive"]
+    st["digest_until"] = time.time() - 1
+    receipt = _proc(a, "imsg", _msg("zwei"), tmp_path / "s2.json")
+
+    assert a.handle_message.await_count == 1
+    ev = a.handle_message.await_args.args[0]
+    assert SILENT_MARKER in ev.text
+    assert "eins" in ev.text and "zwei" in ev.text  # ONE turn: message joined
+    assert receipt["delivered_to_agent"] is True
+    assert receipt["drop_reason"] is None
+
+
+# ── T-274 keys × buffer ──────────────────────────────────────────────
+
+
+def test_dedupe_key_dropped_before_buffer(tmp_path):
+    """A replayed mirror copy is dropped by the T-274 ledger BEFORE the
+    buffer would swallow it — the buffer never grows off the loop."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    keyed = _msg("loopy", metadata={"dedupe_key": "hop-1"})
+    r1 = _proc(a, "imsg", keyed, tmp_path / "k1.json")
+    assert r1["drop_reason"] == "silent_buffered"
+
+    replay = _proc(a, "imsg", keyed, tmp_path / "k1-replay.json")
+    assert replay["drop_reason"] == "dedupe_key_seen"
+    assert a.handle_message.await_count == 0
+    st = a._unified_threads[name]["_adaptive"]
+    assert len(st["buffer"]) == 1  # unchanged by the replay
+
+
+def test_keyed_buffered_message_is_ledgered_immediately(tmp_path):
+    """First sighting of a dedupe key is recorded at INGEST — even if
+    the message then goes into the digest buffer (crash-safe once-only)."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+
+    r = _proc(a, "imsg", _msg("persistieren", metadata={"dedupe_key": "kk"}),
+              tmp_path / "kk.json")
+    assert r["drop_reason"] == "silent_buffered"
+    assert "dk~kk" in a._dedup_map
+    # and the ledger survives: a fresh adapter sees the key (restart)
+    from gateway.config import PlatformConfig
+
+    b = BridgeAdapter(PlatformConfig(
+        enabled=True, extra={"bridge_dir": str(a._bridge_dir)}
+    ))
+    b._load_dedup_map()  # (normally done by connect())
+    assert b._is_seen_dedupe_key("kk")
+
+
+# ── Unauthorized wird nie gebuffert (machine-wide, v2.0.1) ───────────
+
+
+def test_unauthorized_silent_sender_falls_through(tmp_path):
+    """Silent mode must buffer ONLY authorized traffic: an unauthorized
+    sender falls through to the normal path (gateway gate decides)."""
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~ronny"})
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    r = _proc(a, "imsg", _msg("stranger hello", chat_id="u1", sender="stranger"),
+              tmp_path / "u1.json")
+
+    assert a.handle_message.await_count == 1  # normal path (gateway decides)
+    st = a._unified_threads[name].get("_adaptive", {})  # never initialized
+    assert st.get("buffer") in ([], None)  # never buffered
+    assert st.get("state", "idle") != "digesting"
+
+
+def test_unauthorized_adaptive_sender_falls_through(tmp_path):
+    """participant adaptive: an unauthorized sender is never buffered."""
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~ronny"})
+    name = _mk_thread(a)
+    a.handle_message = AsyncMock()
+    st = a._adaptive_state(name)
+    st["state"] = "digesting"
+    st["digest_until"] = time.time() + 60
+    st["cooldown_until"] = 0.0
+
+    r = _proc(a, "imsg", _msg("hi", sender="intruder"), tmp_path / "u2.json")
+
+    assert a.handle_message.await_count == 1
+    assert r["drop_reason"] is None  # not a buffer receipt
+    st = a._adaptive_state(name)
+    assert len(st["buffer"]) == 0  # never entered the persisted digest state
+
+
+def test_authorized_silent_sender_is_still_buffered(tmp_path):
+    """The machine-wide guard keeps the v2.0.1 flow intact for the
+    authorized case: auth → buffer."""
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~ronny"})
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    r = _proc(a, "imsg", _msg("hi"), tmp_path / "au1.json")
+    assert r["drop_reason"] == "silent_buffered"
+    assert len(a._adaptive_state(name)["buffer"]) == 1
+
+
+# ── v2.0.1-Konfigmuster: bridge_<name>_* → env → default ─────────────
+
+
+def test_buffer_param_env_override(tmp_path, monkeypatch):
+    a = _make_adapter(tmp_path)
+    monkeypatch.setenv("BRIDGE_BUFFER_DIGEST_WINDOW", "5")
+    assert a._buffer_param("imsg", "buffer_digest_window", 60.0) == 5.0
+
+
+def test_buffer_param_bridge_extra_beats_env(tmp_path, monkeypatch):
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_buffer_digest_window": "7"})
+    monkeypatch.setenv("BRIDGE_BUFFER_DIGEST_WINDOW", "5")
+    assert a._buffer_param("imsg", "buffer_digest_window", 60.0) == 7.0
+
+
+def test_buffer_param_bad_value_uses_default(tmp_path, monkeypatch):
+    a = _make_adapter(tmp_path)
+    monkeypatch.setenv("BRIDGE_BUFFER_COOLDOWN", "banana")
+    assert a._buffer_param("imsg", "buffer_cooldown", 10.0) == 10.0
+
+
+def test_a2a_params_still_resolve_via_a2a_family(tmp_path, monkeypatch):
+    """Zero break: the a2a instance keeps its ``a2a_*`` knob family."""
+    a = _make_adapter(tmp_path)
+    monkeypatch.setenv("BRIDGE_A2A_SERIE_GAP", "9")
+    assert a._a2a_param("a2a", "a2a_serie_gap", 20.0) == 9.0
+
+
+def test_unified_burst_cap_off_by_default(tmp_path):
+    """v2.0.1 unified semantics: no burst cap — long open windows just
+    keep buffering until the (sliding) window elapses."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a.handle_message = AsyncMock()
+    st = a._adaptive_state(name)
+    st["state"] = "digesting"
+    st["digest_until"] = time.time() + 9999
+    st["cooldown_until"] = 0.0
+    for i in range(25):
+        r = _proc(a, "imsg", _msg(f"m{i}"), tmp_path / f"c{i}.json")
+        assert r["drop_reason"] == "adaptive_digest_buffered"
+    assert a.handle_message.await_count == 0
+    assert len(a._adaptive_state(name)["buffer"]) == 25
+
+
+def test_unified_burst_cap_opt_in_flushes(tmp_path, monkeypatch):
+    """buffer_burst_cap > 0 enables the machine's burst flush for
+    unified threads (a2a had it all along)."""
+    monkeypatch.setenv("BRIDGE_BUFFER_BURST_CAP", "2")
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a.handle_message = AsyncMock()
+    st = a._adaptive_state(name)
+    st["state"] = "digesting"
+    st["digest_until"] = time.time() + 9999  # window would never elapse
+    st["cooldown_until"] = 0.0
+
+    r1 = _proc(a, "imsg", _msg("m1"), tmp_path / "b1.json")
+    assert r1["drop_reason"] == "adaptive_digest_buffered"
+    r2 = _proc(a, "imsg", _msg("m2"), tmp_path / "b2.json")
+    assert a.handle_message.await_count == 1  # burst flush = ONE turn
+    ev = a.handle_message.await_args.args[0]
+    assert "[System: 2 messages from 1 users]" in ev.text
+    assert "m1" in ev.text and "m2" in ev.text
+    st = a._adaptive_state(name)
+    assert st["state"] == "active"
+    assert st["cooldown_until"] > time.time()
+
+
+# ── Migration ohne Bruch ─────────────────────────────────────────────
+
+
+def test_legacy_unified_adaptive_state_still_works(tmp_path):
+    """A pre-machine ``_adaptive`` block (no last_inbound_ts) loads and
+    continues: buffered message appended, flush-on-entry produces the
+    [System:] bundle with both messages."""
+    bridge_dir = tmp_path / "bridge"
+    threads = {
+        "alt": {
+            "created_by": "ronny",
+            "mode": "participant",
+            "members": {"imsg:u1": {"bridge": "imsg", "user_id": "ronny",
+                                    "user_name": "ronny"}},
+            "_adaptive": {
+                "state": "digesting",
+                "buffer": [{"ts": time.time() - 2, "sender": "ronny", "text": "alt"}],
+                "last_msg_ts": time.time() - 2,
+                "digest_until": time.time() + 60,
+                "cooldown_until": 0.0,
+            },
+        },
+    }
+    (bridge_dir / "unified_threads.json").parent.mkdir(parents=True, exist_ok=True)
+    (bridge_dir / "unified_threads.json").write_text(
+        json.dumps(threads), encoding="utf-8"
+    )
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    a._load_unified_threads()
+    a.handle_message = AsyncMock()
+
+    r = _proc(a, "imsg", _msg("neu"), tmp_path / "m1.json")
+    assert r["drop_reason"] == "adaptive_digest_buffered"
+    assert len(a._unified_threads["alt"]["_adaptive"]["buffer"]) == 2
+
+    # window elapses → next inbound flushes the legacy buffer as ONE turn
+    a._unified_threads["alt"]["_adaptive"]["digest_until"] = time.time() - 1
+    r2 = _proc(a, "imsg", _msg("letzte"), tmp_path / "m2.json")
+    assert a.handle_message.await_count == 1
+    ev = a.handle_message.await_args.args[0]
+    assert "[System: 3 messages from 1 users]" in ev.text
+    assert "alt" in ev.text and "neu" in ev.text and "letzte" in ev.text
+    assert r2["delivered_to_agent"] is True
+
+
+def test_legacy_a2a_digest_state_still_works(tmp_path):
+    """A pre-machine a2a digest state (no last_msg_ts) continues: the
+    open window flushes as one a2a bundle on the next inbound."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    a.handle_message = AsyncMock()
+    a._a2a_digest_states = {
+        "P1": {
+            "state": "digesting",
+            "buffer": [{"ts": time.time() - 2, "sender": "P1", "text": "alt"}],
+            "last_inbound_ts": time.time() - 40,
+            "digest_until": time.time() - 1,  # window elapsed
+            "cooldown_until": 0.0,
+            "bridge": "a2a",
+            "chat_type": "direct",
+        },
+    }
+    a._save_a2a_digest_states()
+    # fresh adapter + reload proves the persisted legacy state round-trips
+    from gateway.config import PlatformConfig
+
+    b = BridgeAdapter(PlatformConfig(
+        enabled=True, extra={"bridge_dir": str(tmp_path / "bridge")}
+    ))
+    b._extra["allow_all"] = "true"
+    b.handle_message = AsyncMock()
+    b._load_a2a_digest_states()  # (normally done by connect())
+
+    text = b._a2a_note_digest("P1", "P1", "neu", bridge="a2a", chat_type="direct")
+    assert text.startswith("[a2a digest: 2 messages from P1]")
+    assert "alt" in text and "neu" in text
+    assert b._a2a_digest_state("P1")["state"] == "active"
+    # the bundle is persisted in the crash-safe outbox before hand-off
+    assert len(b._a2a_pending_entries()) == 1
+
+
+def test_machine_writes_both_timestamp_keys(tmp_path):
+    """Versionless schema extension: the machine keeps the native key
+    per family and mirrors it, so old states load under new code and
+    new states load under (pre-P3) old code."""
+    a = _make_adapter(tmp_path)
+    now = time.time()
+    a._adaptive_note_message("t1", "ronny", "hi")
+    st1 = a._adaptive_state("t1")
+    assert st1["last_msg_ts"] >= now - 5
+    assert st1["last_inbound_ts"] >= now - 5  # mirrored for round-trips
+
+    a._a2a_note_digest("P1", "P1", "hello")
+    st2 = a._a2a_digest_state("P1")
+    assert st2["last_inbound_ts"] >= now - 5
+    assert st2["last_msg_ts"] >= now - 5  # mirrored for round-trips
+
+
+# ── ONE flush timer ──────────────────────────────────────────────────
+
+
+def test_merged_flush_timer_sweeps_a2a_and_silent(tmp_path):
+    """_flush_due_buffers covers BOTH stores (a2a + silent threads)."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a.handle_message = AsyncMock()
+
+    # silent thread: buffer + due window
+    _proc(a, "imsg", _msg("solo"), tmp_path / "f1.json")
+    ast = a._adaptive_state(name)
+    ast["digest_until"] = time.time() - 1
+    # a2a peer: open window, due — m1 was already a pass-through turn, so
+    # the sweep bundle contains only the buffered series message (m2).
+    a._a2a_note_digest("P1", "P1", "m1")
+    a._a2a_note_digest("P1", "P1", "m2")
+    a2a_st = a._a2a_digest_state("P1")
+    a2a_st["digest_until"] = time.time() - 1
+    a2a_st["last_inbound_ts"] = time.time() - 1
+
+    asyncio.run(a._flush_due_buffers())
+
+    assert a.handle_message.await_count == 2
+    texts = [c.args[0].text for c in a.handle_message.await_args_list]
+    assert any("[a2a digest: 1 messages" in t and "m2" in t for t in texts)
+    assert any(SILENT_MARKER in t for t in texts)

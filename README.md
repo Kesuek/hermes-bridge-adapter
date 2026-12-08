@@ -170,17 +170,34 @@ entry as `<bridge>~<id>` (one per bridge you want to authorize) and
 re-approve paired users if needed — bare entries authorize nobody at the
 gateway gate after 2.0.
 
-**a2a digest tuning** (per bridge, precedence: bridge config
-`bridge_<name>_a2a_*` → env → default):
+**Adaptive buffer tuning** (per bridge, precedence: bridge config
+`bridge_<name>_<key>` / `<key>` → env → default). Since T-183 P2 ONE
+machine backs every buffering regime — the a2a digest (series trigger),
+unified adaptive (frequency trigger) and silent mode (always trigger) —
+and its knobs follow the same v2.0.1 pattern. The a2a digest keeps its
+`a2a_*` family unchanged:
 
 | Parameter | Env | Default | Meaning |
 |-----------|-----|---------|---------|
 | `a2a_serie_gap` | `BRIDGE_A2A_SERIE_GAP` | `20` | seconds — gap under which messages count as a series (opens the digest window) |
 | `a2a_digest_window` | `BRIDGE_A2A_DIGEST_WINDOW` | `25` | seconds — window lifetime once open, then flush |
 | `a2a_burst_cap` | `BRIDGE_A2A_BURST_CAP` | `8` | messages — flush immediately when reached |
+| `a2a_cooldown` | `BRIDGE_A2A_COOLDOWN` | `10` | seconds — post-flush cooldown (defers the next flush, never single messages) |
 
-Authorization happens **before** buffering: an unauthorized sender's
-message never enters the digest state — it falls through to the normal
+Unified threads (adaptive + silent modes) use the `buffer_*` family,
+resolved against the bridge the message arrived on:
+
+| Parameter | Env | Default | Meaning |
+|-----------|-----|---------|---------|
+| `buffer_window_30` / `buffer_threshold_30` | `BRIDGE_BUFFER_WINDOW_30` / `BRIDGE_BUFFER_THRESHOLD_30` | `30` / `3` | sliding window + threshold that open the digest window |
+| `buffer_window_60` / `buffer_threshold_60` | `BRIDGE_BUFFER_WINDOW_60` / `BRIDGE_BUFFER_THRESHOLD_60` | `60` / `5` | second sliding window + threshold |
+| `buffer_digest_window` | `BRIDGE_BUFFER_DIGEST_WINDOW` | `60` | seconds — flush window once open (sliding: buffered messages re-arm it) |
+| `buffer_burst_cap` | `BRIDGE_BUFFER_BURST_CAP` | `0` (off) | messages — flush immediately when reached |
+| `buffer_cooldown` | `BRIDGE_BUFFER_COOLDOWN` | `10` | seconds — post-flush cooldown |
+
+Authorization happens **before** buffering on every path: an
+unauthorized sender's message never enters any adaptive buffer — it
+falls through to the normal
 path, where the gateway gate decides (pairing / decline / ignore). Digest
 bundles dispatch with the **real** bridge provenance
 (`<bridge>~<target>`, original chat type), not a synthetic prefix.

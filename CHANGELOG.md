@@ -5,6 +5,54 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **ONE generic adaptive buffer machine (T-183 P2):** the three scattered
+  buffering implementations — unified adaptive digest (T-061), a2a digest
+  (T-061E) and the silent-mode buffer (T-059) — now run on a single
+  machine (`_buffer_note`/`_buffer_flush`) with per-regime profiles
+  (series / frequency / always trigger, window, burst cap, post-flush
+  cooldown, ONE-turn bundle rendering). Observable per-path behavior is
+  unchanged; the a2a instance stays in the core **provisionally until
+  T-183 P3**, when the wrapper takes over the digest and the core a2a
+  code paths are deleted entirely.
+- **Merged flush timer:** the silent flush loop and the a2a flush loop
+  are one task now (`_buffer_flush_loop`, 5 s tick). Due windows flush
+  within seconds of elapsing instead of up to a full digest interval;
+  the machine's window/cooldown gating is unchanged, so a window still
+  flushes no earlier than before. Participant-mode adaptive windows keep
+  the entry-triggered flush (v2.0.1 semantics).
+
+### Added
+- **Adaptive-buffer knobs are configurable per bridge** following the
+  v2.0.1 pattern (`bridge_<name>_<key>` / `<key>` → env → default).
+  Unified threads resolve the `buffer_*` family — `buffer_window_30`,
+  `buffer_window_60`, `buffer_threshold_30`, `buffer_threshold_60`,
+  `buffer_digest_window`, `buffer_burst_cap` (new, default off = v2.0.1
+  semantics) and `buffer_cooldown`; envs `BRIDGE_BUFFER_*`. The a2a
+  digest resolves its existing `a2a_serie_gap`/`a2a_digest_window`/
+  `a2a_burst_cap` keys and gains `a2a_cooldown`
+  (`BRIDGE_A2A_COOLDOWN`); defaults unchanged (20 s / 25 s / 8).
+- **Migration without break:** pre-machine states keep working
+  (`a2a_digest_states.json` and the `adaptive` blocks in
+  `unified_threads.json` load unchanged). The machine writes both the
+  native and the mirrored timestamp key (`last_msg_ts` /
+  `last_inbound_ts`) into every state — versionless schema extension,
+  so states round-trip across adapter versions.
+
+### Fixed
+- **Unauthorized traffic is never buffered — on every path.** The
+  v2.0.1 rule (a2a digest authorizes before buffering) is now applied
+  machine-wide: silent and participant-adaptive buffers also skip
+  unauthorized senders. Their messages fall through to the normal
+  path where the gateway gate decides (pairing / decline / ignore);
+  unauthorized content no longer sits in the persisted digest state.
+
+### Docs
+- README: "a2a digest tuning" → "Adaptive buffer tuning" with both knob
+  families; UNIFIED_THREADS.md documents the one-machine model.
+
 ## [2.0.1] - 2026-12-08
 
 ### Fixed
