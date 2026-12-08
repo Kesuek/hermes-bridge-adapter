@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Bridge-qualified allowlist identities:** every inbound
   `SessionSource.user_id` is now ``<bridge>~<sender>`` (e.g.
-  ``mail~ronny@rpon.eu``), mirroring the routable ``chat_id`` convention.
+  ``mail~sender@example.com``), mirroring the routable ``chat_id`` convention.
   Bridge allowlists can therefore authorize per bridge
   (``mail~…``, ``imsg~…``, ``a2a~<node>``) in one env var; legacy bare
   entries still match (both directions tolerated in

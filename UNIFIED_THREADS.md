@@ -80,7 +80,7 @@ A user with multiple unified threads picks one as their **active thread** via `/
 
 ## Direct sends stay direct (T-274 P9)
 
-**Direct sends do not fan out into the unified thread.** `send()` / `send_image()` / `send_document()` with a *direct* target (`<bridge>~<target>`, e.g. `a2a~T7B9P4FM` or `talk~9q2tzmes`) never fan out into a unified thread — even when the addressed member belongs to one. A direct send writes exactly **one** outbox JSON for exactly that address; the other members' outboxes stay untouched. Only the special-cased `unified~<name>` target multicasts into the thread.
+**Direct sends do not fan out into the unified thread.** `send()` / `send_image()` / `send_document()` with a *direct* target (`<bridge>~<target>`, e.g. `a2a~PEERTWO` or `talk~9q2tzmes`) never fan out into a unified thread — even when the addressed member belongs to one. A direct send writes exactly **one** outbox JSON for exactly that address; the other members' outboxes stay untouched. Only the special-cased `unified~<name>` target multicasts into the thread.
 
 - **Thread address in the channel directory** — the gateway lists a unified-thread session as **`unified~<name>:<name>`** (the `chat_id:thread_id` pair, e.g. `unified~fabric:fabric`, `type: "thread"`). That is a descriptive directory id only; the address you *send to* remains the plain `unified~<name>`.
 - **Membership mapping goes over the member keys, not the directory** — inbound routing matches `{bridge}:{chat_id}` against the thread's top-level member keys and the merged `addresses` arrays (plus the active-thread fallback, T-064). Directory ids are descriptive and never used for routing.

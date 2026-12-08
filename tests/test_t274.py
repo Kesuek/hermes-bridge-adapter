@@ -429,17 +429,17 @@ def test_a2a_digest_buffer_and_bundle_receipts(tmp_path, monkeypatch):
 
     # Frame the first message as mid-series → buffered, no turn.
     msg = {
-        "sender": "T7B9P4FM", "text": "von peer", "id": "p1",
-        "chat": {"id": "T7B9P4FM", "type": "direct"},
+        "sender": "PEERTWO", "text": "von peer", "id": "p1",
+        "chat": {"id": "PEERTWO", "type": "direct"},
     }
-    st = a._a2a_digest_state("T7B9P4FM")
+    st = a._a2a_digest_state("PEERTWO")
     st["last_inbound_ts"] = time.time()
     r1 = _proc(a, "a2a", msg, tmp_path / "p1.json")
     assert r1["delivered_to_agent"] is False
     assert r1["drop_reason"] == "a2a_digest_buffered"
 
     # Expire the window; the next message triggers the bundle flush.
-    st2 = a._a2a_digest_state("T7B9P4FM")
+    st2 = a._a2a_digest_state("PEERTWO")
     st2["digest_until"] = time.time() - 1
     st2["cooldown_until"] = 0.0
     r2 = _proc(a, "a2a", {**msg, "id": "p2"}, tmp_path / "p2.json")

@@ -397,15 +397,15 @@ def test_unified_routing_uses_unified_handle(tmp_path):
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
     a._usernames = {"ronny": "Kesuek"}
-    a._identity_map = {"ronny": ["ronny.pietschke@icloud.com", "ronny"]}
-    a._cmd_unified_create("imsg", {"sender": "ronny.pietschke@icloud.com", "chat": {"id": "u1"}}, "projekt")
+    a._identity_map = {"ronny": ["user@example.com", "ronny"]}
+    a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     async def run():
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny.pietschke@icloud.com",
+                "sender": "user@example.com",
                 "text": "Hallo",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -418,7 +418,7 @@ def test_unified_routing_uses_unified_handle(tmp_path):
     assert "unified thread 'projekt'" in event.text
     assert "reply to unified~projekt" in event.text
     # No raw bridge identity, no leader suffix, no member count.
-    assert "ronny.pietschke@icloud.com" not in event.text.split("[Message")[1].split("]")[0]
+    assert "user@example.com" not in event.text.split("[Message")[1].split("]")[0]
     assert "Leader]" not in event.text
     assert "(2 members)" not in event.text
     # The session user_name is the unified handle, not the raw sender_name.
@@ -1019,9 +1019,9 @@ def test_adaptive_flush_dispatches_bundle(tmp_path):
 def test_identity_map_resolves_alias(tmp_path):
     a = _make_adapter(tmp_path)
     a._identity_map = {
-        "ronny": ["ronny.pietschke@icloud.com", "+491714824968", "ronny"],
+        "ronny": ["user@example.com", "+491714824968", "ronny"],
     }
-    assert a._resolve_identity("ronny.pietschke@icloud.com") == "ronny"
+    assert a._resolve_identity("user@example.com") == "ronny"
     assert a._resolve_identity("ronny") == "ronny"
     assert a._resolve_identity("anja") == "anja"  # unknown → itself
 
@@ -1029,10 +1029,10 @@ def test_identity_map_resolves_alias(tmp_path):
 def test_join_dedup_same_person_two_bridges(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._identity_map = {"ronny": ["ronny.pietschke@icloud.com", "ronny"]}
+    a._identity_map = {"ronny": ["user@example.com", "ronny"]}
     a._cmd_unified_create(
         "imsg",
-        {"sender": "ronny.pietschke@icloud.com", "chat": {"id": "u1"}},
+        {"sender": "user@example.com", "chat": {"id": "u1"}},
         "projekt",
     )
     # same person joins from talk
@@ -1052,12 +1052,12 @@ def test_identity_map_with_wrapper(tmp_path):
     a = _make_adapter(tmp_path)
     a._identity_map = {
         "ronny": {
-            "aliases": ["ronny.pietschke@icloud.com", "+491714824968", "ronny"],
-            "wrappers": {"imsg": "ronny.pietschke@icloud.com", "talk": "ronny"},
+            "aliases": ["user@example.com", "+491714824968", "ronny"],
+            "wrappers": {"imsg": "user@example.com", "talk": "ronny"},
         }
     }
     # (wrapper, user_id) match
-    assert a._resolve_identity("imsg", "ronny.pietschke@icloud.com") == "ronny"
+    assert a._resolve_identity("imsg", "user@example.com") == "ronny"
     assert a._resolve_identity("talk", "ronny") == "ronny"
     # gleicher Alias auf anderem Wrapper → alias match (kein dedup mismatch)
     assert a._resolve_identity("matrix", "ronny") == "ronny"
@@ -1125,10 +1125,10 @@ def test_relay_dedup_same_person_two_bridges(tmp_path):
     """
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._identity_map = {"ronny": ["ronny.pietschke@icloud.com", "ronny"]}
+    a._identity_map = {"ronny": ["user@example.com", "ronny"]}
     a._cmd_unified_create(
         "imsg",
-        {"sender": "ronny.pietschke@icloud.com", "chat": {"id": "u1"}},
+        {"sender": "user@example.com", "chat": {"id": "u1"}},
         "projekt",
     )
     # same person joins from talk → merges into the one member (T-062)
@@ -1351,7 +1351,7 @@ def test_unified_send_to_thread(tmp_path):
 def test_pending_claims_persist_roundtrip(tmp_path):
     """T-065 Task 1: pending_claims survives save→load roundtrip."""
     a = _make_adapter(tmp_path)
-    a._pending_claims = {"abc123": {"code": "123456", "source": "imsg:ronny.pietschke@icloud.com",
+    a._pending_claims = {"abc123": {"code": "123456", "source": "imsg:user@example.com",
                                      "target": "talk:ronny", "expires": 1786368000.0}}
     a._save_pending_claims()
     a._pending_claims = {}
@@ -1365,7 +1365,7 @@ def test_identity_claim_sends_code(tmp_path):
     a._bridges = ["imsg", "talk"]
     a._load_unified_threads()
     a._load_pending_claims()
-    result = asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+    result = asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
     assert "code" in result.lower() or "sent" in result.lower()
     # Code wurde an talk-Outbox gesendet
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
@@ -1379,7 +1379,7 @@ def test_identity_claim_sends_code(tmp_path):
 def test_identity_confirm_merges(tmp_path):
     """T-065 Task 3: /unified identity confirm merges the two identities.
 
-    A claim from imsg:ronny.pietschke@icloud.com targets talk~ronny. The
+    A claim from imsg:user@example.com targets talk~ronny. The
     confirm must come from talk:ronny; afterwards both addresses resolve
     to the same canonical person and the pending claim is cleared.
     """
@@ -1389,14 +1389,14 @@ def test_identity_confirm_merges(tmp_path):
     a._load_pending_claims()
     a._load_identity_map()
     # claim von imsg auf talk~ronny
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     # confirm von talk
     result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, code)
     assert "confirmed" in result.lower() or "merged" in result.lower()
     # identity_map hat die Zuordnung
-    assert a._resolve_identity("imsg", "ronny.pietschke@icloud.com") == a._resolve_identity("talk", "ronny")
+    assert a._resolve_identity("imsg", "user@example.com") == a._resolve_identity("talk", "ronny")
     # pending claim ist weg
     assert not a._pending_claims
 
@@ -1417,7 +1417,7 @@ def test_identity_confirm_bruteforce_invalidates_claim(tmp_path):
     a._load_identity_map()
     a._write_outbox = AsyncMock()  # claim sends a code to the target bridge
     # claim von imsg auf talk~ronny
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     max_attempts = a.IDENTITY_CONFIRM_MAX_ATTEMPTS
@@ -1454,7 +1454,7 @@ def test_identity_confirm_attempts_isolated_per_bridge(tmp_path):
     a._load_identity_map()
     a._write_outbox = AsyncMock()
     # Two independent claims: talk~ronny and imsg~anja.
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
     asyncio.run(a._cmd_unified_identity_claim("talk", {"sender": "anja"}, "imsg~anja"))
     talk_claim = next(c for c in a._pending_claims.values() if c["target"] == "talk~ronny")
     imsg_claim = next(c for c in a._pending_claims.values() if c["target"] == "imsg~anja")
@@ -1494,7 +1494,7 @@ def test_confirm_wrong_code_does_not_burn_other_claims(tmp_path):
     # Bystander claim first, then the claim that gets confirmed.
     asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "anja"}, "talk~anja"))
     asyncio.run(a._cmd_unified_identity_claim(
-        "imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+        "imsg", {"sender": "user@example.com"}, "talk~ronny"))
     anja_id = next(
         cid for cid, c in a._pending_claims.items() if c["target"] == "talk~anja"
     )
@@ -1535,7 +1535,7 @@ def test_confirm_attempt_brute_force_still_invalidates_own_claim(tmp_path):
     a._load_identity_map()
     a._write_outbox = AsyncMock()  # claim sends a code to the target bridge
     asyncio.run(a._cmd_unified_identity_claim(
-        "imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+        "imsg", {"sender": "user@example.com"}, "talk~ronny"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     wrong = 0
@@ -1556,8 +1556,8 @@ def test_set_username(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
     a._load_identity_map()
-    a._cmd_unified_set_username("imsg", {"sender": "ronny.pietschke@icloud.com"}, "Ronny P.")
-    person = a._resolve_identity("imsg", "ronny.pietschke@icloud.com")
+    a._cmd_unified_set_username("imsg", {"sender": "user@example.com"}, "Ronny P.")
+    person = a._resolve_identity("imsg", "user@example.com")
     assert a._usernames.get(person) == "Ronny P."
 
 
@@ -1578,14 +1578,14 @@ def test_status_lists_merged_addresses_and_username(tmp_path):
     a._load_unified_threads()
     a._load_identity_map()
     a._load_usernames()
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"))
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, code)
-    a._cmd_unified_set_username("imsg", {"sender": "ronny.pietschke@icloud.com"}, "Ronny P.")
-    status = a._cmd_unified_status("imsg", {"sender": "ronny.pietschke@icloud.com"})
+    a._cmd_unified_set_username("imsg", {"sender": "user@example.com"}, "Ronny P.")
+    status = a._cmd_unified_status("imsg", {"sender": "user@example.com"})
     assert "Ronny P." in status
-    assert "ronny.pietschke@icloud.com" in status
+    assert "user@example.com" in status
     assert "ronny" in status
 
 
@@ -1596,11 +1596,11 @@ def test_resolve_unified_handle(tmp_path):
     """T-066 Task 1: _resolve_unified_handle returns unified~<username>
     when a display name is set, else falls back to unified~<user_id>."""
     a = _make_adapter(tmp_path)
-    a._identity_map = {"ronny": {"wrappers": {"imsg": "ronny.pietschke@icloud.com"},
-                                 "aliases": ["ronny.pietschke@icloud.com"]}}
+    a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
+                                 "aliases": ["user@example.com"]}}
     a._usernames = {"ronny": "Kesuek"}
     # Username gesetzt → unified~Kesuek
-    assert a._resolve_unified_handle("imsg", "ronny.pietschke@icloud.com") == "unified~Kesuek"
+    assert a._resolve_unified_handle("imsg", "user@example.com") == "unified~Kesuek"
     # Kein Username → Fallback auf rohes Handle
     assert a._resolve_unified_handle("imsg", "anja@example.com") == "unified~anja@example.com"
 
@@ -1628,15 +1628,15 @@ def test_relay_uses_unified_handle(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._identity_map = {"ronny": {"wrappers": {"imsg": "ronny.pietschke@icloud.com"},
-                                 "aliases": ["ronny.pietschke@icloud.com", "ronny"]}}
+    a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
+                                 "aliases": ["user@example.com", "ronny"]}}
     a._usernames = {"ronny": "Kesuek"}
-    a._cmd_unified_create("imsg", {"sender": "ronny.pietschke@icloud.com", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     a.handle_message = AsyncMock()
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny.pietschke@icloud.com", "sender_name": "Ronny", "text": "Hallo",
+            "sender": "user@example.com", "sender_name": "Ronny", "text": "Hallo",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
     asyncio.run(run())
@@ -1908,7 +1908,7 @@ def test_identity_claim_does_not_leak_code_to_claimer(tmp_path):
 
     result = asyncio.run(
         a._cmd_unified_identity_claim(
-            "imsg", {"sender": "ronny.pietschke@icloud.com"}, "talk~ronny"
+            "imsg", {"sender": "user@example.com"}, "talk~ronny"
         )
     )
 

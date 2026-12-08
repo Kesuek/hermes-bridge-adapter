@@ -6,3 +6,6 @@ __pycache__/
 board
 PITCH.md
 PITCH_DISCORD.md
+
+# internal agent files
+.hermes/

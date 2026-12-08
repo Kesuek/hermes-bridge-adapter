@@ -701,14 +701,14 @@ def test_copy_to_media_dir_accepts_inside(tmp_path):
 
 
 def test_manifest_host_accepts_url():
-    """T-092 fail-beweis: `host: https://cloud.rpon.eu` contains `/` — the
+    """T-092 fail-beweis: `host: https://cloud.example.com` contains `/` — the
     T-072 separator check rejected it, so scan_registry skipped the whole
     talk.yaml manifest and the Talk bridge was never registered. host is a
     network endpoint, never used in path construction."""
     m = adapter.load_manifest(
-        {"name": "talk", "service": "nextcloud-talk", "host": "https://cloud.rpon.eu"}
+        {"name": "talk", "service": "nextcloud-talk", "host": "https://cloud.example.com"}
     )
-    assert m.host == "https://cloud.rpon.eu"
+    assert m.host == "https://cloud.example.com"
 
 
 def test_manifest_host_still_rejects_traversal():

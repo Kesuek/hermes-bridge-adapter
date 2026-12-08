@@ -266,8 +266,8 @@ def _qualified_user_id(bridge: str, user_id: str) -> str:
     """Return the bridge-qualified sender id (``<bridge>~<id>``), T-180.
 
     Mirrors the routable chat_id convention (T-056): a sender on the mail
-    bridge becomes ``mail~ronny@rpon.eu``, an iMessage handle
-    ``imsg~ronny.pietschke@icloud.com``. This is what the gateway allowlist
+    bridge becomes ``mail~sender@example.com``, an iMessage handle
+    ``imsg~user@example.com``. This is what the gateway allowlist
     matches against, so operators can authorize per bridge. Already-qualified
     ids (and an empty bridge) pass through unchanged — idempotent.
     """
@@ -323,7 +323,7 @@ class BridgeConfig:
         """Check if a user is allowed on this bridge.
 
         T-180: entries and the checked id may be bridge-qualified
-        (``mail~ronny@rpon.eu``) or bare (``ronny@rpon.eu``); both forms
+        (``mail~sender@example.com``) or bare (``sender@example.com``); both forms
         authorize the same principal so a migration never locks anyone out.
         The bare comparison strips the ``<bridge>~`` prefix on both sides.
         """
@@ -3262,7 +3262,7 @@ class BridgeAdapter(BasePlatformAdapter):
         # T-061G: a2a digest bundles must keep the ROUTABLE chat_id
         # (<bridge>~<target>, T-056) — a bare peer id creates a session
         # whose replies cannot route (the 02:18 digest turns delivered
-        # to bare "RYBFNMET"; the 1759-char reply was lost). The a2a
+        # to bare "PEERONE"; the 1759-char reply was lost). The a2a
         # digest is scoped to a2a-service bridges; the prefix is the
         # bridge name's routable form.
         routable = peer if "~" in peer else f"a2a~{peer}"

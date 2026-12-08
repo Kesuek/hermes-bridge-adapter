@@ -93,7 +93,7 @@ def test_env_off_disables_digest(tmp_path, monkeypatch):
 
 def test_first_message_passes_quiet_channel(tmp_path):
     a = _make_adapter(tmp_path)
-    assert a._a2a_note_digest("RYBFNMET", "RYBFNMET", "hello") == "pass"
+    assert a._a2a_note_digest("PEERONE", "PEERONE", "hello") == "pass"
 
 
 def test_isolated_message_passes_again(tmp_path):
@@ -325,9 +325,9 @@ def test_bundle_session_is_routable_and_silent_ok(tmp_path):
     digest turn a reply-less, non-routable session."""
     a = _make_adapter(tmp_path)
     a.handle_message = AsyncMock()
-    asyncio.run(a._dispatch_a2a_bundle("T7B9P4FM", "[a2a digest: 1 messages from T7B9P4FM]\nx"))
+    asyncio.run(a._dispatch_a2a_bundle("PEERTWO", "[a2a digest: 1 messages from PEERTWO]\nx"))
     event = a.handle_message.await_args[0][0]
-    assert event.source.chat_id == "a2a~T7B9P4FM"
+    assert event.source.chat_id == "a2a~PEERTWO"
     assert event.reply_expected is False
     # Crash-safe pending entry cleared after the hand-off.
     assert a._a2a_pending_entries() == []
