@@ -17,7 +17,7 @@ State machine (v2.0.1 semantics, defaults 20/25/8):
            the interactive single message.
 
 The bundle is written as ONE ordinary inbox JSON file, so the core needs no
-a2a knowledge at all: the deterministic bundle id (``a2a_digest_<sha1>``
+a2a knowledge at all: the deterministic bundle id (``a2a_digest_<sha256>``
 over peer + rendered text) makes a crash-race re-write collapse into the
 same file, and the core's T-100 wrapper-id dedupe suppresses a bundle that
 was already consumed (at-least-once delivery with idempotent ids).

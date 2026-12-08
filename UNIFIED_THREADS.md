@@ -154,6 +154,7 @@ Every inbound *message* path produces a deliver receipt — returned by `_proces
 | `protokoll_collected` | Collected into an open protokoll session |
 | `echo_marker_empty` | `[<manifest echo_marker>]` copy with empty payload (generic `inbound_rules` echo-loop guard, T-061G shape) |
 | `echo_ack_dropped` | echo-service empty ack/echo turn (generic `inbound_rules`, T-061G shape) |
+| `echo_own_sender` | raw sender id is in the manifest's `drop_own_sender` list (the wrapper's own echo identity) |
 | `adaptive_digest_buffered` | Participant-mode adaptive window still open |
 | `adaptive_frequency_buffered` | Adaptive frequency threshold hit (T-061) |
 | `group_no_mention` | Non-direct chat without a mention |

@@ -70,6 +70,19 @@ capabilities: [text]
 - A bridge that is *registered* (manifest present) may still be
   *disconnected* (`status/<bridge>/status.json` says `connected: false`);
   the two are independent.
+- **`inbound_rules`** (optional) declares the bridge's ingest policy —
+  strictly drop-only narrowing of its own stream. There is no
+  authorization rule and there never will be one here (grant rights stay
+  core-owned: allowlist, pairing):
+  ```yaml
+  # registry/a2a.yaml (excerpt)
+  inbound_rules:
+    echo_marker: "[a2a-service echo]"  # drop marker-copies with empty payload; strip the marker otherwise
+    drop_empty_from: a2a-service       # drop pure-ack turns (empty text, no attachments) from this service
+    drop_own_sender: [a2a-echo]        # drop messages whose raw sender id matches the wrapper's own echo identity
+  ```
+  Unknown keys are ignored with a warning; a wrong rule can only delete
+  messages — it never grants anything.
 
 ## JSON Schema
 
@@ -210,9 +223,11 @@ prefix.
 
 **Upgrading from 2.0.x:** deployments that ran the a2a digest in the
 core now need the a2a wrapper running (opt-in = running the wrapper).
-Its engine adopts the old core `state/a2a_digest_states.json` on first
-start (same path, read-only) and recovers legacy pending bundles once.
-Core envs `A2A_DIGEST_BRIDGES` and `BRIDGE_A2A_*` are gone — tuning
+Its engine adopts the old core state file
+`<bridge_dir>/a2a_digest_states.json` (bridge root, read-only) and
+recovers legacy pending bundles once; its own state then lives at
+`<bridge_dir>/state/a2a_digest_states.json`. Core envs
+`A2A_DIGEST_BRIDGES` and `BRIDGE_A2A_*` are gone — tuning
 lives in the wrapper's `A2A_*` envs above, and the echo guard is
 declared per manifest under `inbound_rules` (drop-only narrowing).
 Other deployments need no action; buffer states load unchanged.

@@ -11,12 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The a2a digest is wrapper-side now — nothing coalesces in the core.**
   Deployments that relied on the digest need the a2a wrapper running
-  (running the wrapper IS the opt-in). On first start the wrapper's engine
-  adopts the old core state file `state/a2a_digest_states.json` (same
-  path; adopted read-only — the carried-over peers survive unchanged) and
-  recovers pending entries from a legacy `a2a_pending_bundles.json` once,
-  re-writing them as recovered bundles with stable ids. After that the
-  state file belongs to the wrapper and the core ignores it completely.
+  (running the wrapper IS the opt-in). On first start the wrapper's
+  engine adopts the old core state file
+  `<bridge_dir>/a2a_digest_states.json` (bridge root, read-only — the
+  carried-over peers survive unchanged) and recovers pending entries
+  from a legacy `<bridge_dir>/a2a_pending_bundles.json` once, re-writing
+  them as recovered bundles with stable ids. The wrapper's own state
+  then lives at the SDK path `<bridge_dir>/state/a2a_digest_states.json`;
+  from that point the file at the bridge root is no longer touched and
+  the core ignores the digest entirely.
 - **Core environments removed:** `A2A_DIGEST_BRIDGES` and the a2a knob
   family (`BRIDGE_A2A_SERIE_GAP`, `BRIDGE_A2A_DIGEST_WINDOW`,
   `BRIDGE_A2A_BURST_CAP`, `BRIDGE_A2A_COOLDOWN`, including the
