@@ -69,6 +69,21 @@ INBOUND_RULE_KEYS = ("echo_marker", "drop_empty_from", "drop_own_sender")
 # gets rejected with an auto notice, whose delivery the a2a-service then
 # mirrors back — the double-echo loop).
 A2A_AGENT_SERVICE = "a2a-service"
+# T-184 caps for manifest agent_instructions (operator context, fails
+# soft: overflow warns once and truncates — never blocks registration).
+AGENT_INSTRUCTION_MAX_LINES = 3
+AGENT_INSTRUCTION_MAX_CHARS = 500
+_WARNED_MANIFEST_NOTES: set = set()
+
+
+def _warn_manifest_once(key, msg: str, *args) -> None:
+    """Warn once per manifest+issue pair (registry polls re-parse often)."""
+    if key in _WARNED_MANIFEST_NOTES:
+        return
+    _WARNED_MANIFEST_NOTES.add(key)
+    logger.warning(msg, *args)
+
+
 DEFAULT_MENTION_PATTERNS = [
     r"(?<![\w@])@?hermes\s+agent\b[,:\-]?",
     r"(?<![\w@])@?hermes\b[,:\-]?",
@@ -136,6 +151,7 @@ class BridgeManifest:
         target_format: Optional[list] = None,
         capabilities: Optional[list] = None,
         inbound_rules: Optional[dict] = None,
+        agent_instructions: Optional[list] = None,
     ):
         self.name = name
         self.service = service or name
@@ -145,6 +161,9 @@ class BridgeManifest:
         # T-183: manifest-declared ingest echo rules (drop-only). Defaults
         # to empty — a manifest without rules behaves exactly like before.
         self.inbound_rules = dict(inbound_rules) if inbound_rules else {}
+        # T-184: optional operator instructions that ride on the NORMAL
+        # per-bridge dispatch footer only (unified threads are exempt).
+        self.agent_instructions = list(agent_instructions) if agent_instructions else []
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
         return (
@@ -276,6 +295,49 @@ def load_manifest(data: dict) -> BridgeManifest:
                 rules["drop_own_sender"] = ids
         return rules
 
+    def _as_agent_instructions(raw) -> list:
+        """Parse + cap manifest ``agent_instructions`` (T-184).
+
+        Accepts a single string (newlines split into lines) or a list of
+        strings. Capped at ``AGENT_INSTRUCTION_MAX_LINES`` lines and
+        ``AGENT_INSTRUCTION_MAX_CHARS`` total characters (joined for the
+        footer) — overflow warns once per bridge and truncates. This is
+        operator- / wrapper-owned context, never an authorization artifact.
+        """
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            raw = raw.splitlines()
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError(
+                "Manifest 'agent_instructions' must be a string or a list "
+                f"of strings, got {type(raw).__name__}"
+            )
+        lines = [str(v).strip() for v in raw]
+        lines = [v for v in lines if v]
+        if len(lines) > AGENT_INSTRUCTION_MAX_LINES:
+            _warn_manifest_once(
+                (name, "instr-lines"),
+                "Manifest agent_instructions: %d lines > cap %d — the rest "
+                "is truncated (bridge %r)",
+                len(lines), AGENT_INSTRUCTION_MAX_LINES, name,
+            )
+            lines = lines[:AGENT_INSTRUCTION_MAX_LINES]
+        total = 0
+        kept: list = []
+        for v in lines:
+            if total + len(v) > AGENT_INSTRUCTION_MAX_CHARS:
+                _warn_manifest_once(
+                    (name, "instr-chars"),
+                    "Manifest agent_instructions: total > %d chars — "
+                    "truncated (bridge %r)",
+                    AGENT_INSTRUCTION_MAX_CHARS, name,
+                )
+                break
+            kept.append(v)
+            total += len(v)
+        return kept
+
     return BridgeManifest(
         name=name,
         service=_safe_manifest_field(str(data.get("service", "")).strip(), "service"),
@@ -283,6 +345,7 @@ def load_manifest(data: dict) -> BridgeManifest:
         target_format=_as_list("target_format"),
         capabilities=_as_list("capabilities"),
         inbound_rules=_as_inbound_rules(data.get("inbound_rules")),
+        agent_instructions=_as_agent_instructions(data.get("agent_instructions")),
     )
 
 
@@ -2485,6 +2548,20 @@ class BridgeAdapter(BasePlatformAdapter):
                 return "echo_own_sender", text
         return None, text
 
+    def _agent_instructions_footer(self, bridge: str) -> Optional[str]:
+        """Labeled agent-instructions line from the manifest (T-184).
+
+        Returns ``[Instructions (bridge <name>): line1 · line2]`` or None.
+        Rides ONLY on the normal per-bridge dispatch footer (unified
+        threads are exempt — Ronny 2026-12-08). Wrapper-owned context in
+        the same trust class as the sender claim; no grant semantics.
+        """
+        manifest = self._manifests.get(bridge)
+        lines = getattr(manifest, "agent_instructions", None) if manifest else None
+        if not lines:
+            return None
+        return f"[Instructions (bridge {bridge}): " + " · ".join(lines) + "]"
+
     async def _process_incoming(
         self, bridge: str, data: dict, filepath: Path
     ) -> Optional[dict]:
@@ -2893,6 +2970,18 @@ class BridgeAdapter(BasePlatformAdapter):
                     # act == "dispatch": fall through to the normal path.
 
         effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
+
+        # T-184: manifest agent_instructions ride ONLY on the normal
+        # per-bridge path — unified threads are exempt (Ronny 2026-12-08):
+        # in a unified thread the agent speaks as one member, and a
+        # per-message operation-mode banner would skew member behavior.
+        # unified_name was fully resolved (incl. pause/active-switch) well
+        # above the routing_ctx branches, so checking it here covers both
+        # footer variants.
+        if not unified_name:
+            instr_line = self._agent_instructions_footer(bridge)
+            if instr_line:
+                effective_text = f"{effective_text}\n{instr_line}"
 
         # Determine message type
         attachments = data.get("attachments", [])
