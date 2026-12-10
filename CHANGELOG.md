@@ -5,6 +5,31 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Outbox drain delivery contract** — the SDK outbox drain keeps the
+  row when `send` reports an explicit `False` return or raises
+  (at-least-once retry, bounded by the max-age cleanup); a normal
+  return unlinks as before. `None` remains the legacy
+  fire-and-forget contract of older wrappers.
+- **imsg wrapper reports delivery failures** — `send` returns `False`
+  on transport failure (non-zero exit) or target-resolution failure so
+  the drain retries; previously failures were only logged and the row
+  was deleted, silently losing the message.
+- **Failed outbox writes are no longer reported as delivered** —
+  `_atomic_write_json` returns its verdict and `_write_outbox` returns
+  `SendResult(success=False)` when the row could not be written.
+- **Crash-safety for unified buffer/protocol collection** — the stable
+  message id is recorded in the dedup ledger BEFORE the inbox row is
+  unlinked, so a crash between persist and unlink turns a
+  post-restart re-poll of the same message into a duplicate drop
+  instead of a double buffer/protocol entry.
+- **Inbox rows without a `sender` are unlinked** after the
+  `missing_sender` receipt instead of lingering until the next restart
+  sweep (which re-emitted the receipt forever).
+
 ## [2.5.0] - 2026-12-08
 
 ### Migration (from 2.0.x)

@@ -435,6 +435,15 @@ behaves exactly as before.
 | `thread_id` | string? | Thread ID for threaded conversations |
 | `metadata` | object | Platform-specific extras |
 
+**Send contract (v2.5.0+):** the SDK outbox drain treats the
+`send` hook's return as the delivery verdict: an explicit `False`
+return (or a thrown exception) keeps the row for the next sweep
+(at-least-once; the max-age cleanup bounds the retry window) — return
+`True`/a truthy value on success. `None` stays the legacy
+fire-and-forget return of older wrappers and is treated as delivered.
+New wrappers should return `False` on delivery failure instead of
+swallowing transport errors.
+
 ### Inbox JSON format (wrapper → adapter)
 
 ```json

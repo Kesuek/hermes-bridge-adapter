@@ -56,12 +56,24 @@ def drain_outbox_once(
                 text = data.get("text", "")
                 try:
                     if target or text:
-                        send(target, text, data.get("attachments"))
+                        # Send contract: an explicit ``False`` return means
+                        # the delivery failed — keep the row for the next
+                        # sweep (at-least-once; the max-age cleanup bounds
+                        # the retry window). ``None`` is the legacy
+                        # fire-and-forget return of older wrappers and is
+                        # treated as delivered; raising keeps the row too.
+                        sent = send(target, text, data.get("attachments"))
+                        if sent is False:
+                            logger.error(
+                                "Send reported failure for %s (kept for retry)",
+                                f.name,
+                            )
+                            continue
                     else:
                         logger.warning("Outbox %s: empty target+text, skipped", f.name)
-                    f.unlink(missing_ok=True)  # T-095: only on success
+                    f.unlink(missing_ok=True)
                 except Exception as e:
-                    # T-095: at-least-once — leave the file for the next
+                    # at-least-once — leave the file for the next
                     # sweep; the 1h cleanup bounds the retry window.
                     logger.error("Send failed for %s (kept for retry): %s", f.name, e)
         except Exception as e:

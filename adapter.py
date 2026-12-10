@@ -1055,7 +1055,7 @@ class BridgeAdapter(BasePlatformAdapter):
         self._reply_map = pruned
         self._atomic_write_json(p, self._reply_map)
 
-    def _atomic_write_json(self, path: Path, data: dict) -> None:
+    def _atomic_write_json(self, path: Path, data: dict) -> bool:
         """Write a JSON dict atomically: temp file + rename.
 
         ``os.replace`` is atomic on POSIX — a concurrent reader sees either
@@ -1063,11 +1063,16 @@ class BridgeAdapter(BasePlatformAdapter):
         mutating persistence files (unified_threads/reply_map/identity_map)
         against near-simultaneous writes from multiple bridges.
 
-        T-079: the temp name includes a uuid component so two concurrent
+        The temp name includes a uuid component so two concurrent
         bridges writing the same persistence file never collide on a shared
         ``<path>.tmp`` path (the old predictable suffix meant a second write
         could ``os.replace`` over the first writer's temp, or the losing
         writer could unlink the winner's temp in its error path).
+
+        Returns ``True`` on success, ``False`` when the write failed (the
+        error is logged, not raised — callers that ignore the return keep
+        the fail-soft behavior; ``_write_outbox`` checks it to avoid
+        reporting delivery success for a row that was never written).
         """
         tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -1075,12 +1080,14 @@ class BridgeAdapter(BasePlatformAdapter):
                 json.dumps(data, ensure_ascii=False, indent=2), "utf-8"
             )
             os.replace(tmp, path)
+            return True
         except OSError as e:
             logger.error("Failed to save %s: %s", path, e)
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+            return False
 
     def _resolve_reply_to(self, reply_to: Optional[str]) -> Optional[str]:
         """Resolve a gateway_msg_id reply_to to the bridge-local id (T-060).
@@ -2587,6 +2594,10 @@ class BridgeAdapter(BasePlatformAdapter):
 
         if not sender:
             logger.warning("Inbox message missing 'sender', skipping %s", filepath)
+            # Unlink AND report: leaving the file in place would re-poll
+            # it forever (the row has no sender identity to act on) and
+            # re-emit a receipt on every restart sweep.
+            self._unlink_inbox_file(filepath)
             return self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="missing_sender",
@@ -2881,8 +2892,18 @@ class BridgeAdapter(BasePlatformAdapter):
                     )
                     self._save_unified_threads()
                     if act == "buffer":
+                        # Crash-safety: the stable id must be recorded
+                        # BEFORE the row is unlinked. The save + unlink
+                        # pair below is not transactional — a crash
+                        # between the two would re-poll the same row
+                        # after restart and buffer it a second time.
+                        # Recording the id first turns that re-poll into
+                        # a duplicate drop instead of a double turn.
+                        self._record_dispatched_id(
+                            bridge, data.get("id") or data.get("message_id") or ""
+                        )
                         self._unlink_inbox_file(filepath)
-                        # Silence-guard (T-274 P5): buffered, no turn yet.
+                        # Silence-guard: buffered, no turn yet.
                         return self._write_delivery_receipt(
                             bridge, data, filepath, delivered=False,
                             reason="silent_buffered",
@@ -2908,7 +2929,13 @@ class BridgeAdapter(BasePlatformAdapter):
                         "text": text,
                     })
                     self._save_unified_threads()
-                    # Not dispatched — protocol logs, doesn't reply.
+                    # Not dispatched — protocol logs, doesn't reply. Same
+                    # crash-safety as the buffer paths: record the stable
+                    # id BEFORE the unlink, or a crash between save and
+                    # unlink re-polls the row into the protocol log twice.
+                    self._record_dispatched_id(
+                        bridge, data.get("id") or data.get("message_id") or ""
+                    )
                     self._unlink_inbox_file(filepath)
                     return self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,
@@ -2956,11 +2983,18 @@ class BridgeAdapter(BasePlatformAdapter):
                     elif act == "buffer":
                         # "flip": the message opened the window (threshold
                         # met); "wait"/"cool": the window was already open
-                        # (deferred — T-080 cooldown or unelapsed window).
+                        # (deferred — cooldown or unelapsed window).
                         reason = (
                             "adaptive_frequency_buffered"
                             if detail == "flip"
                             else "adaptive_digest_buffered"
+                        )
+                        # Crash-safety: same pre-stamp as the silent path —
+                        # record the stable id BEFORE the unlink so a crash
+                        # between the save and the unlink turns the restart
+                        # re-poll into a duplicate drop, not a double buffer.
+                        self._record_dispatched_id(
+                            bridge, data.get("id") or data.get("message_id") or ""
                         )
                         self._unlink_inbox_file(filepath)
                         return self._write_delivery_receipt(
@@ -3645,15 +3679,16 @@ class BridgeAdapter(BasePlatformAdapter):
         }
 
         filepath = outbox_dir / f"{msg_id}.json"
-        try:
-            # T-096: atomic write — a wrapper reading the outbox sees
-            # either the old or the new file, never a torn write.
-            self._atomic_write_json(filepath, outbox)
-            logger.debug("Wrote outbox: %s", filepath)
-            return SendResult(success=True, message_id=outbox["id"])
-        except OSError as e:
-            logger.error("Failed to write outbox %s: %s", filepath, e)
-            return SendResult(success=False, message_id="", error=str(e))
+        # Atomic write — a wrapper reading the outbox sees either the
+        # old or the new file, never a torn write. The bool return is
+        # the delivery verdict: a swallowed OSError must NOT read as a
+        # delivered message (the row simply doesn't exist on disk).
+        if not self._atomic_write_json(filepath, outbox):
+            logger.error("Failed to write outbox %s", filepath)
+            return SendResult(success=False, message_id="",
+                              error=f"outbox row not written: {filepath}")
+        logger.debug("Wrote outbox: %s", filepath)
+        return SendResult(success=True, message_id=outbox["id"])
 
     def _is_mentioned(self, text: str, bridge: str = "") -> bool:
         """Check if the agent is mentioned, using bridge-specific patterns if available."""

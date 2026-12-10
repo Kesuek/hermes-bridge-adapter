@@ -400,12 +400,21 @@ def resolve_chat_identifier(target: str) -> str:
     return target
 
 
-def send_imessage(target: str, text: str, attachments: list = None):
+def send_imessage(target: str, text: str, attachments: list = None) -> bool:
+    """Deliver via the mac-mini ssh bridge.
+
+    Returns ``False`` when delivery failed (bad/target resolution or
+    non-zero transport exit) so the SDK outbox drain keeps the row for
+    the next sweep; ``True`` on success. A missing chat target counts
+    as a failure for the same reason — the row retries until cleanup
+    bounds it instead of vanishing silently.
+    """
     phone = resolve_chat_identifier(target)
     if not phone:
-        logger.warning("Empty chat target, skipping send")
-        return
+        logger.warning("Could not resolve chat target %r — reporting failure", target)
+        return False
 
+    failed = False
     if attachments:
         for att in attachments:
             att_path = BRIDGE_DIR / att.get("path", "")
@@ -416,12 +425,19 @@ def send_imessage(target: str, text: str, attachments: list = None):
                 )
                 if result.returncode != 0:
                     logger.warning("Failed to send attachment: %s", result.stderr.strip())
+                    failed = True
 
     if text:
         logger.info("Sending message to %s: %.80s", phone, text)
         result = ssh_run(f"imsg send --chat-identifier {_shq(phone)} --text {_shq(text)}")
         if result.returncode != 0:
             logger.warning("Failed to send message: %s", result.stderr.strip())
+            failed = True
+    elif not attachments:
+        logger.warning("Empty message text+attachments, nothing sent")
+        failed = False  # nothing to deliver — not a transport failure
+
+    return not failed
 
 
 # ── Main ────────────────────────────────────────────────────────────
