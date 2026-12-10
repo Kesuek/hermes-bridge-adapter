@@ -27,6 +27,6 @@ Kanal-Forensik/Einsatz (Retire-Prozedur, Diagnose-Ketten, Peer-Onboarding): sepa
 
 ## Eisenregeln
 
-1. **Release-Pfad:** Feature-Serie → `dev` (v2.5.0 = Merge `bd3b97e`), NIE direkt `main`; kein Catalog-Bump ohne Ronny-Anordnung. Deploy-Ziel = `~/.hermes/plugins/bridge-adapter` (keine Profil-Klone).
-2. **Restart-Gates:** Gateway-Restart = Ronny-Anruf. Wrapper-Restarts (`systemctl --user restart <unit>`) sind in-session-safe. Registry-Manifest-Änderungen sind restart-frei; der Agent-Instructions-Rider T-184 braucht einen Gateway-Restart, solange der Core älter ist als `dfc9600`.
+1. **Release-Artefakt zählt, nicht der Branch:** maßgeblich ist der Katalog-Pin-SHA bzw. das DEPLOYED checkout (`~/.hermes/plugins/bridge-adapter/`, Version via `plugin.yaml`). Branches = Rollen: `dev` ist der laufende Arbeitszweig (Stand des Skills: v2.5.0 = Merge `bd3b97e`), der per Ronny-Beschluss irgendwann nach `main` überführt wird + dann folgt der Catalog-Bump — zieh Stände über `git log <branch>/<sha>`, nie über Branch-Namen-Annahme. Kein Catalog-Bump ohne Ronny-Anordnung; Deploy-Ziel EIN Ort (keine Profil-Klone).
+2. **Restart-Gates:** Gateway-Restart = Ronny-Anruf. Wrapper-Restarts (`systemctl --user restart <unit>`) sind in-session-safe. Registry-Manifest-Änderungen sind restart-frei; der Agent-Instructions-Rider T-184 braucht einen Gateway-Restart, solange der deployed Core älter ist als der T-184-Commit (`dfc9600`).
 3. **Trust-Grenze:** Wrapper claimt Sender + darf nur DROP/shaping (`inbound_rules`, drop-only) — Authorization (`BRIDGE_ALLOWED_USERS`, exact match `<bridge>~<sender>`) bleibt operator-owned im Core. Auth vor Buffer auf jedem Pfad.
