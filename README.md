@@ -236,9 +236,11 @@ Other deployments need no action; buffer states load unchanged.
 
 ## Installation
 
-1. Install the plugin:
+1. Install the plugin (the packaged tree includes the `skills/bridge-adapter/`
+   Hermes skill — the condensed ops manual + wrapper-authoring guide):
    ```bash
    cp -r bridge-adapter ~/.hermes/plugins/
+   cp -r ~/.hermes/plugins/bridge-adapter/skills/bridge-adapter ~/.hermes/skills/devops/   # expose to Hermes skill discovery
    ```
 
 2. Enable in `~/.hermes/config.yaml`:
