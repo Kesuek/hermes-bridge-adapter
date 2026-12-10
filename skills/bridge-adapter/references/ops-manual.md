@@ -58,7 +58,7 @@ Precedenz je Bridge: `bridge_<name>_*` (config extra) → Env → Default. Eine 
 ## Deploy / Sync (nach jedem Release oder Repo-Wechsel)
 
 1. Repo-Pin feststellen (`git log dev -1`), Suite grün?
-2. Sync 9 Dateien: `adapter.py`, `plugin.yaml`, `README.md`, `CHANGELOG.md`, `UNIFIED_THREADS.md`, `WRAPPER_GUIDE.md` → `~/.hermes/plugins/bridge-adapter/`; `talk-wrapper.py` + `hermes_bridge_sdk/*` → `~/.hermes/bridge/…`; a2a-SDK → `~/.hermes/a2a/hermes_bridge_sdk/`. Verifikation per `git show <ref>:<f> | md5sum | cut -c1-8` gegen deployed (md5-Output immer hash-only vergleichen — Filename-Vergleich ist die Standard-Falle).
+2. Sync 10+: `adapter.py`, `plugin.yaml`, `README.md`, `CHANGELOG.md`, `UNIFIED_THREADS.md`, `WRAPPER_GUIDE.md` + `skills/bridge-adapter/**` → `~/.hermes/plugins/bridge-adapter/`; `talk-wrapper.py` + `hermes_bridge_sdk/*` → `~/.hermes/bridge/…`; a2a-SDK → `~/.hermes/a2a/hermes_bridge_sdk/`. Verifikation per `git show <ref>:<f> | md5sum | cut -c1-8` gegen deployed (md5-Output immer hash-only vergleichen — Filename-Vergleich ist die Standard-Falle).
 3. Aktivierung: Core-Code → Gateway-Restart (Ronny-Anruf); Wrapper-Code → `systemctl --user restart <unit>` (safe); Registry-Änderungen → restart-frei.
 4. Live-Beweis-Set: `delivery_receipts/<bridge>.jsonl` (delivered/drop_reason), sent.log-Rows, Journal `Task callback queued … rc=0` (a2a).
 
