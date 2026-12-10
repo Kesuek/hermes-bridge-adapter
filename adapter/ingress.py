@@ -1,0 +1,392 @@
+"""Ingress mixin: registry discovery, inbox polling, dedupe ledger.
+
+Carries the IngressMixin methods (registry scan/reconcile, poll loop
+with parse quarantine + inbound_rules, ledger bookkeeping) and the
+module-level ``scan_registry``. Pure mixin — all state stays in
+``BridgeAdapter.__init__`` (processing.py).
+"""
+
+
+
+import asyncio
+import hashlib
+import json
+import logging
+import shutil
+import time
+from pathlib import Path
+from typing import Optional
+from .config import BridgeConfig, BridgeManifest, REGISTRY_POLL_INTERVAL, read_manifest
+
+
+
+
+# Pinned channel: the split modules share the former flat-module
+# logger name so log records keep the ``adapter`` identity.
+logger = logging.getLogger("adapter")
+
+class IngressMixin:
+    # ── Registry: runtime discovery ────────────────────────────────────
+
+    async def _registry_loop(self) -> None:
+        """Periodically scan ``registry/`` and reconcile bridges.
+
+        New manifests → register (create dirs, add to ``_bridges``).
+        Removed manifests → unregister (cleanup dirs, drop from ``_bridges``).
+        The poll/status/cleanup loops iterate over ``self._bridges`` directly,
+        so changes here take effect on their next cycle without a restart.
+        """
+        while self._running:
+            try:
+                await self._reconcile_registry()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning("Registry reconcile error: %s", e)
+            await asyncio.sleep(REGISTRY_POLL_INTERVAL)
+
+    async def _reconcile_registry(self) -> None:
+        """Async wrapper around :meth:`_reconcile_registry_sync`.
+
+        Kept async so the registry loop can ``await`` it; the work itself is
+        synchronous (file I/O + in-memory bookkeeping).
+        """
+        self._reconcile_registry_sync()
+
+    def _reconcile_registry_sync(self) -> None:
+        """Diff the current registry against ``self._bridges`` and apply changes."""
+        if not self._registry_dir:
+            return
+        manifests = scan_registry(self._registry_dir)
+
+        # New bridges: register any manifest not yet known.
+        for name, m in manifests.items():
+            if name not in self._bridges:
+                self._register_bridge(name, m)
+                logger.info("Bridge '%s' registered (registry)", name)
+
+        # Removed bridges: drop any known bridge no longer in the registry.
+        for name in list(self._bridges):
+            if name not in manifests:
+                self._unregister_bridge(name)
+                logger.info("Bridge '%s' unregistered (registry rm)", name)
+
+    def _register_bridge(self, name: str, manifest: BridgeManifest) -> None:
+        """Register a new bridge: track it and create its directory tree."""
+        self._bridges.append(name)
+        self._manifests[name] = manifest
+        self._bridge_configs[name] = BridgeConfig(name, self._extra, manifest=manifest)
+        if not self._bridge_dir:
+            return
+        # Create the per-bridge directory tree so the next poll cycle can
+        # use it immediately. inbox/outbox are created on demand by the
+        # wrapper/adapter, but pre-creating avoids first-cycle races.
+        (self._bridge_dir / "inbox" / name).mkdir(parents=True, exist_ok=True)
+        (self._bridge_dir / "outbox" / name).mkdir(parents=True, exist_ok=True)
+        (self._bridge_dir / "status" / name).mkdir(parents=True, exist_ok=True)
+        (self._bridge_dir / "media" / name / "incoming").mkdir(parents=True, exist_ok=True)
+        (self._bridge_dir / "media" / name / "outgoing").mkdir(parents=True, exist_ok=True)
+
+    def _unregister_bridge(self, name: str) -> None:
+        """Unregister a bridge: drop it and clean up its status/media dirs.
+
+        inbox/outbox are left in place (they may still contain in-flight
+        files the wrapper needs to drain); only status/ and media/ are
+        removed, since a re-registration would recreate them anyway.
+        """
+        if name in self._bridges:
+            self._bridges.remove(name)
+        self._manifests.pop(name, None)
+        self._bridge_configs.pop(name, None)
+        if not self._bridge_dir:
+            return
+        for sub in ("status", "media"):
+            d = self._bridge_dir / sub / name
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+
+    # T-100: inbound dedup. The delivery contract is at-least-once: a crash
+    # between ``handle_message`` and ``_unlink_inbox_file`` leaves the file
+    # on disk and it is dispatched again on the next poll (or after a
+    # restart — ``_seen_files`` is in-memory). Wrappers that carry a stable
+    # per-message id (``id``/``message_id``) let the adapter close that gap:
+    # seen ids are recorded here and duplicates are dropped before dispatch.
+    DEDUP_TTL = 7 * 86400  # 7 days
+    DEDUP_CAP = 5000
+
+    def _dedup_map_path(self) -> Path:
+        """Path to the ``dedup_map.json`` persistence file."""
+        return self._bridge_dir / "dedup_map.json" if self._bridge_dir else Path()
+
+    def _load_dedup_map(self) -> None:
+        """Load seen inbound message ids from ``dedup_map.json`` (best-effort)."""
+        self._dedup_map: dict[str, dict] = {}
+        p = self._dedup_map_path()
+        if not p or not p.exists():
+            return
+        try:
+            data = json.loads(p.read_text("utf-8"))
+            if isinstance(data, dict):
+                self._dedup_map = data
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("Bad dedup_map.json: %s", e)
+
+    def _record_dispatched_id(self, bridge: str, local_id: str) -> None:
+        """Record a dispatched inbound message id (T-100), with TTL prune.
+
+        Mirrors the reply-map persistence pattern: prune entries older than
+        ``DEDUP_TTL`` on save, hard cap as second safety net. The dedup key
+        is ``bridge~local_id`` — local ids are only unique per bridge.
+        """
+        if not local_id:
+            return
+        self._record_seen_key(f"{bridge}~{local_id}")
+
+    def _record_seen_key(self, raw_key: str) -> None:
+        """Record one seen-dedup key with TTL prune + cap + persist.
+
+        Shared ledger writer for both namespaces in ``dedup_map.json``
+        (T-100: ``bridge~local_id``; T-274: ``dk~<dedupe_key>``).
+        """
+        now = time.time()
+        ttl = self.DEDUP_TTL
+        pruned = {
+            k: v for k, v in self._dedup_map.items()
+            if now - float(v.get("ts", 0)) < ttl
+        }
+        pruned[raw_key] = {"ts": now}
+        cap = self.DEDUP_CAP
+        if len(pruned) > cap:
+            kept = sorted(
+                pruned.items(),
+                key=lambda kv: float(kv[1].get("ts", 0)),
+                reverse=True,
+            )[:cap]
+            pruned = dict(kept)
+        self._dedup_map = pruned
+        p = self._dedup_map_path()
+        if p:
+            self._atomic_write_json(p, self._dedup_map)
+
+    def _is_duplicate(self, bridge: str, data: dict) -> bool:
+        """True if this inbound message was already dispatched (T-100).
+
+        Only messages carrying a wrapper-provided stable id (``id`` or
+        ``message_id``) can be deduped; without one the adapter stays
+        at-least-once (dispatch, then unlink) exactly as before.
+        """
+        local_id = data.get("id") or data.get("message_id") or ""
+        if not local_id:
+            return False
+        key = f"{bridge}~{local_id}"
+        if key in self._dedup_map:
+            return True
+        return False
+
+    # ── Mirror dedupe_key (T-274 P2) ─────────────────────────────────
+    #
+    # Unified-thread mirror copies identify the LOGICAL message they carry
+    # via ``metadata.dedupe_key`` instead of the transport-local id. a2a
+    # wrappers mint a fresh request/file id per hop, so a copy that loops
+    # back through the relay chain carries a NEW ``id`` every hop (the live
+    # P2 finding: triple-mirrored messages in a thread whose members are all
+    # a2a peers). The dedupe_key is minted once by the FIRST dispatch of the
+    # logical message and propagated verbatim by every mirror; a copy coming
+    # back with a seen key is dropped before any turn or relay. Keys live in
+    # the same ``dedup_map.json`` ledger as T-100, namespaced ``dk~``.
+    DEDUP_KEY_PREFIX = "dk~"
+
+    @staticmethod
+    def _mint_dedupe_key(gateway_msg_id: str) -> str:
+        """Stable per-dispatch identity: hash of the gateway_msg_id."""
+        digest = hashlib.sha256(str(gateway_msg_id).encode("utf-8")).hexdigest()
+        return f"bdk1-{digest[:16]}"
+
+    @staticmethod
+    def _inbound_dedupe_key(data: dict) -> str:
+        """Extract ``metadata.dedupe_key`` from an inbound inbox JSON (or '')."""
+        meta = data.get("metadata")
+        if isinstance(meta, dict):
+            key = meta.get("dedupe_key")
+            if isinstance(key, str) and key.strip():
+                return key.strip()
+        return ""
+
+    def _is_seen_dedupe_key(self, key: str) -> bool:
+        """True if this dedupe_key was already dispatched (T-274 P2)."""
+        return bool(key) and (self.DEDUP_KEY_PREFIX + key) in self._dedup_map
+
+    def _record_dedupe_key(self, key: str) -> None:
+        """Record a dedupe_key in the persisted ledger (T-274 P2)."""
+        if not key:
+            return
+        self._record_seen_key(self.DEDUP_KEY_PREFIX + key)
+
+    # ── Polling ─────────────────────────────────────────────────────
+
+    def _unlink_inbox_file(self, filepath: Path) -> None:
+        """Remove a processed inbox file and its seen-marker (T-089).
+
+        Wraps the plain unlink in OSError-quiet (like every caller did) and
+        additionally discards the path from ``_seen_files``: previously the
+        set only ever grew, so entries for already-deleted files accumulated
+        for the whole process lifetime. With the discard the set stays
+        proportional to the number of in-flight files.
+        """
+        try:
+            filepath.unlink()
+        except OSError:
+            pass
+        self._seen_files.discard(str(filepath.absolute()))
+
+    async def _poll_loop(self) -> None:
+        """Poll all bridge inbox directories continuously."""
+        while self._running:
+            try:
+                await self._poll_all()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning("Poll error: %s", e)
+            await asyncio.sleep(self._poll_interval)
+
+    async def _poll_all(self) -> None:
+        """Check each bridge's inbox for new files."""
+        for bridge in self._bridges:
+            inbox_dir = self._bridge_dir / "inbox" / bridge
+            if not inbox_dir.exists():
+                continue
+            try:
+                files = sorted(inbox_dir.iterdir(), key=lambda p: p.stat().st_mtime)
+            except OSError:
+                continue
+
+            for filepath in files:
+                if not filepath.suffix == ".json":
+                    continue
+                # T-072: reject symlinks in the inbox. The inbox is a
+                # drop-point that the wrapper writes real files to; a
+                # symlink could point at /etc/passwd or another bridge's
+                # state file, letting a malicious or compromised wrapper
+                # read arbitrary files through the adapter. Reject (skip
+                # + mark seen) without following the link.
+                if filepath.is_symlink():
+                    logger.warning(
+                        "Rejecting symlink in inbox (T-072): %s", filepath
+                    )
+                    self._seen_files.add(str(filepath.absolute()))
+                    continue
+                key = str(filepath.absolute())
+                if key in self._seen_files:
+                    continue
+
+                try:
+                    data = json.loads(filepath.read_text("utf-8"))
+                except (json.JSONDecodeError, OSError) as e:
+                    # T-097: do NOT mark seen — the file may be a torn read
+                    # of a concurrent atomic write (T-094/T-096) or recover
+                    # later. Retried on the next poll — up to
+                    # PARSE_FAILURE_LIMIT attempts (T-098), after which the
+                    # file is quarantined as *.corrupt (renamed, not
+                    # deleted — content stays available for forensics) so
+                    # the *.json glob no longer picks it up. A permanently
+                    # corrupt file otherwise spams a warning every poll
+                    # (1s) forever.
+                    n = self._parse_failures.get(key, 0) + 1
+                    if n >= self.PARSE_FAILURE_LIMIT:
+                        corrupt = filepath.with_suffix(
+                            filepath.suffix + ".corrupt"
+                        )
+                        try:
+                            filepath.rename(corrupt)
+                        except OSError:
+                            pass  # retried next poll
+                        self._parse_failures.pop(key, None)
+                        self._seen_files.add(key)
+                        logger.error(
+                            "Quarantined inbox file after %d failed parses"
+                            " (T-098): %s -> %s (%s)",
+                            n, filepath, corrupt, e,
+                        )
+                    else:
+                        self._parse_failures[key] = n
+                        logger.warning("Invalid JSON in %s (will retry): %s",
+                                       filepath, e)
+                    continue
+                # Parse succeeded: reset the failure counter (a torn read
+                # that later succeeds must not accumulate toward quarantine).
+                self._parse_failures.pop(key, None)
+                self._seen_files.add(key)
+
+                await self._process_incoming(bridge, data, filepath)
+
+    def _apply_inbound_rules(
+        self, bridge: str, data: dict, text: str
+    ) -> tuple[Optional[str], str]:
+        """Apply the manifest's ``inbound_rules`` (T-183). Drop-only.
+
+        Returns ``(drop_reason, effective_text)``: a reason string when the
+        message must be dropped (caller unlinks the inbox file and writes
+        the receipt), or ``None`` when it flows on. ``effective_text`` is
+        the possibly marker-stripped text to use downstream.
+
+        Rules (all fail-closed — a wrong rule deletes messages, it never
+        grants anything):
+        - ``echo_marker``: text starting with the marker is an echo copy of
+          a previously piped message. Empty payload → drop
+          (``echo_marker_empty``); real payload → marker stripped, flows on.
+        - ``drop_empty_from``: a pure-ack turn (empty text, no attachments)
+          from the declared service → drop (``echo_ack_dropped``). Media-only
+          messages (empty text + attachments) pass untouched.
+        - ``drop_own_sender``: a message whose raw sender id is in the
+          declared own-identity list → drop (``echo_own_sender``).
+
+        No authorization rule exists here by design (T-183 trust boundary:
+        a wrapper may only narrow its own stream; the gateway gates decide
+        what is authorized).
+        """
+        manifest = self._manifests.get(bridge)
+        rules = getattr(manifest, "inbound_rules", None) if manifest else None
+        if not rules:
+            return None, text
+        marker = rules.get("echo_marker")
+        if marker and text.strip().startswith(marker):
+            payload = text.strip()[len(marker):].strip()
+            if not payload:
+                return "echo_marker_empty", text
+            return None, payload
+        empty_from = rules.get("drop_empty_from")
+        if (
+            empty_from
+            and getattr(manifest, "service", None) == empty_from
+            and not text.strip()
+            and not data.get("attachments")
+        ):
+            return "echo_ack_dropped", text
+        own_senders = rules.get("drop_own_sender")
+        if own_senders:
+            sender = str(data.get("sender", "")).strip()
+            if sender and sender in own_senders:
+                return "echo_own_sender", text
+        return None, text
+
+
+def scan_registry(registry_dir: Path) -> dict:
+    """Return ``{bridge_name: BridgeManifest}`` from ``*.yaml`` files in ``registry_dir``.
+
+    Missing directory → empty dict. Bad manifests (unreadable, invalid) are
+    skipped with a warning rather than aborting the whole scan, so one
+    broken manifest cannot take down all bridges.
+    """
+    result: dict[str, BridgeManifest] = {}
+    if not registry_dir.exists():
+        return result
+    for f in sorted(registry_dir.glob("*.yaml")):
+        try:
+            m = read_manifest(f)
+        except (OSError, ValueError) as e:
+            logger.warning("Bad manifest %s: %s", f, e)
+            continue
+        result[m.name] = m
+    return result
+
