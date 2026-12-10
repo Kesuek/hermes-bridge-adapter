@@ -84,6 +84,12 @@ def _warn_manifest_once(key, msg: str, *args) -> None:
     logger.warning(msg, *args)
 
 
+# Pipeline sentinel: /unified commands are handled inside the gate
+# phase; the _process_incoming caller returns None without a receipt
+# for them.
+_UNIFIED_CMD_HANDLED = object()
+
+
 DEFAULT_MENTION_PATTERNS = [
     r"(?<![\w@])@?hermes\s+agent\b[,:\-]?",
     r"(?<![\w@])@?hermes\b[,:\-]?",
@@ -2578,6 +2584,13 @@ class BridgeAdapter(BasePlatformAdapter):
         ``{"delivered_to_agent": bool, "drop_reason": str | None}`` — or
         ``None`` for reactions and ``/unified`` commands (their own ack
         semantics, no receipt).
+
+        Inbound pipeline (module split, phase A): the former monolithic
+        body lives on byte-identical in the named ``_pi_*`` phase methods
+        right below. Each phase returns either a terminal receipt (the
+        caller returns it unchanged), the ``_UNIFIED_CMD_HANDLED``
+        sentinel, or its outputs threaded forward — dispatch contract
+        (unlinks, receipts, ledger stamps, relay order) is unchanged.
         """
         # Check for reaction events
         if data.get("type") == "reaction":
@@ -2592,6 +2605,137 @@ class BridgeAdapter(BasePlatformAdapter):
         chat_type = chat.get("type", "direct")
         chat_name = chat.get("name")
 
+        # Phase: missing-sender gate (receipt + unlink — the row cannot
+        # be acted on, so leaving it would re-poll forever).
+        receipt = self._pi_missing_sender(bridge, data, filepath)
+        if receipt:
+            return receipt
+
+        # Phase: dedupe gates — keyed mirror copies first (the loop
+        # breaker), then wrapper-id duplicates; first-sighting keys are
+        # recorded here (crash-safe once-only for mirrored traffic).
+        receipt, inbound_dedupe_key = self._pi_dedupe_gates(bridge, data, filepath)
+        if receipt:
+            return receipt
+
+        # Phase: manifest-declared echo rules (drop-only narrowing).
+        receipt, text = self._pi_apply_inbound_rules_gate(
+            bridge, data, filepath, text,
+        )
+        if receipt:
+            return receipt
+
+        # Phase: /unified commands are adapter commands with outbound
+        # side effects — gated on the qualified sender id, never seen by
+        # the agent. Truthy sentinel = handled, return without receipt.
+        if await self._pi_unified_command_gate(bridge, data, filepath, text):
+            return None
+
+        # ── Stable gateway message_id (T-073) ───────────────────────────
+        # The framework does not auto-assign a message_id for plugin-emitted
+        # events (only in the text-debounce path), so ``event.message_id``
+        # would stay ``None`` and the reply map would be keyed by a throwaway
+        # uuid4 that no later ``reply_to`` can ever match. We mint a stable,
+        # per-inbound-message id and set it on the event below (so
+        # ``_reply_anchor_for_event(event)`` returns it) and register the
+        # reply map under that same value.
+        # Minted BEFORE the unified mapping so the T-063 relay can stamp a
+        # dedupe_key derived from it into every mirror copy (T-274 P2).
+        gateway_msg_id = str(uuid.uuid4())
+        # Receipt identity: set by the unified branch when a mirror key is
+        # minted/propagated; plain non-thread messages carry no key.
+        receipt_key = ""
+
+        # Build session source. The session chat_id MUST be the routable
+        # address (<bridge>~<target>, T-056) so the gateway can route a
+        # session reply back to the bridge. The raw identity stays as the
+        # chat_name for display.
+        thread_id = data.get("thread_id") or data.get("thread_root")
+
+        # Unified thread mapping (T-058): if {bridge}:{chat_id} is a member of
+        # a unified thread, map the session onto the shared virtual thread so
+        # all members share one agent session (chat_type="thread",
+        # chat_id="unified~<name>", thread_id=<name>). Replies go to
+        # unified~<name>.
+        #
+        # CRITICAL: the session chat_id MUST be the routable address
+        # "unified~<name>", NOT the bare "unified" slot. When the agent
+        # replies *through the session* (not by explicitly addressing
+        # unified~<name>), the gateway sends to the session chat_id. If that
+        # is "unified", _resolve_bridge_or_none finds no "~" prefix and the
+        # reply fails with "bridge prefix unknown". Using "unified~<name>"
+        # triggers the multicast branch in send(). All members map to the
+        # same "unified~<name>", so the shared session is preserved.
+        unified_name = self._pi_resolve_unified_target(bridge, sender, chat_id)
+
+        if unified_name:
+            source, routing_ctx, receipt_key, text, terminal = \
+                await self._pi_unified_phase(
+                    bridge, data, sender, text, unified_name,
+                    gateway_msg_id, inbound_dedupe_key, filepath,
+                )
+            if terminal:
+                return terminal
+        else:
+            source, routing_ctx = self._pi_direct_phase(
+                bridge, data, sender, chat_id, chat_type, chat_name, thread_id,
+            )
+
+        effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
+
+        # T-184: manifest agent_instructions ride ONLY on the normal
+        # per-bridge path — unified threads are exempt (Ronny 2026-12-08):
+        # in a unified thread the agent speaks as one member, and a
+        # per-message operation-mode banner would skew member behavior.
+        # unified_name was fully resolved (incl. pause/active-switch) well
+        # above the routing_ctx branches, so checking it here covers both
+        # footer variants.
+        if not unified_name:
+            instr_line = self._agent_instructions_footer(bridge)
+            if instr_line:
+                effective_text = f"{effective_text}\n{instr_line}"
+
+        event = self._pi_build_event(
+            bridge, data, effective_text, source, gateway_msg_id,
+        )
+
+        # Phase: group mention gate (drops silent group traffic AFTER the
+        # event exists but BEFORE any turn — mirrors the is_user_allowed
+        # path which also unlinks).
+        receipt = self._pi_group_mention_gate(
+            bridge, data, filepath, text, chat_type,
+        )
+        if receipt:
+            return receipt
+
+        # Phase: pre-stamp the wrapper-local id BEFORE dispatch (a crash
+        # between here and the unlink must read as duplicate, not replay).
+        local_mid = data.get("id") or data.get("message_id") or ""
+        self._record_dispatched_id(bridge, local_mid)
+
+        await self.handle_message(event)
+
+        # Remove processed file
+        self._unlink_inbox_file(filepath)
+
+        # The event passed every adapter-level gate and was handed to the
+        # gateway framework for an agent turn.
+        return self._write_delivery_receipt(
+            bridge, data, filepath, delivered=True, reason=None,
+            dedupe_key=receipt_key,
+        )
+
+    # ── Inbound pipeline phases ──────────────────────────────────────
+    # Extracted, byte-identical bodies of the former monolithic
+    # _process_incoming (module split, phase A). The ``_pi_*`` prefix
+    # marks pipeline-internal helpers; the dispatch contract (unlinks,
+    # receipts, ledger stamps, relay order) is unchanged.
+
+    def _pi_missing_sender(
+        self, bridge: str, data: dict, filepath: Path
+    ) -> Optional[dict]:
+        """Terminal when the row carries no ``sender`` (unlink + receipt)."""
+        sender = data.get("sender", "")
         if not sender:
             logger.warning("Inbox message missing 'sender', skipping %s", filepath)
             # Unlink AND report: leaving the file in place would re-poll
@@ -2602,7 +2746,17 @@ class BridgeAdapter(BasePlatformAdapter):
                 bridge, data, filepath, delivered=False,
                 reason="missing_sender",
             )
+        return None
 
+    def _pi_dedupe_gates(
+        self, bridge: str, data: dict, filepath: Path
+    ) -> tuple:
+        """Keyed mirror-copy gate, then wrapper-id duplicate gate.
+
+        Returns ``(terminal_receipt_or_None, inbound_dedupe_key)``; the
+        first-sighting key is recorded here so a later loop-back hop is
+        dropped by the ledger.
+        """
         # T-274 P2: drop a mirrored copy whose dedupe_key is already in the
         # persisted ledger BEFORE any turn, relay or command parsing (the
         # loop-breaking gate; transport ids are fresh per hop and cannot
@@ -2617,10 +2771,11 @@ class BridgeAdapter(BasePlatformAdapter):
                 inbound_dedupe_key, bridge,
             )
             self._unlink_inbox_file(filepath)
-            return self._write_delivery_receipt(
+            receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="dedupe_key_seen", dedupe_key=inbound_dedupe_key,
             )
+            return receipt, inbound_dedupe_key
         if inbound_dedupe_key:
             self._record_dedupe_key(inbound_dedupe_key)
 
@@ -2634,11 +2789,17 @@ class BridgeAdapter(BasePlatformAdapter):
                 bridge, data.get("id") or data.get("message_id"),
             )
             self._unlink_inbox_file(filepath)
-            return self._write_delivery_receipt(
+            receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="duplicate_id",
             )
+            return receipt, inbound_dedupe_key
+        return None, inbound_dedupe_key
 
+    def _pi_apply_inbound_rules_gate(
+        self, bridge: str, data: dict, filepath: Path, text: str
+    ) -> tuple:
+        """Manifest echo rules (drop-only). Returns ``(terminal, text)``."""
         # ── inbound_rules echo hook (T-183): manifest-declared, drop-only ──
         # The echo copy mechanism (T-061G, observed on NovaForge 2026-11-01)
         # is generic now: the wrapper declares its own echo policy in the
@@ -2655,11 +2816,22 @@ class BridgeAdapter(BasePlatformAdapter):
                 "Dropped by inbound_rules (reason=%s, bridge '%s'): %s",
                 drop_reason, bridge, filepath,
             )
-            return self._write_delivery_receipt(
+            receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason=drop_reason,
             )
+            return receipt, text
+        return None, text
 
+    async def _pi_unified_command_gate(
+        self, bridge: str, data: dict, filepath: Path, text: str
+    ):
+        """Intercept ``/unified`` (and ``/u``) commands.
+
+        Returns the ``_UNIFIED_CMD_HANDLED`` sentinel when the message
+        was a command (handled here — the caller returns ``None`` with
+        no receipt), ``None`` to continue the normal pipeline.
+        """
         # /unified commands (T-058): treat as adapter command, not a normal
         # message. Parsed and dispatched here so they never reach the agent.
         # Alias: /u <sub> is shorthand for /unified <sub> (T-067).
@@ -2699,52 +2871,15 @@ class BridgeAdapter(BasePlatformAdapter):
                     "(bridge=%s)", sender_id, bridge,
                 )
                 self._unlink_inbox_file(filepath)
-                return None
+                return _UNIFIED_CMD_HANDLED
             await self._handle_unified_command(bridge, data, filepath)
-            return None
+            return _UNIFIED_CMD_HANDLED
+        return None
 
-        # User authorization is handled by the Gateway framework
-        # (authz_mixin._is_user_authorized), which reads BRIDGE_ALLOWED_USERS
-        # via the plugin registry and default-denies. The adapter must NOT
-        # gate here: deleting the file before the gateway sees it would break
-        # the DM pairing flow (a new user's first DM would be dropped before
-        # the gateway can issue a pairing code). Let the framework decide.
-
-        # ── Stable gateway message_id (T-073) ───────────────────────────
-        # The framework does not auto-assign a message_id for plugin-emitted
-        # events (only in the text-debounce path), so ``event.message_id``
-        # would stay ``None`` and the reply map would be keyed by a throwaway
-        # uuid4 that no later ``reply_to`` can ever match. We mint a stable,
-        # per-inbound-message id and set it on the event below (so
-        # ``_reply_anchor_for_event(event)`` returns it) and register the
-        # reply map under that same value.
-        # Minted BEFORE the unified mapping so the T-063 relay can stamp a
-        # dedupe_key derived from it into every mirror copy (T-274 P2).
-        gateway_msg_id = str(uuid.uuid4())
-        # Receipt identity: set by the unified branch when a mirror key is
-        # minted/propagated; plain non-thread messages carry no key.
-        receipt_key = ""
-
-        # Build session source. The session chat_id MUST be the routable
-        # address (<bridge>~<target>, T-056) so the gateway can route a
-        # session reply back to the bridge. The raw identity stays as the
-        # chat_name for display.
-        thread_id = data.get("thread_id") or data.get("thread_root")
-
-        # Unified thread mapping (T-058): if {bridge}:{chat_id} is a member of
-        # a unified thread, map the session onto the shared virtual thread so
-        # all members share one agent session (chat_type="thread",
-        # chat_id="unified~<name>", thread_id=<name>). Replies go to
-        # unified~<name>.
-        #
-        # CRITICAL: the session chat_id MUST be the routable address
-        # "unified~<name>", NOT the bare "unified" slot. When the agent
-        # replies *through the session* (not by explicitly addressing
-        # unified~<name>), the gateway sends to the session chat_id. If that
-        # is "unified", _resolve_bridge_or_none finds no "~" prefix and the
-        # reply fails with "bridge prefix unknown". Using "unified~<name>"
-        # triggers the multicast branch in send(). All members map to the
-        # same "unified~<name>", so the shared session is preserved.
+    def _pi_resolve_unified_target(
+        self, bridge: str, sender: str, chat_id: str
+    ) -> Optional[str]:
+        """Unified-thread name for ``{bridge}:{chat_id}`` (pause/switch-aware)."""
         unified_name = self._find_unified_for_member(bridge, chat_id)
         # T-068: if the user exited (paused) this thread, do NOT route the
         # message into the unified thread — they stay a member but write a
@@ -2765,80 +2900,73 @@ class BridgeAdapter(BasePlatformAdapter):
             active = self._active_threads.get(person)
             if active and active in self._unified_threads:
                 unified_name = active
-        if unified_name:
-            thread = self._unified_threads[unified_name]
-            n_members = len(thread.get("members", {}))
-            unified_chat_id = f"unified~{unified_name}"
-            # The user's unified handle (T-066) is used for BOTH the session
-            # user_name (the [Kesuek] prefix the gateway shows) AND the
-            # routing context. The thread is decoupled from raw bridge
-            # identities — the sender's display name is the unified handle,
-            # not the talk/imsg sender_name.
-            from_handle = self._resolve_unified_handle(bridge, sender)
-            display_handle = from_handle[len("unified~"):] if from_handle.startswith("unified~") else from_handle
-            source = SessionSource(
-                platform=Platform("bridge-adapter"),
-                chat_id=unified_chat_id,
-                chat_name=unified_name,
-                chat_type="thread",
-                user_id=_qualified_user_id(bridge, sender),
-                user_name=display_handle,
-                thread_id=unified_name,
-            )
-            # Routing context for the AGENT (what it sees on an inbound
-            # message). Names the unified handle AND the source bridge so the
-            # agent knows where the message came from: "Message from Kesuek
-            # over talk~, unified thread 'Team1', reply to unified~Team1".
-            routing_ctx = (
-                f"Message from {display_handle} over {bridge}~, "
-                f"unified thread '{unified_name}', "
-                f"reply to unified~{unified_name}"
-            )
-            # Message relay (T-063): mirror the message to the other member
-            # bridges so all participants see the full conversation. Runs in
-            # ALL modes — the mode controls how the AGENT reacts, not whether
-            # the humans see the message. Placed BEFORE the adaptive buffer
-            # check so the humans see the message immediately even while the
-            # agent is digesting. The agent still gets the original below.
-            # Use the user's unified handle (T-066) so the relay shows "Kesuek"
-            # not the raw bridge identity. Strip the "unified~" prefix for
-            # display — in a unified thread everything is unified, so
-            # "[Kesuek]" reads cleaner than "[unified~Kesuek]".
-            relay_name = self._resolve_unified_handle(bridge, sender)
-            if relay_name.startswith("unified~"):
-                relay_name = relay_name[len("unified~"):]
-            # T-274 P2: the logical message identity for this dispatch. A
-            # first-sighting copy that already carries a dedupe_key (a hop
-            # of a mirrored message) propagates ITS key so every further
-            # hop stays the same logical message; a fresh inbound mints one
-            # from its gateway_msg_id. Every mirror copy carries it — and
-            # the ledger saw/notes it, so a later loop-back hop is dropped.
-            mirror_key = inbound_dedupe_key or self._mint_dedupe_key(gateway_msg_id)
-            receipt_key = mirror_key
-            await self._relay_to_other_members(
-                unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
-            )
-        else:
-            routable_chat_id = f"{bridge}~{chat_id}"
-            source = SessionSource(
-                platform=Platform("bridge-adapter"),
-                chat_id=routable_chat_id,
-                chat_name=chat_name or chat_id,
-                chat_type=chat_type,
-                user_id=_qualified_user_id(bridge, sender),
-                user_name=data.get("sender_name") or sender,
-                thread_id=thread_id,
-            )
+        return unified_name
 
-            # Append a compact routing context line so the agent knows exactly
-            # which bridge this message came from and where to reply. This is
-            # stable for the duration of the message (no prompt-cache invalidation),
-            # and lets the agent address replies as <bridge>~<target> without
-            # digging into raw_message. (Bridge-target separator is ``~`` — T-056.)
-            routing_ctx = f"Message from {sender}, bridge {bridge}, reply to {routable_chat_id}"
-            if data.get("reply_to"):
-                routing_ctx += f" (reply_to {data.get('reply_to')})"
+    async def _pi_unified_phase(
+        self, bridge: str, data: dict, sender: str, text: str,
+        unified_name: str, gateway_msg_id: str, inbound_dedupe_key: str,
+        filepath: Path,
+    ) -> tuple:
+        """Unified-thread dispatch (source build, relay, mode gates).
 
+        Returns ``(source, routing_ctx, receipt_key, text, terminal)``
+        where ``terminal`` is a receipt when a deterministic mode
+        (reactive/off/silent-buffered/protokoll/adaptive-buffered)
+        consumed the message, else ``None``; ``text`` may carry the
+        silent-flush bundle override.
+        """
+        thread = self._unified_threads[unified_name]
+        n_members = len(thread.get("members", {}))
+        unified_chat_id = f"unified~{unified_name}"
+        # The user's unified handle (T-066) is used for BOTH the session
+        # user_name (the [Kesuek] prefix the gateway shows) AND the
+        # routing context. The thread is decoupled from raw bridge
+        # identities — the sender's display name is the unified handle,
+        # not the talk/imsg sender_name.
+        from_handle = self._resolve_unified_handle(bridge, sender)
+        display_handle = from_handle[len("unified~"):] if from_handle.startswith("unified~") else from_handle
+        source = SessionSource(
+            platform=Platform("bridge-adapter"),
+            chat_id=unified_chat_id,
+            chat_name=unified_name,
+            chat_type="thread",
+            user_id=_qualified_user_id(bridge, sender),
+            user_name=display_handle,
+            thread_id=unified_name,
+        )
+        # Routing context for the AGENT (what it sees on an inbound
+        # message). Names the unified handle AND the source bridge so the
+        # agent knows where the message came from: "Message from Kesuek
+        # over talk~, unified thread 'Team1', reply to unified~Team1".
+        routing_ctx = (
+            f"Message from {display_handle} over {bridge}~, "
+            f"unified thread '{unified_name}', "
+            f"reply to unified~{unified_name}"
+        )
+        # Message relay (T-063): mirror the message to the other member
+        # bridges so all participants see the full conversation. Runs in
+        # ALL modes — the mode controls how the AGENT reacts, not whether
+        # the humans see the message. Placed BEFORE the adaptive buffer
+        # check so the humans see the message immediately even while the
+        # agent is digesting. The agent still gets the original below.
+        # Use the user's unified handle (T-066) so the relay shows "Kesuek"
+        # not the raw bridge identity. Strip the "unified~" prefix for
+        # display — in a unified thread everything is unified, so
+        # "[Kesuek]" reads cleaner than "[unified~Kesuek]".
+        relay_name = self._resolve_unified_handle(bridge, sender)
+        if relay_name.startswith("unified~"):
+            relay_name = relay_name[len("unified~"):]
+        # T-274 P2: the logical message identity for this dispatch. A
+        # first-sighting copy that already carries a dedupe_key (a hop
+        # of a mirrored message) propagates ITS key so every further
+        # hop stays the same logical message; a fresh inbound mints one
+        # from its gateway_msg_id. Every mirror copy carries it — and
+        # the ledger saw/notes it, so a later loop-back hop is dropped.
+        mirror_key = inbound_dedupe_key or self._mint_dedupe_key(gateway_msg_id)
+        receipt_key = mirror_key
+        await self._relay_to_other_members(
+            unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
+        )
         # Unified thread modes (T-059): the thread's ``mode`` field controls
         # the dispatch behavior of all member messages. ``participant`` (the
         # default) falls through to the normal dispatch path below — the
@@ -2850,20 +2978,22 @@ class BridgeAdapter(BasePlatformAdapter):
                 # Mention-gating like a group chat: drop the message and the
                 # inbox file so it isn't re-seen.
                 self._unlink_inbox_file(filepath)
-                return self._write_delivery_receipt(
+                terminal = self._write_delivery_receipt(
                     bridge, data, filepath, delivered=False,
                     reason="mode_reactive_no_mention",
                 )
+                return source, routing_ctx, receipt_key, text, terminal
             if mode == "off":
                 # Off: the agent gets nothing — no context, no turn. Drop
                 # the message and the inbox file. (Distinct from `silent`,
                 # which is the mute switch: the agent reads along via digest
                 # but never replies.)
                 self._unlink_inbox_file(filepath)
-                return self._write_delivery_receipt(
+                terminal = self._write_delivery_receipt(
                     bridge, data, filepath, delivered=False,
                     reason="mode_off",
                 )
+                return source, routing_ctx, receipt_key, text, terminal
             if mode == "silent":
                 # Silent (mute switch): the agent reads along but never
                 # replies. EVERY message is collected into a per-thread
@@ -2904,10 +3034,11 @@ class BridgeAdapter(BasePlatformAdapter):
                         )
                         self._unlink_inbox_file(filepath)
                         # Silence-guard: buffered, no turn yet.
-                        return self._write_delivery_receipt(
+                        terminal = self._write_delivery_receipt(
                             bridge, data, filepath, delivered=False,
                             reason="silent_buffered",
                         )
+                        return source, routing_ctx, receipt_key, text, terminal
                     # Flush-on-entry: the bundle (including THIS message
                     # and the read-only marker) rides the current
                     # message's dispatch = ONE turn.
@@ -2937,10 +3068,11 @@ class BridgeAdapter(BasePlatformAdapter):
                         bridge, data.get("id") or data.get("message_id") or ""
                     )
                     self._unlink_inbox_file(filepath)
-                    return self._write_delivery_receipt(
+                    terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,
                         reason="protokoll_collected",
                     )
+                    return source, routing_ctx, receipt_key, text, terminal
 
         # Adaptive digest (T-061): if the thread is in ``digesting`` state,
         # buffer the message instead of dispatching. Only applies in
@@ -2997,26 +3129,45 @@ class BridgeAdapter(BasePlatformAdapter):
                             bridge, data.get("id") or data.get("message_id") or ""
                         )
                         self._unlink_inbox_file(filepath)
-                        return self._write_delivery_receipt(
+                        terminal = self._write_delivery_receipt(
                             bridge, data, filepath, delivered=False,
                             reason=reason,
                         )
+                        return source, routing_ctx, receipt_key, text, terminal
                     # act == "dispatch": fall through to the normal path.
+        return source, routing_ctx, receipt_key, text, None
 
-        effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
+    def _pi_direct_phase(
+        self, bridge: str, data: dict, sender: str, chat_id: str,
+        chat_type: str, chat_name: str, thread_id: str,
+    ) -> tuple:
+        """Normal per-bridge session source + routing ctx. Returns both."""
+        routable_chat_id = f"{bridge}~{chat_id}"
+        source = SessionSource(
+            platform=Platform("bridge-adapter"),
+            chat_id=routable_chat_id,
+            chat_name=chat_name or chat_id,
+            chat_type=chat_type,
+            user_id=_qualified_user_id(bridge, sender),
+            user_name=data.get("sender_name") or sender,
+            thread_id=thread_id,
+        )
 
-        # T-184: manifest agent_instructions ride ONLY on the normal
-        # per-bridge path — unified threads are exempt (Ronny 2026-12-08):
-        # in a unified thread the agent speaks as one member, and a
-        # per-message operation-mode banner would skew member behavior.
-        # unified_name was fully resolved (incl. pause/active-switch) well
-        # above the routing_ctx branches, so checking it here covers both
-        # footer variants.
-        if not unified_name:
-            instr_line = self._agent_instructions_footer(bridge)
-            if instr_line:
-                effective_text = f"{effective_text}\n{instr_line}"
+        # Append a compact routing context line so the agent knows exactly
+        # which bridge this message came from and where to reply. This is
+        # stable for the duration of the message (no prompt-cache invalidation),
+        # and lets the agent address replies as <bridge>~<target> without
+        # digging into raw_message. (Bridge-target separator is ``~`` — T-056.)
+        routing_ctx = f"Message from {sender}, bridge {bridge}, reply to {routable_chat_id}"
+        if data.get("reply_to"):
+            routing_ctx += f" (reply_to {data.get('reply_to')})"
+        return source, routing_ctx
 
+    def _pi_build_event(
+        self, bridge: str, data: dict, effective_text: str, source,
+        gateway_msg_id: str,
+    ):
+        """Message type, media resolution, event build + reply-map entry."""
         # Determine message type
         attachments = data.get("attachments", [])
         if attachments:
@@ -3094,7 +3245,13 @@ class BridgeAdapter(BasePlatformAdapter):
                 "bridge": bridge, "local_msg_id": local_id, "ts": time.time(),
             }
             self._save_reply_map()
+        return event
 
+    def _pi_group_mention_gate(
+        self, bridge: str, data: dict, filepath: Path, text: str,
+        chat_type: str,
+    ) -> Optional[dict]:
+        """Terminal receipt when non-direct and not mentioned."""
         # Mention gating for group chats
         if chat_type != "direct" and not self._is_mentioned(text, bridge):
             logger.debug("Not mentioned in group chat, skipping: %s", filepath)
@@ -3108,26 +3265,7 @@ class BridgeAdapter(BasePlatformAdapter):
                 bridge, data, filepath, delivered=False,
                 reason="group_no_mention",
             )
-
-        # T-100: record the wrapper-local id BEFORE dispatch. If a crash
-        # happens between here and the unlink, the id is already recorded,
-        # so the retry poll (or a post-restart re-poll) drops the file as
-        # a duplicate instead of re-dispatching it.
-        self._record_dispatched_id(
-            bridge, data.get("id") or data.get("message_id") or ""
-        )
-
-        await self.handle_message(event)
-
-        # Remove processed file
-        self._unlink_inbox_file(filepath)
-
-        # T-274 P5: the event passed every adapter-level gate and was handed
-        # to the gateway framework for an agent turn.
-        return self._write_delivery_receipt(
-            bridge, data, filepath, delivered=True, reason=None,
-            dedupe_key=receipt_key,
-        )
+        return None
 
     async def _process_reaction(
         self, bridge: str, data: dict, filepath: Path
