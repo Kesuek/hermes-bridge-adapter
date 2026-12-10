@@ -58,6 +58,13 @@ DEFAULT_SUBMIT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
 DEFAULT_BACKOFF = (2.0, 8.0)
 
+#: Injectable sleep seam for the retry backoff. ``submit_stage`` sleeps
+#: through THIS binding, so tests patch ``hermes_bridge_sdk.node_cli._sleep``
+#: — never ``time.sleep`` on the module-attr path: that patches the SHARED
+#: stdlib ``time`` object, and any other thread's sleeps during the patch
+#: window leak into the test's recorder (full-suite flake, t_11e33ee4).
+_sleep = time.sleep
+
 #: delivery accounting vocabulary (stamp_delivery / _maybe_task_callback
 #: counterparts in wrappers)
 DELIVERED_OK = "delivered"
@@ -209,7 +216,7 @@ def submit_stage(
             detail = f"rc={r.returncode} stderr/stdout: {tail}".rstrip()
         if attempt < attempts:
             wait = backoff[min(attempt - 1, len(backoff) - 1)]
-            time.sleep(max(0.0, wait))
+            _sleep(max(0.0, wait))
     return False, detail
 
 

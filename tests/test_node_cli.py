@@ -198,7 +198,10 @@ def test_submit_failure_rc_neq_zero_is_loud(tmp_path):
 def test_default_attempts_three(tmp_path, monkeypatch):
     out = tmp_path / "runs"
     cli = _fake_cli(out, exit_code=4)
-    monkeypatch.setattr("hermes_bridge_sdk.node_cli.time.sleep", lambda s: None)
+    # sleep seam: patch node_cli._sleep, NEVER the stdlib time module — a
+    # module-attr patch of time.sleep is global and would record/void any
+    # other thread's sleeps during the window (full-suite flake, t_11e33ee4).
+    monkeypatch.setattr("hermes_bridge_sdk.node_cli._sleep", lambda s: None)
     ok, _ = submit_stage("cap", {}, "N", node_cli=str(cli), env={})
     assert ok is False
     assert _cli_runs(out) == 3  # default: 1 + A2A_CALLBACK_RETRIES default 2
@@ -216,7 +219,7 @@ def test_backoff_sleeps_consumed_in_order(tmp_path, monkeypatch):
     out = tmp_path / "runs"
     cli = _fake_cli(out, exit_code=4)
     slept: list = []
-    monkeypatch.setattr("hermes_bridge_sdk.node_cli.time.sleep", lambda s: slept.append(s))
+    monkeypatch.setattr("hermes_bridge_sdk.node_cli._sleep", lambda s: slept.append(s))
     submit_stage("cap", {}, "N", node_cli=str(cli), attempts=4, backoff=(2.0, 8.0, 20.0), env={})
     assert slept == [2.0, 8.0, 20.0]
 
@@ -236,7 +239,7 @@ def test_retries_are_backed_off_not_looped(tmp_path, monkeypatch):
     up loudly — no unbounded resubmit of a permanent failure."""
     out = tmp_path / "runs"
     cli = _fake_cli(out, exit_code=9)
-    monkeypatch.setattr("hermes_bridge_sdk.node_cli.time.sleep", lambda s: None)
+    monkeypatch.setattr("hermes_bridge_sdk.node_cli._sleep", lambda s: None)
     ok, detail = submit_stage("cap", {}, "N", node_cli=str(cli),
                               env={"A2A_CALLBACK_RETRIES": "5"})
     assert ok is False and "rc=9" in detail

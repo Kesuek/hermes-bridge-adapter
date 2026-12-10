@@ -210,21 +210,33 @@ def test_history_loop_rereads_state_each_poll(monkeypatch, tmp_path):
 
     monkeypatch.setattr(w, "poll_history_once", fake_poll)
 
-    # Run exactly one iteration by raising after the first save.
-    import threading as _t
-
-    done = _t.Event()
+    # Run exactly one iteration by raising after the first save. The stop
+    # exception must not escape the bare thread target — Python would
+    # report PytestUnhandledThreadException on every run. And the join
+    # deadline fails the test LOUD instead of leaking a live history thread
+    # into later tests (full-suite flake t_11e33ee4: a leaked thread's
+    # sleeps landed in the node_cli backoff recorder).
     orig_save = w.save_last_seen
 
     def save_then_stop(state, path):
         orig_save(state, path)
-        done.set()
-        raise KeyboardInterrupt  # exit history_loop
+        raise KeyboardInterrupt  # intended one-iteration stop
 
     monkeypatch.setattr(w, "save_last_seen", save_then_stop)
-    th = _t.Thread(target=w.history_loop, daemon=True)
+
+    def run_history_once():
+        try:
+            w.history_loop()
+        except KeyboardInterrupt:
+            pass  # expected stop, swallowed in-thread
+
+    th = threading.Thread(target=run_history_once, daemon=True)
     th.start()
-    th.join(timeout=2)
+    th.join(timeout=5)
+    assert not th.is_alive(), (
+        "history_loop thread must stop deterministically — did history_loop "
+        "reach the interrupted save_last_seen?"
+    )
 
     assert seen_states and seen_states[0].get("4") == 3481, (
         f"history_loop must re-read the state file before polling, saw: {seen_states}"
