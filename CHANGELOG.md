@@ -94,7 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `last_inbound_ts`) into every state — versionless schema extension,
   so states round-trip across adapter versions.
 
-  - **Manifest `agent_instructions` rider (T-184):** optional
+  - **Manifest `agent_instructions` rider:** optional
     operator/wrapper-owned context lines (string or list) that ride
     under the per-bridge routing footer as a labeled line
     `[Instructions (bridge <name>): …]`. Capped at 3 lines /

@@ -23,7 +23,7 @@ inbound_rules:                  # optional, DROP-ONLY
   echo_marker: "[a2a-service echo]"   # leer → drop (echo_marker_empty); mit Payload → Strip
   drop_empty_from: a2a-service        # pure-Ack-Turns (leer, keine Attachments) → drop (echo_ack_dropped)
   drop_own_sender: ["novaforge"]      # raw sender in Liste → drop (echo_own_sender)
-agent_instructions:             # optional, T-184: Kontext-Zeilen für den Agenten (nur normaler Per-Bridge-Pfad, Unified ausgenommen)
+agent_instructions:             # optional: Kontext-Zeilen für den Agenten (nur normaler Per-Bridge-Pfad, Unified ausgenommen)
   - "Gesprächsprotokoll: knapp und sachlich, kein Smalltalk."
 ```
 
@@ -74,7 +74,7 @@ Precedenz je Bridge: `bridge_<name>_*` (config extra) → Env → Default. Eine 
 
 ```bash
 cd ~/projects/hermes-bridge-adapter && PYTHONPATH=$HOME/.hermes/hermes-agent .venv/bin/python -m pytest tests/ -q
-# Stand 2026-12-09: 337 passed (test_agent_instructions = T-184)
+# Stand 2026-12-09: 337 passed (test_agent_instructions)
 ```
 
 Ohne `PYTHONPATH` → `ModuleNotFoundError: hermes_yaml`. Repo-venv via `uv venv .venv && uv pip install pytest pytest-asyncio pyyaml ruamel.yaml`.

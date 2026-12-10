@@ -26,14 +26,14 @@ A message starting with `/unified` (or the shorthand `/u`) is parsed by the adap
 | `/unified status` | List all threads + member count + mode |
 | `/unified join <name>` | Join an existing thread |
 | `/unified leave <name>` | Leave a thread (remove membership) |
-| `/unified exit [name]` | **Pause** routing out of the thread — your messages from its chats go back to the normal per-bridge chat (own agent session, not the shared one). You stay a member. `switch`/`join` re-enter. (T-068) |
+| `/unified exit [name]` | **Pause** routing out of the thread — your messages from its chats go back to the normal per-bridge chat (own agent session, not the shared one). You stay a member. `switch`/`join` re-enter. |
 | `/unified members <name>` | List the members of a thread |
 | `/unified mode <name> <mode>` | Set the mode — `participant` / `reactive` / `off` / `silent` / `protokoll` |
-| `/unified switch <name>` | Set this thread as your **active thread** — your messages route here (T-064) |
-| `/unified send <name> <message>` | One-shot send to a thread (multicast to all members, no switch) (T-064) |
-| `/unified identity claim <bridge>~<target>` | Claim that you are also `<target>` on another bridge — sends a code to the target bridge (T-065) |
-| `/unified identity confirm <code>` | Confirm an identity claim from the **target** bridge (proves you control both accounts) (T-065) |
-| `/unified set username <name>` | Set your display name (per canonical person, shown in `status`) (T-065) |
+| `/unified switch <name>` | Set this thread as your **active thread** — your messages route here |
+| `/unified send <name> <message>` | One-shot send to a thread (multicast to all members, no switch) |
+| `/unified identity claim <bridge>~<target>` | Claim that you are also `<target>` on another bridge — sends a code to the target bridge |
+| `/unified identity confirm <code>` | Confirm an identity claim from the **target** bridge (proves you control both accounts) |
+| `/unified set username <name>` | Set your display name (per canonical person, shown in `status`) |
 | `/unified protokoll open <name> [sitzung]` | Open a protokoll session (leader-only) |
 | `/unified protokoll close <name>` | Close the protokoll session (leader-only) |
 | `/unified help` | Show the command list |
@@ -46,7 +46,7 @@ A member is mapped onto the virtual thread automatically — their normal messag
 unified~<name>
 ```
 
-`send()` special-cases the `unified~` prefix **before** bridge resolution (`unified` is not a registered bridge prefix) and writes **one outbox JSON per member** to that member's own `outbox/<bridge>/`:
+`send` special-cases the `unified~` prefix **before** bridge resolution (`unified` is not a registered bridge prefix) and writes **one outbox JSON per member** to that member's own `outbox/<bridge>/`:
 
 ```
 outbox/imsg/<uuid>.json   → target = imsg~<chat_id>
@@ -57,9 +57,9 @@ Each wrapper delivers its copy via its own platform API — **one agent reply re
 
 > **⚠️ The session chat_id must be routable.** The session `chat_id` is `unified~<name>`, NOT the bare `unified`. When the agent replies *through the session* (not by explicitly addressing `unified~<name>`), the gateway sends to the session chat_id. If that is `unified`, `_resolve_bridge_or_none` finds no `~` prefix → `bridge prefix unknown`. `unified~<name>` triggers the multicast branch. (Regression: caught live 2026-08-10, commit `dcd959c`.)
 
-## Active thread (`switch`, T-064)
+## Active thread (`switch`)
 
-A user with multiple unified threads picks one as their **active thread** via `/unified switch <name>`. From then on, their incoming messages route onto that thread — even when the membership lookup (`_find_unified_for_member`) finds no match for the source `{bridge}:{chat_id}` (e.g. the user is a member via a different bridge, or joined then switched). The active thread is stored **per canonical person** (identity map, T-062), so the same person on two bridges switches once.
+A user with multiple unified threads picks one as their **active thread** via `/unified switch <name>`. From then on, their incoming messages route onto that thread — even when the membership lookup (`_find_unified_for_member`) finds no match for the source `{bridge}:{chat_id}` (e.g. the user is a member via a different bridge, or joined then switched). The active thread is stored **per canonical person** (identity map, ), so the same person on two bridges switches once.
 
 ```
 <bridge_dir>/active_threads.json
@@ -68,25 +68,25 @@ A user with multiple unified threads picks one as their **active thread** via `/
 
 - **Membership required** — `switch` is only allowed on threads the user is already a member of. It's "which of my threads is active", not "join a new one". Join first with `/unified join <name>`.
 - **Inbound fallback** — in `_process_incoming`, after the membership scan misses, the adapter checks `_active_threads[person]`. If set and the thread still exists, the message maps onto it.
-- **Persists across restarts** — `active_threads.json` is loaded on `connect()` and rewritten on every `switch`.
+- **Persists across restarts** — `active_threads.json` is loaded on `connect` and rewritten on every `switch`.
 
-## One-shot send (`send`, T-064)
+## One-shot send (`send`)
 
 `/unified send <name> <message>` delivers a single message to a unified thread **without switching** the active thread. It uses the existing multicast path (`send("unified~<name>", message)`) — one outbox JSON per member bridge — so every member sees the message on their own platform.
 
-- **No membership requirement on the sender** — framework auth gates who may address the bridge; `send()` itself rejects unknown threads.
+- **No membership requirement on the sender** — framework auth gates who may address the bridge; `send` itself rejects unknown threads.
 - **No mode interaction** — the message is written directly to the outbox; it does not pass through the adaptive buffer or mode gating (those apply to *inbound* dispatch, this is *outbound*).
 - **Use case** — reply to a thread from a context where you don't want to switch (e.g. a quick ping from another bridge), or send as a one-off without committing.
 
-## Direct sends stay direct (T-274 P9)
+## Direct sends stay direct
 
-**Direct sends do not fan out into the unified thread.** `send()` / `send_image()` / `send_document()` with a *direct* target (`<bridge>~<target>`, e.g. `a2a~PEERTWO` or `talk~9q2tzmes`) never fan out into a unified thread — even when the addressed member belongs to one. A direct send writes exactly **one** outbox JSON for exactly that address; the other members' outboxes stay untouched. Only the special-cased `unified~<name>` target multicasts into the thread.
+**Direct sends do not fan out into the unified thread.** `send` / `send_image` / `send_document` with a *direct* target (`<bridge>~<target>`, e.g. `a2a~PEERTWO` or `talk~9q2tzmes`) never fan out into a unified thread — even when the addressed member belongs to one. A direct send writes exactly **one** outbox JSON for exactly that address; the other members' outboxes stay untouched. Only the special-cased `unified~<name>` target multicasts into the thread.
 
 - **Thread address in the channel directory** — the gateway lists a unified-thread session as **`unified~<name>:<name>`** (the `chat_id:thread_id` pair, e.g. `unified~fabric:fabric`, `type: "thread"`). That is a descriptive directory id only; the address you *send to* remains the plain `unified~<name>`.
-- **Membership mapping goes over the member keys, not the directory** — inbound routing matches `{bridge}:{chat_id}` against the thread's top-level member keys and the merged `addresses` arrays (plus the active-thread fallback, T-064). Directory ids are descriptive and never used for routing.
-- **Why it matters** — a peer agent that answers a thread member *directly* (its own DM) stays out of the team conversation; nobody else's outbox gets a copy and the thread session is not involved. Mirroring of *inbound* member messages into other member bridges is covered separately by T-063 above.
+- **Membership mapping goes over the member keys, not the directory** — inbound routing matches `{bridge}:{chat_id}` against the thread's top-level member keys and the merged `addresses` arrays (plus the active-thread fallback, ). Directory ids are descriptive and never used for routing.
+- **Why it matters** — a peer agent that answers a thread member *directly* (its own DM) stays out of the team conversation; nobody else's outbox gets a copy and the thread session is not involved. Mirroring of *inbound* member messages into other member bridges is covered separately by  above.
 
-## Exit / paused routing (T-068)
+## Exit / paused routing
 
 `/unified exit [name]` **pauses** the sender's routing out of a unified thread. It is distinct from `leave`:
 
@@ -103,9 +103,9 @@ This is what you want when a chat is physically mapped as a thread member (so `_
 - **Routing** — in `_process_incoming`, after the membership lookup finds the thread, the adapter checks the sender's paused set. If the thread is paused, the message is **not** routed into `unified~<name>` — it falls through to the normal per-bridge chat.
 - **Re-enter** — `/unified switch <name>` and `/unified join <name>` both **unpause** the thread.
 - **Scope** — `/unified exit` with no name pauses *all* threads the person is a member of; with a name it pauses just that thread.
-- **Persists across restarts** — `paused_threads.json` is loaded on `connect()` and rewritten on every `exit`/`switch`/`join`.
+- **Persists across restarts** — `paused_threads.json` is loaded on `connect` and rewritten on every `exit`/`switch`/`join`.
 
-## Message-Relay (T-063)
+## Message-Relay
 
 In a Unified Thread, an incoming message from one member is **mirrored to the outbox of every other member bridge** — so all human participants see the full conversation across messenger boundaries, like a team chat across iMessage, Talk, and any other wrapper. The agent still receives the original message (it stays in context); the relay is **additional**, for the humans.
 
@@ -122,16 +122,16 @@ imsg: "Hallo alle"  →  agent (dispatched normally)
 - **Loop-safe** — the relay copy goes only into the **outbox** (the wrapper sends it via its platform API). The wrappers never feed sent messages back into the adapter's `inbox`, so a relayed copy can't be re-dispatched as an inbound message. No loop is possible.
 - **Source excluded** — the originator's own bridge gets no relay copy; they already see their message on their platform.
 
-### Mirror dedupe_key (T-274 P2)
+### Mirror dedupe_key
 
 Every mirror copy carries **`metadata.dedupe_key`** — the stable identity of the *logical* message. a2a wrappers mint a fresh request/file id per hop, so wrapper-local ids cannot recognize a copy that loops back through a relay chain (live finding: triple-mirrored messages on threads whose members are all a2a peers). The dedupe_key closes that gap:
 
 - **Fresh inbound** (no key) — the first dispatch of a unified-thread message mints `dedupe_key = "bdk1-" + sha256(gateway_msg_id)[:16]` and stamps it into **every mirror copy** (same key for the whole fan-out).
 - **Keyed inbound** — a message that already carries `metadata.dedupe_key` (a later hop of a mirrored message) **propagates that key** into its own mirrors, so all onward hops stay the same logical message.
-- **Ledger gate** — `_process_incoming` checks the inbound key against the persisted seen-ledger (`dk~` namespace inside `dedup_map.json`, same TTL/cap mechanics as T-100, loaded on `connect()`) **before** any turn, relay, or `/unified` command parsing. Seen → drop: no turn, no new mirror. First sighting → recorded immediately (crash-safe against relay-then-crash), so keyed traffic is effectively once-only.
+- **Ledger gate** — `_process_incoming` checks the inbound key against the persisted seen-ledger (`dk~` namespace inside `dedup_map.json`, same TTL/cap mechanics as idempotency, loaded on `connect`) **before** any turn, relay, or `/unified` command parsing. Seen → drop: no turn, no new mirror. First sighting → recorded immediately (crash-safe against relay-then-crash), so keyed traffic is effectively once-only.
 - **Wrapper contract** — the key survives hops only if wrappers round-trip the outbox JSON's `metadata` field into the next hop's payload/inbox JSON (the a2a wrapper already forwards `metadata` on the outbound leg; `request_to_inbox` must map `req.metadata` into the inbox JSON for the inbound leg).
 
-### Deliver receipts (T-274 P5)
+### Deliver receipts
 
 Every inbound *message* path produces a deliver receipt — returned by `_process_incoming` **and** appended to `<bridge_dir>/delivery_receipts/<bridge>.jsonl` (one JSON line per message; last 500 kept):
 
@@ -145,23 +145,23 @@ Every inbound *message* path produces a deliver receipt — returned by `_proces
 
 | `drop_reason` | Meaning |
 |---------------|---------|
-| `dedupe_key_seen` | Mirror copy whose dedupe_key is already in the ledger (T-274 P2) |
-| `duplicate_id` | Wrapper id already dispatched (T-100) |
+| `dedupe_key_seen` | Mirror copy whose dedupe_key is already in the ledger |
+| `duplicate_id` | Wrapper id already dispatched |
 | `missing_sender` | Inbox JSON without `sender` |
 | `mode_reactive_no_mention` | `reactive` mode without a mention |
 | `mode_off` | `off` mode |
 | `silent_buffered` | `silent` (mute) buffering — no turn *yet* |
 | `protokoll_collected` | Collected into an open protokoll session |
-| `echo_marker_empty` | `[<manifest echo_marker>]` copy with empty payload (generic `inbound_rules` echo-loop guard, T-061G shape) |
-| `echo_ack_dropped` | echo-service empty ack/echo turn (generic `inbound_rules`, T-061G shape) |
+| `echo_marker_empty` | `[<manifest echo_marker>]` copy with empty payload (generic `inbound_rules` echo-loop guard) |
+| `echo_ack_dropped` | echo-service empty ack/echo turn (generic `inbound_rules`) |
 | `echo_own_sender` | raw sender id is in the manifest's `drop_own_sender` list (the wrapper's own echo identity) |
 | `adaptive_digest_buffered` | Participant-mode adaptive window still open |
-| `adaptive_frequency_buffered` | Adaptive frequency threshold hit (T-061) |
+| `adaptive_frequency_buffered` | Adaptive frequency threshold hit |
 | `group_no_mention` | Non-direct chat without a mention |
 
-(There is no `a2a_digest_buffered` reason anymore: since T-183 P3 the a2a digest runs in the a2a wrapper and coalesces BEFORE the inbox write — the core receives only single-message or bundle files and always receipts their generic outcome.)
+(There is no `a2a_digest_buffered` reason anymore: since the 2.5.0 wrapper rework the a2a digest runs in the a2a wrapper and coalesces BEFORE the inbox write — the core receives only single-message or bundle files and always receipts their generic outcome.)
 
-Reactions and `/unified` commands produce no receipt (`_process_incoming` returns `None` — they have their own ack semantics). The receipt reflects the **agent side only**: a mode-gate drop still relays the copy to the other humans (T-063), and a `silent_buffered` message later lands inside the flushed digest bundle (that bundle turn receipts as `true`).
+Reactions and `/unified` commands produce no receipt (`_process_incoming` returns `None` — they have their own ack semantics). The receipt reflects the **agent side only**: a mode-gate drop still relays the copy to the other humans, and a `silent_buffered` message later lands inside the flushed digest bundle (that bundle turn receipts as `true`).
 
 ## Participant modes
 
@@ -179,7 +179,7 @@ Every thread has a `mode` field (default `participant`) that controls how the ad
 
 ### Leader marking
 
-The thread creator (`created_by`) is the thread's **leader**. The `protokoll` lifecycle (below) is restricted to the leader; non-leader attempts are rejected. (Note: the routing-context line the adapter appends no longer marks the leader explicitly — since T-066 it uses the **unified handle** instead of the raw bridge identity and names the source bridge: `Message from alice over talk~, unified thread 'Team1', reply to unified~Team1`.)
+The thread creator (`created_by`) is the thread's **leader**. The `protokoll` lifecycle (below) is restricted to the leader; non-leader attempts are rejected. (Note: the routing-context line the adapter appends no longer marks the leader explicitly — since  it uses the **unified handle** instead of the raw bridge identity and names the source bridge: `Message from alice over talk~, unified thread 'Team1', reply to unified~Team1`.)
 
 ### Protokoll lifecycle
 
@@ -205,7 +205,7 @@ idle → active → digesting
 
 State + buffer persist in `unified_threads.json` (the `_adaptive` block), so a gateway restart doesn't lose the in-flight digest window. Adaptive only applies in **`participant`** mode. `silent` reuses the same buffer but always collects (mute switch), not just under high frequency.
 
-Since T-183 P2 the unified adaptive window and the silent buffer run on ONE generic buffer machine (`_buffer_note`/`_buffer_flush`; since T-183 P3 also serving only these two regimes in the core — the a2a digest moved into the a2a wrapper's own engine, `hermes_bridge_sdk/a2a_digest.py`, which coalesces requests before the inbox write and is covered by its own test file). The defaults stay the class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`); each knob can also be overridden per bridge with the v2.0.1 resolution pattern — bridge config `bridge_<name>_buffer_<knob>` / `buffer_<knob>` → env `BRIDGE_BUFFER_<KNOB>` → default (knobs: `window_30`, `window_60`, `threshold_30`, `threshold_60`, `digest_window`, `burst_cap` — `0` = off, v2.0.1 unified semantics — and `cooldown`). The machine writes both timestamp keys (`last_msg_ts` and `last_inbound_ts`) into the state, so pre-machine states keep working and states round-trip across versions (versionless schema extension). In a unified thread an **a2a member's mirrored messages keep working exactly as before** — the digest lives only on the wrapper-side request path, not on unified relay traffic.
+Since the 2.5.0 core rework the unified adaptive window and the silent buffer run on ONE generic buffer machine (`_buffer_note`/`_buffer_flush`; since  P3 also serving only these two regimes in the core — the a2a digest moved into the a2a wrapper's own engine, `hermes_bridge_sdk/a2a_digest.py`, which coalesces requests before the inbox write and is covered by its own test file). The defaults stay the class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`); each knob can also be overridden per bridge with the v2.0.1 resolution pattern — bridge config `bridge_<name>_buffer_<knob>` / `buffer_<knob>` → env `BRIDGE_BUFFER_<KNOB>` → default (knobs: `window_30`, `window_60`, `threshold_30`, `threshold_60`, `digest_window`, `burst_cap` — `0` = off, v2.0.1 unified semantics — and `cooldown`). The machine writes both timestamp keys (`last_msg_ts` and `last_inbound_ts`) into the state, so pre-machine states keep working and states round-trip across versions (versionless schema extension). In a unified thread an **a2a member's mirrored messages keep working exactly as before** — the digest lives only on the wrapper-side request path, not on unified relay traffic.
 
 ## Reply-to chains across bridges
 
@@ -217,13 +217,13 @@ A reply chain on a single bridge uses the bridge-local message id (`reply_to`). 
 ```
 
 - **Inbound** — on dispatch, the adapter records `gateway_msg_id → {bridge, local_msg_id}`. The gateway id is the event's `message_id`; the local id is the inbox JSON's `id`/`message_id`. If no gateway id is available, it falls back to a UUID.
-- **Outbound** — `send()`/`send_image()`/`send_document()` (and the `unified~` multicast path) resolve a `reply_to` that matches a gateway id in the map to the stored `local_msg_id`. A bridge-local `reply_to` passes through unchanged.
+- **Outbound** — `send`/`send_image`/`send_document` (and the `unified~` multicast path) resolve a `reply_to` that matches a gateway id in the map to the stored `local_msg_id`. A bridge-local `reply_to` passes through unchanged.
 
-The file is loaded on `connect()` and rewritten on every inbound registration, so reply chains survive a restart.
+The file is loaded on `connect` and rewritten on every inbound registration, so reply chains survive a restart.
 
 ## Member deduplication
 
-The same person may appear on two bridges under different aliases — `alice@example.com` on iMessage and `alice` on Talk — but they are one person and should be one member of a unified thread. The adapter collapses aliases via a persisted identity map. As of T-063 the map records **which wrapper each alias belongs to**, so a `(wrapper, user_id)` pair resolves precisely (preventing two people who share a bare alias on different wrappers from being merged):
+The same person may appear on two bridges under different aliases — `alice@example.com` on iMessage and `alice` on Talk — but they are one person and should be one member of a unified thread. The adapter collapses aliases via a persisted identity map. As of  the map records **which wrapper each alias belongs to**, so a `(wrapper, user_id)` pair resolves precisely (preventing two people who share a bare alias on different wrappers from being merged):
 
 ```
 <bridge_dir>/identity_map.json
@@ -239,11 +239,11 @@ The same person may appear on two bridges under different aliases — `alice@exa
 - **Member record** — every member gets a `person` field (the canonical identity) and an `addresses` array of `{bridge, chat_id, user_id}` entries.
 - **Join dedup** — `_cmd_unified_join` checks whether the sender's canonical `person` is already a member. If so, the new `{bridge}:{chat_id}` address is merged into the existing member's `addresses` array instead of creating a duplicate member entry. The primary member key stays the first address the person joined from.
 - **Inbound routing** — `_find_unified_for_member` scans both the top-level `{bridge}:{chat_id}` keys and the merged `addresses` arrays, so a message from any of a person's bridges still maps to the shared thread.
-- **Multicast** — `send("unified~<name>")` multicasts to every member's primary address **and** every merged address (deduped), so a person on two bridges receives the reply on both. The message **relay** (T-063) mirrors inbound messages the same way.
+- **Multicast** — `send("unified~<name>")` multicasts to every member's primary address **and** every merged address (deduped), so a person on two bridges receives the reply on both. The message **relay** mirrors inbound messages the same way.
 
-The file is loaded on `connect()`. Unknown aliases pass through unchanged, so the identity map is purely opt-in.
+The file is loaded on `connect`. Unknown aliases pass through unchanged, so the identity map is purely opt-in.
 
-## Identity-Claim (Challenge-Response, T-065)
+## Identity-Claim (Challenge-Response)
 
 The identity map is hand-editable, but it can also be **authorized programmatically** with a challenge-response flow: a user claims that they are also a second identity on another bridge, and must prove control of both accounts before the merge takes effect.
 
@@ -252,17 +252,17 @@ The identity map is hand-editable, but it can also be **authorized programmatica
 
 This is the root-level spoofing guard: an attacker who compromises only one bridge cannot confirm a claim, because the code was sent to the *other* bridge. The confirm must come from the claimed target.
 
-Pending claims and the identity map are both loaded on `connect()` and rewritten atomically, so an in-flight challenge survives a restart.
+Pending claims and the identity map are both loaded on `connect` and rewritten atomically, so an in-flight challenge survives a restart.
 
-## Username (`set username`, T-065)
+## Username (`set username`)
 
-`/unified set username <name>` sets a display name for the sender's canonical person, persisted in `<bridge_dir>/usernames.json` (`{person → display_name}`, loaded on `connect()`). The `status` command shows it alongside each person's merged addresses.
+`/unified set username <name>` sets a display name for the sender's canonical person, persisted in `<bridge_dir>/usernames.json` (`{person → display_name}`, loaded on `connect`). The `status` command shows it alongside each person's merged addresses.
 
-## Unified Handles (T-066)
+## Unified Handles
 
 Unified threads decouple the on-thread identity from the raw bridge identity. Every participant — humans and the agent alike — is shown by a **unified handle** rather than a bridge-local `user_id`:
 
-- **User handle** — `_resolve_unified_handle(bridge, user_id)` returns `unified~<username>` when the person has a display name set (T-065), else falls back to the raw `unified~<user_id>`. This is the handle shown in the relay copies (`[Name] text` mirrored to the other member bridges) so all participants see a consistent name across messenger boundaries.
+- **User handle** — `_resolve_unified_handle(bridge, user_id)` returns `unified~<username>` when the person has a display name set, else falls back to the raw `unified~<user_id>`. This is the handle shown in the relay copies (`[Name] text` mirrored to the other member bridges) so all participants see a consistent name across messenger boundaries.
 - **Agent handle** — the agent's own handle comes from the config (`extra["agent_handle"]` / `BRIDGE_AGENT_HANDLE`), defaulting to `hermes`. It is static (no `/unified` command mutates it).
 - **Display prefix** — the relay strips the `unified~` prefix for display, so a message from `alice` reads `[alice] text` rather than `[unified~alice] text`. In a unified thread everything is unified, so the prefix is noise on screen.
 
@@ -297,15 +297,15 @@ Unified threads are persisted in `<bridge_dir>/unified_threads.json`:
 }
 ```
 
-Members are keyed by `{bridge}:{chat_id}` (the first address a person joined from). The file is loaded on `connect()` and rewritten on every mutating command, so threads survive a gateway restart. While a protokoll session is open, `protokoll` holds `{name, opened_at, opened_by, messages: [...]}`; after `close` it reverts to `null`. The `_adaptive` block (T-061) tracks the per-thread state-machine state and message buffer.
+Members are keyed by `{bridge}:{chat_id}` (the first address a person joined from). The file is loaded on `connect` and rewritten on every mutating command, so threads survive a gateway restart. While a protokoll session is open, `protokoll` holds `{name, opened_at, opened_by, messages: [...]}`; after `close` it reverts to `null`. The `_adaptive` block tracks the per-thread state-machine state and message buffer.
 
-The **active thread** map (T-064) lives in a separate file, `<bridge_dir>/active_threads.json` (`{person → thread_name}`), also loaded on `connect()` and rewritten on every `/unified switch`.
+The **active thread** map lives in a separate file, `<bridge_dir>/active_threads.json` (`{person → thread_name}`), also loaded on `connect` and rewritten on every `/unified switch`.
 
-The **paused threads** (T-068) live in `<bridge_dir>/paused_threads.json` (`{person → [thread_names]}`), loaded on `connect()` and rewritten on every `/unified exit` / `switch` / `join`.
+The **paused threads** live in `<bridge_dir>/paused_threads.json` (`{person → [thread_names]}`), loaded on `connect` and rewritten on every `/unified exit` / `switch` / `join`.
 
-The **pending identity claims** (T-065) live in `<bridge_dir>/pending_claims.json` (`{claim_id → {code, source, target, expires}}`), loaded on `connect()` and rewritten on every `claim`/`confirm`. The **usernames** (T-065) live in `<bridge_dir>/usernames.json` (`{person → display_name}`), loaded on `connect()` and rewritten on every `/unified set username`. The **identity map** is now also written programmatically (`_save_identity_map`, atomic write) when a claim is confirmed — previously it was hand-edit only.
+The **pending identity claims** live in `<bridge_dir>/pending_claims.json` (`{claim_id → {code, source, target, expires}}`), loaded on `connect` and rewritten on every `claim`/`confirm`. The **usernames** live in `<bridge_dir>/usernames.json` (`{person → display_name}`), loaded on `connect` and rewritten on every `/unified set username`. The **identity map** is now also written programmatically (`_save_identity_map`, atomic write) when a claim is confirmed — previously it was hand-edit only.
 
-The **inbound dedup ledger** (T-100 + T-274 P2) lives in `<bridge_dir>/dedup_map.json`: T-100 keys are `bridge~local_id`, the T-274 mirror-dedupe keys are prefixed `dk~` (`dk~bdk1-…`). Both namespaces share the TTL-prune/cap persistence path and are loaded on `connect()`. The **deliver receipts** (T-274 P5) are append-only JSONL per bridge at `<bridge_dir>/delivery_receipts/<bridge>.jsonl`, capped to the last 500 lines.
+The **inbound dedup ledger** lives in `<bridge_dir>/dedup_map.json`: idempotency keys are `bridge~local_id`, the mirror-dedupe keys are prefixed `dk~` (`dk~bdk1-…`). Both namespaces share the TTL-prune/cap persistence path and are loaded on `connect`. The **deliver receipts** are append-only JSONL per bridge at `<bridge_dir>/delivery_receipts/<bridge>.jsonl`, capped to the last 500 lines.
 
 ## Notes / limits
 

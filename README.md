@@ -26,14 +26,14 @@ Instead of each messaging platform connecting directly to the Gateway, the Bridg
 ```
 <bridge_dir>/
 ├── registry/<bridge>.yaml ← bridge manifest (presence = registered)
-├── unified_threads.json   ← persisted unified threads (T-058)
-├── reply_map.json        ← gateway→local message-id map for cross-bridge reply chains (T-060)
-├── identity_map.json     ← alias→person map for member dedup (T-062)
-├── active_threads.json   ← per-person active thread (T-064)
-├── paused_threads.json   ← per-person paused routing (T-068)
-├── pending_claims.json   ← in-flight identity-claim challenges (T-065)
-├── usernames.json        ← per-person display name (T-065)
-├── protokoll/<thread>/   ← rendered protokoll artifacts (T-059)
+├── unified_threads.json   ← persisted unified threads
+├── reply_map.json        ← gateway→local message-id map for cross-bridge reply chains
+├── identity_map.json     ← alias→person map for member dedup
+├── active_threads.json   ← per-person active thread
+├── paused_threads.json   ← per-person paused routing
+├── pending_claims.json   ← in-flight identity-claim challenges
+├── usernames.json        ← per-person display name
+├── protokoll/<thread>/   ← rendered protokoll artifacts
 ├── inbox/<bridge>/       ← written by external service wrapper, read by adapter
 ├── outbox/<bridge>/      ← written by adapter, read by external service wrapper
 ├── status/<bridge>/      ← written by external service wrapper, read by adapter
@@ -150,19 +150,19 @@ capabilities: [text]
 ## Features
 
 - **Platform-agnostic** — any service that reads/writes JSON can be a bridge
-- **hermes_bridge_sdk (T-090)** — wrappers implement only platform hooks (`send`, `build_inbox_msg`, `is_own`, inbound loop); the SDK package owns the file contract (manifest, status heartbeat, last_seen dedup, atomic inbox write, outbox drain). **→ [`WRAPPER_GUIDE.md`](WRAPPER_GUIDE.md), section "Writing a Wrapper with the SDK"**
+- **hermes_bridge_sdk** — wrappers implement only platform hooks (`send`, `build_inbox_msg`, `is_own`, inbound loop); the SDK package owns the file contract (manifest, status heartbeat, last_seen dedup, atomic inbox write, outbox drain). **→ [`WRAPPER_GUIDE.md`](WRAPPER_GUIDE.md), section "Writing a Wrapper with the SDK"**
 - **Attachment support** — images, files, documents via shared media directory
 - **Reactions** — 👍 reactions on messages
 - **Typing indicators** — show when Hermes is typing
 - **Reply chains** — reply_to preserves conversation context
 - **Per-bridge config** — mention patterns, user allowlists, poll intervals
 - **Auto-cleanup** — old media files (>24h) and stale outbox entries (>1h, the at-least-once retry window) are purged
-- **Delivery semantics** — file delivery is at-least-once: writes are atomic (temp + `os.replace`, T-094/T-096), a failed outbox send retries on the next sweep (T-095), and the inbox poller retries unreadable files for up to `PARSE_FAILURE_LIMIT` (3) polls before quarantining them as `*.corrupt` (T-097/T-098). A crash between dispatch and unlink can duplicate an inbound message (no ID-based dedup) — at-least-once by design.
+- **Delivery semantics** — file delivery is at-least-once: writes are atomic (temp + `os.replace`), a failed outbox send retries on the next sweep, and the inbox poller retries unreadable files for up to `PARSE_FAILURE_LIMIT` (3) polls before quarantining them as `*.corrupt`. A crash between dispatch and unlink can duplicate an inbound message (no ID-based dedup) — at-least-once by design.
 - **Health monitoring** — status files polled every 60s, logged on disconnect
-- **Registry self-registration (T-050)** — bridges register via `registry/` manifests, picked up at runtime without a restart
-- **Agent awareness (T-051)** — a system-prompt platform hint teaches the agent to read `registry/` and address messages as `<bridge>~<target>`; every inbound message carries a compact routing line (`[Message from <sender>, bridge <bridge>, reply to <bridge>~<target>]`)
-- **Routing fallback (T-053)** — `send()` validates the target; unroutable targets (unknown bridge / wrong format) return a clear `SendResult` error instead of silently misrouting
-- **Unified Threads (T-058–T-068) — the differentiator.** Because every bridge is wired to the adapter through the same JSON-file contract, multiple bridges can share a **single agent session** — one conversation across iMessage, Talk, and any other wrapper. Native gateway adapters are isolated from each other; the Bridge Adapter turns them into one thread. `/unified` commands (with `/u` alias shortcuts), 5 participant modes, cross-bridge reply chains, adaptive bundling, member dedup, **message relay** that mirrors every inbound message to the other member bridges so all humans see the full conversation, plus **active-thread switching**, **one-shot send** (T-064), **identity-claim challenge-response** to authorize a user-mapping across bridges (T-065), **unified handles** (T-066) that decouple the on-thread identity from the raw bridge identity (`unified~<username>`, agent handle from config), and **exit** (T-067/T-068) to pause a member chat back into the normal per-bridge DM. **→ [Full docs: `UNIFIED_THREADS.md`](UNIFIED_THREADS.md)**
+- **Registry self-registration** — bridges register via `registry/` manifests, picked up at runtime without a restart
+- **Agent awareness** — a system-prompt platform hint teaches the agent to read `registry/` and address messages as `<bridge>~<target>`; every inbound message carries a compact routing line (`[Message from <sender>, bridge <bridge>, reply to <bridge>~<target>]`)
+- **Routing fallback** — `send` validates the target; unroutable targets (unknown bridge / wrong format) return a clear `SendResult` error instead of silently misrouting
+- **Unified Threads — the differentiator.** Because every bridge is wired to the adapter through the same JSON-file contract, multiple bridges can share a **single agent session** — one conversation across iMessage, Talk, and any other wrapper. Native gateway adapters are isolated from each other; the Bridge Adapter turns them into one thread. `/unified` commands (with `/u` alias shortcuts), 5 participant modes, cross-bridge reply chains, adaptive bundling, member dedup, **message relay** that mirrors every inbound message to the other member bridges so all humans see the full conversation, plus **active-thread switching**, **one-shot send**, **identity-claim challenge-response** to authorize a user-mapping across bridges, **unified handles** that decouple the on-thread identity from the raw bridge identity (`unified~<username>`, agent handle from config), and **exit** to pause a member chat back into the normal per-bridge DM. **→ [Full docs: `UNIFIED_THREADS.md`](UNIFIED_THREADS.md)**
 
 ## Allowlist & authorization
 
@@ -184,11 +184,11 @@ re-approve paired users if needed — bare entries authorize nobody at the
 gateway gate after 2.0.
 
 **Adaptive buffer tuning** (per bridge, precedence: bridge config
-`bridge_<name>_<key>` / `<key>` → env → default). Since T-183 P2 ONE
+`bridge_<name>_<key>` / `<key>` → env → default). Since the 2.5.0 core rework, ONE
 machine backs every buffering regime in the core — unified adaptive
 (frequency trigger) and silent mode (always trigger) — and its knobs
 follow the same v2.0.1 pattern. The **a2a digest runs in the a2a
-wrapper** since T-183 P3 (SDK engine `hermes_bridge_sdk/a2a_digest.py`,
+wrapper** since the 2.5.0 wrapper rework (SDK engine `hermes_bridge_sdk/a2a_digest.py`,
 v2.0.1 defaults kept): the wrapper coalesces peer requests before the
 inbox write, so the core sees only single-message or bundle files. Its
 knobs live on the wrapper's environment (and the full engine guide lives
@@ -337,7 +337,7 @@ BridgeRunner(
     capabilities=["text"],
     send=lambda target, text, attachments: platform_send(target, text),
     extra_threads=[lambda: threading.Thread(target=inbound_loop, daemon=True)],
-).main()   # registers manifest, starts outbox+heartbeat threads, blocks, cleans up
+).main   # registers manifest, starts outbox+heartbeat threads, blocks, cleans up
 ```
 
 The runner registers the manifest on startup (the adapter creates the directory tree), writes the status heartbeat, drains the outbox, and unregisters cleanly on shutdown. **→ Full SDK guide with a complete minimal wrapper: [`WRAPPER_GUIDE.md`](WRAPPER_GUIDE.md)**

@@ -15,7 +15,7 @@ Ein Wrapper ist ein eigenes Skript/Service, das eine Plattform (iMessage, Talk, 
 | `is_own` | event → bool | Self-Echo/System-Nachrichten erkennen (nicht spiegeln) |
 | inbound loop | `Thread` via `extra_threads` | Platform pollt; `write_inbox_private()` je Nachricht |
 
-Optional (T-183): **Input-Shaping vor dem Inbox-Write** — für Agent-zu-Agent/Burst-Transporte den `A2aDigest` (s. u.); Echo-Unterdrückung alternativ manifest-seitig via `inbound_rules` (drop-only).
+Optional: **Input-Shaping vor dem Inbox-Write** — für Agent-zu-Agent/Burst-Transporte den `A2aDigest` (s. u.); Echo-Unterdrückung alternativ manifest-seitig via `inbound_rules` (drop-only).
 
 ## Minimal-Wrapper (Muster)
 
@@ -82,7 +82,7 @@ Defaults 20 s Serie/25 s Fenster/Cap 8/Cooldown 10 s (nie Singles); `note()` ist
 
 - Unit-Tests im Repo: `PYTHONPATH=$HOME/.hermes/hermes-agent .venv/bin/python -m pytest tests/ -q` (337 grün, Stand 2026-12-09).
 - Wrapper-Tests mit Mock-Subprozess statt node-cli (Muster: `tests/test_a2a_threading.py`, `env -u PYTHONPATH python3` im Wrapper-Dir).
-- Live-Smoke: Test-Wrapper `wrappers/test-wrapper.py` (T-054) — schreibt eigene Inbox-Rows, Receipts unter `delivery_receipts/t054check.jsonl`.
+- Live-Smoke: Test-Wrapper `wrappers/test-wrapper.py` — schreibt eigene Inbox-Rows, Receipts unter `delivery_receipts/t054check.jsonl`.
 - Guide-/Doc-Beispiele IMMER gegen das deployed Artefakt prüfen, nicht aus der Erinnerung schreiben (API-Signatur-Falle: `bridge_dir=` vs. `state_dir=`).
 
 ## Trust-Grenze (wichtigstes Designgesetz)

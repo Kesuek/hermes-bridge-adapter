@@ -49,9 +49,9 @@ A wrapper implements only platform-specific logic and hands it to `BridgeRunner`
 | `send` | `(target, text, attachments) -> None` | Deliver an outbox message via the platform API |
 | `build_inbox_msg` | platform-native event → inbox dict | Map platform fields to the adapter's inbox JSON (see appendix for the schema) |
 | `is_own` | platform-native event → bool | Detect self-echo / system messages that must not be mirrored |
-| inbound loop | a `Thread` (via `extra_threads`) | Poll or stream the platform; call `write_inbox_private()` per message |
+| inbound loop | a `Thread` (via `extra_threads`) | Poll or stream the platform; call `write_inbox_private` per message |
 
-**Optional: input shaping before the inbox write (T-183).** For
+**Optional: input shaping before the inbox write.** For
 agent-to-agent or high-burst transports the wrapper SHOULD coalesce
 traffic *before* writing inbox rows — the SDK ships a `A2aDigest` engine
 (see [Wrapper-side coalescing](#wrapper-side-coalescing-a2adigest)). The
@@ -70,14 +70,14 @@ import json, logging, os, sys, threading, time, uuid
 from pathlib import Path
 
 BRIDGE = "mybridge"
-sys.path.insert(0, str(Path(__file__).resolve().parent))  # SDK lives in wrappers/
+sys.path.insert(0, str(Path(__file__).resolve.parent))  # SDK lives in wrappers/
 
 from hermes_bridge_sdk import BridgeRunner, load_last_seen, save_last_seen, write_inbox_private
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("mybridge-wrapper")
 
-STATE_FILE = Path(os.environ.get("BRIDGE_DIR", str(Path.home() / ".hermes" / "bridge"))) / "state" / BRIDGE / "last_seen.json"
+STATE_FILE = Path(os.environ.get("BRIDGE_DIR", str(Path.home / ".hermes" / "bridge"))) / "state" / BRIDGE / "last_seen.json"
 
 def send(target: str, text: str, attachments) -> None:
     # TODO: deliver via the platform's API; attachments carry paths relative
@@ -108,8 +108,8 @@ def poll_platform(state: dict) -> dict:
 def is_own(raw: dict) -> bool:
     return raw["sender"] == PLATFORM_SELF_USER      # TODO
 
-def inbound_loop():
-    # T-091 lesson: reload state before EVERY poll — a stale in-memory dict
+def inbound_loop:
+    # Lesson (stale in-memory state): reload state before EVERY poll — a stale in-memory dict
     # rolls back updates from other loops (watch/history races).
     while True:
         try:
@@ -128,7 +128,7 @@ if __name__ == "__main__":
         send=send,
         extra_threads=[lambda: threading.Thread(target=inbound_loop, daemon=True)],
         poll_interval=float(os.environ.get("BRIDGE_POLL_INTERVAL", "1.0")),
-    ).main()   # registers manifest, starts outbox+heartbeat+your threads, blocks, cleans up on SIGINT/SIGTERM
+    ).main   # registers manifest, starts outbox+heartbeat+your threads, blocks, cleans up on SIGINT/SIGTERM
 ```
 
 That's the whole wrapper. The runner registers the manifest on startup (adapter creates the directory tree), writes the status heartbeat every 60 s on its own thread, drains the outbox (mtime-sorted, typing-skip, `~`-prefix strip, unlink after send), and unregisters cleanly on shutdown.
@@ -145,14 +145,14 @@ from hermes_bridge_sdk import (
 
 | Helper | What it does |
 |---|---|
-| `BridgeRunner(...).main()` | Lifecycle owner: manifest register/unregister, status heartbeat thread, outbox poll thread, your `extra_threads`, signal handling |
+| `BridgeRunner(...).main` | Lifecycle owner: manifest register/unregister, status heartbeat thread, outbox poll thread, your `extra_threads`, signal handling |
 | `write_manifest(bridge, service, host, target_format, capabilities)` | Registry self-registration → `registry/<bridge>.yaml` (0600) |
 | `write_status(bridge, connected, error=None)` | Health heartbeat payload → `status/<bridge>/status.json` |
-| `heartbeat_loop(bridge, interval=60.0)` | Status refresh on its own thread (T-052: a stream's read loop blocks stdin, so the heartbeat needs its own thread) |
-| `load_last_seen(file)` / `save_last_seen(state, file)` | last_seen dedup state — **always reload before each poll** (T-091 RMW race: a stale dict rolls back other loops' bumps → duplicate deliveries) |
-| `write_inbox_private(bridge, data)` / `write_inbox` | Atomic inbox write with `0600` perms (T-071); `write_inbox` is the backwards-compatible alias |
-| `strip_bridge_prefix(target, bridge)` | Strips `mybridge~` (T-056) or legacy `mybridge:` so the wrapper stays agnostic of addressing |
-| `drain_outbox_once(bridge, send, interval, once=)` / `outbox_loop` | Outbox polling: mtime-sorted glob, typing-skip, send via your `send`. **At-least-once (T-095):** the file is unlinked only after a successful send — a failed send keeps the file and it is retried on the next sweep (the adapter's 1h outbox cleanup bounds the retry window). Files that fail to parse are kept, not dropped (torn-read protection). |
+| `heartbeat_loop(bridge, interval=60.0)` | Status refresh on its own thread |
+| `load_last_seen(file)` / `save_last_seen(state, file)` | last_seen dedup state — **always reload before each poll** |
+| `write_inbox_private(bridge, data)` / `write_inbox` | Atomic inbox write with `0600` perms; `write_inbox` is the backwards-compatible alias |
+| `strip_bridge_prefix(target, bridge)` | Strips `mybridge~` or legacy `mybridge:` so the wrapper stays agnostic of addressing |
+| `drain_outbox_once(bridge, send, interval, once=)` / `outbox_loop` | Outbox polling: mtime-sorted glob, typing-skip, send via your `send`. **At-least-once:** the file is unlinked only after a successful send — a failed send keeps the file and it is retried on the next sweep (the adapter's 1h outbox cleanup bounds the retry window). Files that fail to parse are kept, not dropped (torn-read protection). |
 
 Configuration via environment variables:
 
@@ -164,7 +164,7 @@ Configuration via environment variables:
 
 ### Real-world examples
 
-- `wrappers/talk-wrapper.py` — cleanest SDK example: pure HTTP polling (no watch stream), platform logic is only `_api()` + field mapping + `is_own`; everything else is SDK.
+- `wrappers/talk-wrapper.py` — cleanest SDK example: pure HTTP polling (no watch stream), platform logic is only `_api` + field mapping + `is_own`; everything else is SDK.
 - `wrappers/imsg-wrapper.py` — production wrapper: SSH transport to a remote macOS host, `imsg watch --json` stream, attachment handling, systemd service.
 
 ## 2. Reactions
@@ -173,7 +173,7 @@ To support emoji reactions, write a reaction event to the inbox (via `write_inbo
 
 ```python
 write_inbox_private(BRIDGE, {
-    "id": f"reac_{uuid.uuid4().hex[:8]}",
+    "id": f"reac_{uuid.uuid4.hex[:8]}",
     "type": "reaction",
     "event": "reaction:added",       # or "reaction:removed"
     "reaction": "👍",
@@ -183,7 +183,7 @@ write_inbox_private(BRIDGE, {
 })
 ```
 
-## 3. Unified Threads (T-058)
+## 3. Unified Threads
 
 A **Unified Thread** lets members on different bridges share one agent session. The adapter maps every member onto the same virtual thread (`chat_id="unified"`, `thread_id=<name>`), and a reply to `unified~<name>` is multicast to each member's own `outbox/<bridge>/`.
 
@@ -193,7 +193,7 @@ A `/unified` command is just an inbox JSON message whose `text` starts with `/un
 
 ```python
 write_inbox_private(BRIDGE, {
-    "id": str(uuid.uuid4()), "type": "message", "sender": sender,
+    "id": str(uuid.uuid4), "type": "message", "sender": sender,
     "text": command_text,            # e.g. "/unified create projekt"
     "chat": {"id": chat_id, "type": "direct", "name": sender},
 })
@@ -227,7 +227,7 @@ When the agent replies to `unified~projekt`, the adapter writes one outbox JSON 
 
 So a wrapper delivering multicast replies needs **no special logic** — it keeps polling its own `outbox/<bridge>/` and delivering whatever appears there; the adapter handles the fan-out.
 
-### Teilnehmer-Modi (T-059)
+### Teilnehmer-Modi
 
 Each unified thread has a `mode` that controls how the adapter dispatches incoming member messages. The wrapper doesn't need to know the mode — it keeps writing to `inbox/` and reading from `outbox/` as usual; the adapter applies the mode before the agent is called.
 
@@ -247,14 +247,14 @@ The thread creator (`created_by`) is the thread's **leader**. The routing-contex
 
 ```python
 # Leader opens a session (mode switches to protokoll, messages start being collected)
-write_inbox_private(BRIDGE, {"id": str(uuid.uuid4()), "type": "message", "sender": leader,
+write_inbox_private(BRIDGE, {"id": str(uuid.uuid4), "type": "message", "sender": leader,
                              "text": "/unified protokoll open projekt sitzung-2026-08-10",
                              "chat": {"id": leader_chat, "type": "direct"}})
 
 # ... members keep chatting normally; the adapter collects, the agent stays silent ...
 
 # Leader closes the session (artifact written, mode reverts to participant)
-write_inbox_private(BRIDGE, {"id": str(uuid.uuid4()), "type": "message", "sender": leader,
+write_inbox_private(BRIDGE, {"id": str(uuid.uuid4), "type": "message", "sender": leader,
                              "text": "/unified protokoll close projekt",
                              "chat": {"id": leader_chat, "type": "direct"}})
 ```
@@ -263,9 +263,9 @@ The artifact lands at `<bridge_dir>/protokoll/projekt/sitzung-2026-08-10.md`. On
 
 ### Persistence
 
-Threads are persisted in `<bridge_dir>/unified_threads.json` (loaded on adapter start, rewritten on every mutating command). Members are keyed by `{bridge}:{chat_id}` (the first address a person joined from); a merged member also carries an `addresses` array of its other bridge addresses (T-062). The wrapper does not need to read this file — it's purely adapter state. While a protokoll session is open the thread record also holds the live `protokoll` state; after `close` it reverts to `null`. A `_adaptive` block (T-061) tracks the per-thread state-machine state and message buffer.
+Threads are persisted in `<bridge_dir>/unified_threads.json` (loaded on adapter start, rewritten on every mutating command). Members are keyed by `{bridge}:{chat_id}` (the first address a person joined from); a merged member also carries an `addresses` array of its other bridge addresses. The wrapper does not need to read this file — it's purely adapter state. While a protokoll session is open the thread record also holds the live `protokoll` state; after `close` it reverts to `null`. A `_adaptive` block tracks the per-thread state-machine state and message buffer.
 
-### Reply-To Chains Across Bridges (T-060)
+### Reply-To Chains Across Bridges
 
 The adapter maintains a persisted `gateway_msg_id → {bridge, local_msg_id}` map in `<bridge_dir>/reply_map.json`. The wrapper's role is unchanged: it still writes `reply_to` on inbox messages (its own bridge-local message id) and reads `reply_to` on outbox messages the same way. The adapter handles the cross-bridge translation:
 
@@ -274,7 +274,7 @@ The adapter maintains a persisted `gateway_msg_id → {bridge, local_msg_id}` ma
 
 So the wrapper needs **no special logic** — keep writing/reading `reply_to` as the bridge-local id. The adapter transparently bridges the id space across bridges.
 
-### Adaptive State Machine (T-061)
+### Adaptive State Machine
 
 In `participant` mode, the adapter watches message frequency per unified thread. When it exceeds a threshold (3 messages in 30s, or 5 in 60s), the thread flips to **digesting** and buffers incoming messages instead of dispatching them one-by-one. After a 60s `digest_interval`, the buffer is flushed as **one** `MessageEvent` whose text is:
 
@@ -287,7 +287,7 @@ In `participant` mode, the adapter watches message frequency per unified thread.
 
 From the wrapper's perspective nothing changes: the inbox messages it writes are still consumed as normal; the bundled turn appears in the agent's reply (if any) in `outbox/`. State and buffer persist in `unified_threads.json`, so a gateway restart doesn't lose the in-flight digest window. The wrapper does not need to know whether a thread is digesting.
 
-Since v2.5.0 (T-183) this unified-thread digest is served by **one
+Since v2.5.0 this unified-thread digest is served by **one
 generic adaptive buffer machine** in the adapter (the same engine also
 serves silent/`:protokoll` modes; the transport-side a2a digest is a
 separate SDK engine — see [Wrapper-side coalescing](#wrapper-side-coalescing-a2adigest)).
@@ -297,7 +297,7 @@ The thresholds are per-thread config (`buffer_window_30`,
 — bridge config `bridge_<name>_*` → env → default, defaults unchanged:
 3-in-30s, 5-in-60s, 60 s window). The wrapper stays agnostic.
 
-### Member Deduplication (T-062)
+### Member Deduplication
 
 The adapter maintains a persisted identity map in `<bridge_dir>/identity_map.json`:
 
@@ -315,7 +315,7 @@ For debugging, SDK-free wrappers, and anyone who wants to know what the SDK writ
 
 ### Wrapper-side coalescing (A2aDigest)
 
-Since T-183 (v2.5.0) the **digest/coalescing engine lives in the SDK**
+Since (v2.5.0) the **digest/coalescing engine lives in the SDK**
 (`hermes_bridge_sdk/a2a_digest.py`), not in the adapter. A wrapper for
 agent-to-agent or burst-prone transports should feed every inbound
 request through it **before** writing the inbox:
@@ -347,7 +347,7 @@ singles; tuning via `A2A_SERIE_GAP` / `A2A_DIGEST_WINDOW` /
   (atomic writes, recovery by reload). On first run the engine **adopts
   the legacy core-era state** `<bridge_dir>/a2a_digest_states.json`
   (read-only) and recovers legacy pending bundles once.
-- `note()` is **idempotent per `msg_id`** (bounded 256-entry ring) —
+- `note` is **idempotent per `msg_id`** (bounded 256-entry ring) —
   transport-level ack retries never double-count into the buffer.
 - `flush` bundles arrive as ONE ordinary inbox row with the
   deterministic id `a2a_digest_<sha256>` (plain schema, see below);
@@ -376,7 +376,7 @@ target_format: [email, phone, chat_id]   # which target shapes this bridge accep
 capabilities: [text, attachments, reactions]
 ```
 
-**`inbound_rules` (T-183, optional)** — the manifest declares the
+**`inbound_rules`** — the manifest declares the
 wrapper's own echo policy. The core applies the rules generically at the
 ingress, before `/unified` handling and everything else:
 
@@ -399,7 +399,7 @@ inbound_rules:
 | `drop_empty_from` | empty text without attachments from the declared service → drop (media-only passes) | `echo_ack_dropped` |
 | `drop_own_sender` | raw sender id in the declared list → drop | `echo_own_sender` |
 
-**Drop-only by design (T-183 trust boundary):** rules may only *narrow
+**Drop-only by design:** rules may only *narrow
 what this wrapper's stream contributes* — a wrong rule deletes
 messages, it never grants anything. There is no authorization rule and
 there never will be one: authorization stays operator-owned at the
