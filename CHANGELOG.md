@@ -94,6 +94,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `last_inbound_ts`) into every state — versionless schema extension,
   so states round-trip across adapter versions.
 
+  - **Manifest `agent_instructions` rider (T-184):** optional
+    operator/wrapper-owned context lines (string or list) that ride
+    under the per-bridge routing footer as a labeled line
+    `[Instructions (bridge <name>): …]`. Capped at 3 lines /
+    500 characters (warn-once + truncate, fail-soft). Normal
+    per-bridge dispatch path only — unified threads are exempt
+    (silence/protokoll digest flushes included). Same trust class as
+    the sender claim; no authorization semantics.
+  - **Bundled Hermes skill:** the packaged tree ships
+    `skills/bridge-adapter/` — a condensed ops manual +
+    wrapper-authoring guide (manifest schema incl. `inbound_rules` /
+    `agent_instructions`, authz cascade, buffer knobs, a2a digest,
+    deploy-sync checklist, receipts ladder; SDK hooks, minimal
+    wrapper, `A2aDigest` engine, trust boundary). README installation
+    documents packaging + skill exposure to Hermes discovery.
 ### Removed
 - **Core a2a digest code paths:** the `A2A_DIGEST_BRIDGES` env is gone
   (opt-in = running the a2a wrapper), plus the `a2a_*` knob family
@@ -125,6 +140,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine's `buffer_*` family; the a2a knobs live in the wrapper engine
   (`A2A_*` envs); UNIFIED_THREADS.md documents the one-machine model and
   the digest hand-off.
+
+### Fixed
+
+  - `.gitignore` pattern anchored to `/bridge-adapter/` — the
+    unanchored pattern silently ignored the bundled
+    `skills/bridge-adapter/` directory.
 
 ## [2.0.1] - 2026-12-08
 
