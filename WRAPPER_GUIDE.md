@@ -46,10 +46,16 @@ A wrapper implements only platform-specific logic and hands it to `BridgeRunner`
 
 | Hook | Signature | Purpose |
 |---|---|---|
-| `send` | `(target, text, attachments) -> None` | Deliver an outbox message via the platform API |
+| `send` | `(target, text, attachments) -> None \| bool` | Deliver an outbox message via the platform API |
 | `build_inbox_msg` | platform-native event → inbox dict | Map platform fields to the adapter's inbox JSON (see appendix for the schema) |
 | `is_own` | platform-native event → bool | Detect self-echo / system messages that must not be mirrored |
 | inbound loop | a `Thread` (via `extra_threads`) | Poll or stream the platform; call `write_inbox_private` per message |
+
+The `send` return value is the delivery verdict, enforced by the SDK outbox
+drain: the hook may return `None | bool` — an explicit `False` reports a
+failed delivery and the SDK keeps the outbox row for the next sweep, `None`
+(the legacy fire-and-forget return of older wrappers) is treated as
+delivered. Full contract: appendix, "Outbox JSON format (adapter → wrapper)".
 
 **Optional: input shaping before the inbox write.** For
 agent-to-agent or high-burst transports the wrapper SHOULD coalesce
@@ -70,14 +76,14 @@ import json, logging, os, sys, threading, time, uuid
 from pathlib import Path
 
 BRIDGE = "mybridge"
-sys.path.insert(0, str(Path(__file__).resolve.parent))  # SDK lives in wrappers/
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # SDK lives in wrappers/
 
 from hermes_bridge_sdk import BridgeRunner, load_last_seen, save_last_seen, write_inbox_private
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("mybridge-wrapper")
 
-STATE_FILE = Path(os.environ.get("BRIDGE_DIR", str(Path.home / ".hermes" / "bridge"))) / "state" / BRIDGE / "last_seen.json"
+STATE_FILE = Path(os.environ.get("BRIDGE_DIR", str(Path.home() / ".hermes" / "bridge"))) / "state" / BRIDGE / "last_seen.json"
 
 def send(target: str, text: str, attachments) -> None:
     # TODO: deliver via the platform's API; attachments carry paths relative
@@ -108,7 +114,7 @@ def poll_platform(state: dict) -> dict:
 def is_own(raw: dict) -> bool:
     return raw["sender"] == PLATFORM_SELF_USER      # TODO
 
-def inbound_loop:
+def inbound_loop():
     # Lesson (stale in-memory state): reload state before EVERY poll — a stale in-memory dict
     # rolls back updates from other loops (watch/history races).
     while True:
@@ -128,7 +134,7 @@ if __name__ == "__main__":
         send=send,
         extra_threads=[lambda: threading.Thread(target=inbound_loop, daemon=True)],
         poll_interval=float(os.environ.get("BRIDGE_POLL_INTERVAL", "1.0")),
-    ).main   # registers manifest, starts outbox+heartbeat+your threads, blocks, cleans up on SIGINT/SIGTERM
+    ).main()   # registers manifest, starts outbox+heartbeat+your threads, blocks, cleans up on SIGINT/SIGTERM
 ```
 
 That's the whole wrapper. The runner registers the manifest on startup (adapter creates the directory tree), writes the status heartbeat every 60 s on its own thread, drains the outbox (mtime-sorted, typing-skip, `~`-prefix strip, unlink after send), and unregisters cleanly on shutdown.
@@ -435,7 +441,7 @@ behaves exactly as before.
 | `thread_id` | string? | Thread ID for threaded conversations |
 | `metadata` | object | Platform-specific extras |
 
-**Send contract (v2.5.0+):** the SDK outbox drain treats the
+**Send contract:** the SDK outbox drain treats the
 `send` hook's return as the delivery verdict: an explicit `False`
 return (or a thrown exception) keeps the row for the next sweep
 (at-least-once; the max-age cleanup bounds the retry window) — return

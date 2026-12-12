@@ -29,6 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Inbox rows without a `sender` are unlinked** after the
   `missing_sender` receipt instead of lingering until the next restart
   sweep (which re-emitted the receipt forever).
+- **Packaged-docs task references removed** — the wrappers table, the
+  security-areas list, and the contributing commit-message example no
+  longer cite internal task ids (the example now uses a `(task-id)`
+  placeholder).
+- **Minimal wrapper template fixed** — the WRAPPER_GUIDE.md template
+  again compiles and imports cleanly against the SDK (missing call
+  parentheses on `Path.home()`/`Path(__file__).resolve()`, a
+  `def inbound_loop():` syntax error, and the runner started via
+  `.main` without the call are fixed); the `send` hook table documents
+  the `None | bool` delivery-verdict return (with the legacy `None`
+  behaviour).
+- **Diagnosability in the README** — the delivery-receipt trail
+  (`delivery_receipts/<bridge>.jsonl`) and its `drop_reason` classes are
+  documented, the buffer-knob table states the clamping minima applied
+  to the `buffer_*` knobs, and UNIFIED_THREADS.md wording no longer
+  refers to internal release phases.
 
 ## [2.5.0] - 2026-12-08
 

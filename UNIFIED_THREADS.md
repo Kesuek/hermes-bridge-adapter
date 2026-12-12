@@ -179,7 +179,7 @@ Every thread has a `mode` field (default `participant`) that controls how the ad
 
 ### Leader marking
 
-The thread creator (`created_by`) is the thread's **leader**. The `protokoll` lifecycle (below) is restricted to the leader; non-leader attempts are rejected. (Note: the routing-context line the adapter appends no longer marks the leader explicitly — since  it uses the **unified handle** instead of the raw bridge identity and names the source bridge: `Message from alice over talk~, unified thread 'Team1', reply to unified~Team1`.)
+The thread creator (`created_by`) is the thread's **leader**. The `protokoll` lifecycle (below) is restricted to the leader; non-leader attempts are rejected. (Note: the routing-context line the adapter appends no longer marks the leader explicitly — it uses the **unified handle** instead of the raw bridge identity and names the source bridge: `Message from alice over talk~, unified thread 'Team1', reply to unified~Team1`.)
 
 ### Protokoll lifecycle
 
@@ -205,7 +205,7 @@ idle → active → digesting
 
 State + buffer persist in `unified_threads.json` (the `_adaptive` block), so a gateway restart doesn't lose the in-flight digest window. Adaptive only applies in **`participant`** mode. `silent` reuses the same buffer but always collects (mute switch), not just under high frequency.
 
-Since the 2.5.0 core rework the unified adaptive window and the silent buffer run on ONE generic buffer machine (`_buffer_note`/`_buffer_flush`; since  P3 also serving only these two regimes in the core — the a2a digest moved into the a2a wrapper's own engine, `hermes_bridge_sdk/a2a_digest.py`, which coalesces requests before the inbox write and is covered by its own test file). The defaults stay the class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`); each knob can also be overridden per bridge with the v2.0.1 resolution pattern — bridge config `bridge_<name>_buffer_<knob>` / `buffer_<knob>` → env `BRIDGE_BUFFER_<KNOB>` → default (knobs: `window_30`, `window_60`, `threshold_30`, `threshold_60`, `digest_window`, `burst_cap` — `0` = off, v2.0.1 unified semantics — and `cooldown`). The machine writes both timestamp keys (`last_msg_ts` and `last_inbound_ts`) into the state, so pre-machine states keep working and states round-trip across versions (versionless schema extension). In a unified thread an **a2a member's mirrored messages keep working exactly as before** — the digest lives only on the wrapper-side request path, not on unified relay traffic.
+The unified adaptive window and the silent buffer run on ONE generic buffer machine (`_buffer_note`/`_buffer_flush`) — these are exactly the two buffering regimes the core runs; the a2a digest is not handled in the core at all, it lives in the a2a wrapper's own engine (`hermes_bridge_sdk/a2a_digest.py`), which coalesces peer requests before the inbox write and comes with its own test file. The defaults stay the class constants on `BridgeAdapter` (`ADAPTIVE_THRESHOLD_30`, `ADAPTIVE_THRESHOLD_60`, `ADAPTIVE_DIGEST_INTERVAL`, `ADAPTIVE_COOLDOWN`); each knob can also be overridden per bridge with the v2.0.1 resolution pattern — bridge config `bridge_<name>_buffer_<knob>` / `buffer_<knob>` → env `BRIDGE_BUFFER_<KNOB>` → default (knobs: `window_30`, `window_60`, `threshold_30`, `threshold_60`, `digest_window`, `burst_cap` — `0` = off, v2.0.1 unified semantics — and `cooldown`). The machine writes both timestamp keys (`last_msg_ts` and `last_inbound_ts`) into the state, so pre-machine states keep working and states round-trip across versions (versionless schema extension). In a unified thread an **a2a member's mirrored messages keep working exactly as before** — the digest lives only on the wrapper-side request path, not on unified relay traffic.
 
 ## Reply-to chains across bridges
 
@@ -223,7 +223,7 @@ The file is loaded on `connect` and rewritten on every inbound registration, so 
 
 ## Member deduplication
 
-The same person may appear on two bridges under different aliases — `alice@example.com` on iMessage and `alice` on Talk — but they are one person and should be one member of a unified thread. The adapter collapses aliases via a persisted identity map. As of  the map records **which wrapper each alias belongs to**, so a `(wrapper, user_id)` pair resolves precisely (preventing two people who share a bare alias on different wrappers from being merged):
+The same person may appear on two bridges under different aliases — `alice@example.com` on iMessage and `alice` on Talk — but they are one person and should be one member of a unified thread. The adapter collapses aliases via a persisted identity map. The map records **which wrapper each alias belongs to**, so a `(wrapper, user_id)` pair resolves precisely (preventing two people who share a bare alias on different wrappers from being merged):
 
 ```
 <bridge_dir>/identity_map.json

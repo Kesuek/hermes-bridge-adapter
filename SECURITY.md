@@ -36,11 +36,11 @@ than pinning a release.
 These are the parts of the codebase most likely to attract an attack, and the
 ones we pay closest attention to:
 
-- **Identity claim / confirm (T-065)** — the challenge-response flow that
+- **Identity claim / confirm** — the challenge-response flow that
   merges two bridge identities into one person. Confirm codes are generated
   with `secrets` and invalidated after `IDENTITY_CONFIRM_MAX_ATTEMPTS` wrong
   guesses, so they cannot be brute-forced by an already-authorized user.
-- **Routing / relay (T-063, T-068)** — messages mirrored across member
+- **Routing / relay** — messages mirrored across member
   bridges and the `unified~` multicast path. Loops are prevented by keeping
   relay copies outbox-only.
 - **Authz boundary** — message authorization stays on the framework side; a

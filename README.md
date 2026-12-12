@@ -33,6 +33,7 @@ Instead of each messaging platform connecting directly to the Gateway, the Bridg
 ├── paused_threads.json   ← per-person paused routing
 ├── pending_claims.json   ← in-flight identity-claim challenges
 ├── usernames.json        ← per-person display name
+├── delivery_receipts/<bridge>.jsonl ← per-bridge delivery receipts (append-only JSONL)
 ├── protokoll/<thread>/   ← rendered protokoll artifacts
 ├── inbox/<bridge>/       ← written by external service wrapper, read by adapter
 ├── outbox/<bridge>/      ← written by adapter, read by external service wrapper
@@ -214,6 +215,12 @@ resolved against the bridge the message arrived on:
 | `buffer_burst_cap` | `BRIDGE_BUFFER_BURST_CAP` | `0` (off) | messages — flush immediately when reached |
 | `buffer_cooldown` | `BRIDGE_BUFFER_COOLDOWN` | `10` | seconds — post-flush cooldown |
 
+Values are clamped to sane minima, so a small value can never make the
+machine hyperactive: windows and `buffer_digest_window` below `1` s read as
+`1` s, `buffer_threshold_30/60` below `1` read as `1` (a `0` threshold must
+not open a window on every message), while `buffer_cooldown` and
+`buffer_burst_cap` clamp at `0` (and `0` = off for `buffer_burst_cap`).
+
 Authorization happens **before** buffering on every path: an
 unauthorized sender's message never enters any adaptive buffer — it
 falls through to the normal path, where the gateway gate decides
@@ -233,6 +240,37 @@ recovers legacy pending bundles once; its own state then lives at
 lives in the wrapper's `A2A_*` envs above, and the echo guard is
 declared per manifest under `inbound_rules` (drop-only narrowing).
 Other deployments need no action; buffer states load unchanged.
+
+## Diagnostics (delivery receipts)
+
+Every inbound message gets a **delivery receipt**, so a wrapper can read
+back what the adapter did with its file. The adapter appends one JSON
+line per inbound message to `delivery_receipts/<bridge>.jsonl`
+(append-only, the last 500 kept):
+
+```json
+{"ts": "2026-12-12T10:00:00+01:00", "bridge": "imsg", "file": "m1.json",
+ "message_id": "m1", "dedupe_key": "bdk1-0f1e…", "delivered_to_agent": false,
+ "drop_reason": "silent_buffered"}
+```
+
+`delivered_to_agent: true` — the event passed every adapter-level gate
+and was handed to the gateway framework for an agent turn; `false` — the
+adapter dropped or buffered it, and `drop_reason` names the class:
+
+- **Dedup / echo** — `dedupe_key_seen`, `duplicate_id`, plus the
+  manifest-declared `inbound_rules` drops (`echo_marker_empty`,
+  `echo_ack_dropped`, `echo_own_sender`)
+- **Missing metadata** — `missing_sender` (inbox JSON without a `sender`)
+- **Mode gates** — `mode_reactive_no_mention`, `mode_off`, `group_no_mention`
+- **Buffered now, delivered later inside a digest bundle** —
+  `silent_buffered`, `adaptive_frequency_buffered`, `adaptive_digest_buffered`
+- **Collected, no turn** — `protokoll_collected`
+
+Reactions and `/unified` commands have their own ack semantics and
+produce no receipt. **→ The full drop_reason table and the dedup ledger
+keying live in [`UNIFIED_THREADS.md`](UNIFIED_THREADS.md), section
+"Deliver receipts".**
 
 ## Installation
 
@@ -337,7 +375,7 @@ BridgeRunner(
     capabilities=["text"],
     send=lambda target, text, attachments: platform_send(target, text),
     extra_threads=[lambda: threading.Thread(target=inbound_loop, daemon=True)],
-).main   # registers manifest, starts outbox+heartbeat threads, blocks, cleans up
+).main()   # registers manifest, starts outbox+heartbeat threads, blocks, cleans up
 ```
 
 The runner registers the manifest on startup (the adapter creates the directory tree), writes the status heartbeat, drains the outbox, and unregisters cleanly on shutdown. **→ Full SDK guide with a complete minimal wrapper: [`WRAPPER_GUIDE.md`](WRAPPER_GUIDE.md)**
