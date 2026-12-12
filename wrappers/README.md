@@ -19,7 +19,7 @@ one, model it on `imsg-wrapper.py` (the most complete example) or the
 |---------|----------|------|---------------|
 | [`imsg-wrapper.py`](imsg-wrapper.py) | **iMessage** (macOS, over SSH) | realtime watch + polling | You have a Mac with iMessage and want a self-hosted, fully-controlled alternative to BlueBubbles/Photon. Uses `imsg watch` as the primary realtime source with auto-reconnect, plus a history-polling safety net. |
 | [`talk-wrapper.py`](talk-wrapper.py) | **Nextcloud Talk** (REST API) | HTTP polling | You run Nextcloud Talk and want it as a Hermes channel. Pure HTTP polling (Talk has no watch stream), own-message filtering to avoid echo loops. |
-| [`test-wrapper.py`](test-wrapper.py) | **None — simulated** | manual test tool | Validating a new bridge end-to-end *before* writing a real wrapper: register/unregister a test bridge, push a message, drain the outbox. See T-054. |
+| [`test-wrapper.py`](test-wrapper.py) | **None — simulated** | manual test tool | Validating a new bridge end-to-end *before* writing a real wrapper: register/unregister a test bridge, push a message, drain the outbox. See the test-wrapper.py script itself for the full end-to-end validation flow. |
 
 ## Choosing a wrapper
 

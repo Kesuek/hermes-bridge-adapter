@@ -33,7 +33,9 @@ Thanks for your interest in the Hermes Bridge Adapter!
 ## Committing
 
 - Keep commits focused and descriptive.
-- Reference the task id in the message (e.g. `feat: ... (T-065)`).
+- Reference the task id in the message (e.g. `feat: ... (task-id)`).
+  `(task-id)` is a placeholder, not a real identifier — keep concrete
+  task ids out of committed docs and examples.
 - Public-facing docs (README, UNIFIED_THREADS.md) must stay in sync with
   behaviour changes.
 

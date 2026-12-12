@@ -12,7 +12,7 @@ What this change does and why.
 
 ## Related task / issue
 
-Link the task id (e.g. `T-065`) or GitHub issue this addresses.
+Link the task id (placeholder or GitHub issue number) this addresses. Do not commit real task IDs into packaged docs — use a descriptive placeholder if there is no issue.
 
 ## Test plan
 
