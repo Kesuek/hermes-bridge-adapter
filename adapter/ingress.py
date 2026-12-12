@@ -318,7 +318,34 @@ class IngressMixin:
                 self._parse_failures.pop(key, None)
                 self._seen_files.add(key)
 
-                await self._process_incoming(bridge, data, filepath)
+                # Q-F1: a transient processing failure must not turn the
+                # just-added seen-entry into a tombstone. An exception
+                # escaping _process_incoming (e.g. from handle_message)
+                # previously killed this file until a restart reset the
+                # in-memory set: it stayed on disk, was skipped by the
+                # seen-check above and produced no receipt. Discard the
+                # entry so the next poll retries the file. No receipt is
+                # written for the failed attempt — the turn state is
+                # unknown and the successful retry writes the normal
+                # receipt (a processing_error receipt here would double up
+                # on the wrapper's receipt accounting). The wrapper-id
+                # pre-stamp inside _process_incoming is deliberately
+                # untouched: that stays the documented T-100 at-least-once
+                # tradeoff.
+                try:
+                    await self._process_incoming(bridge, data, filepath)
+                except asyncio.CancelledError:
+                    # Loop shutdown is not a transient failure — propagate
+                    # so _poll_loop breaks instead of retrying the file.
+                    raise
+                except Exception as e:
+                    self._seen_files.discard(key)
+                    logger.error(
+                        "Inbox processing failed — entry un-marked seen, "
+                        "file stays on disk for retry next poll: %s (%s)",
+                        filepath, e,
+                    )
+                    continue
 
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str

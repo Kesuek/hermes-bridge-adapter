@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -380,6 +381,90 @@ def test_poll_all_picks_up_newly_registered_bridge(tmp_path):
     )
     asyncio.run(a._poll_all())
     assert not (inbox_a / "msg.json").exists()  # processed → unlinked
+
+
+def test_poll_all_transient_error_survives_and_reprocesses(tmp_path):
+    """Q-F1: one transient handle_message failure must not tombstone the file.
+
+    Regression for the P1: the seen-mark was added *before* the
+    _process_incoming call without a guard, so any exception silently
+    killed the file until an adapter restart. Now the entry is discarded
+    and the very next poll retries it.
+    """
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    a.handle_message = AsyncMock()
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    # No wrapper-id in the payload → no dedupe pre-stamp, so the retry
+    # reaches a real re-dispatch (the wrapper_id_drops_duplicate pin below
+    # covers the documented id-tracked path).
+    (inbox / "msg.json").write_text(
+        '{"sender":"u1","text":"hi","chat":{"id":"c1","type":"direct"}}',
+        encoding="utf-8",
+    )
+    key = str((inbox / "msg.json").absolute())
+
+    class _Transient(Exception):
+        pass
+
+    failing = AsyncMock(side_effect=_Transient("backend hiccup"))
+    a.handle_message = failing
+    asyncio.run(a._poll_all())  # must NOT raise (loop survives)
+
+    assert failing.await_count == 1  # the turn was attempted
+    assert key not in a._seen_files  # seen-entry discarded on failure
+    assert (inbox / "msg.json").exists()  # file stays for retry
+
+    # Next poll with a healthy handler: processed → unlinked.
+    healthy = AsyncMock()
+    a.handle_message = healthy
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1  # re-processed
+    assert not (inbox / "msg.json").exists()
+
+    # And a healthy subsequent poll is a no-op (no re-dispatch storm).
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1
+
+
+def test_poll_all_retry_with_wrapper_id_drops_duplicate(tmp_path):
+    """Q-F1 pin: the pre-stamped wrapper-id tradeoff is untouched (T-100).
+
+    A message WITH a stable id gets pre-stamped before dispatch; a retry
+    after a transient failure therefore lands in the dedupe gate
+    (``duplicate_id`` receipt + unlink) instead of a second agent turn.
+    That is the documented at-least-once/loss tradeoff — the guard only
+    heals the seen-tombstone, it does not weaken the pre-stamp.
+    """
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / "msg.json").write_text(
+        '{"id":"m1","sender":"u1","text":"hi","chat":{"id":"c1","type":"direct"}}',
+        encoding="utf-8",
+    )
+
+    a.handle_message = AsyncMock(side_effect=RuntimeError("transient"))
+    asyncio.run(a._poll_all())
+    # file retained for retry (the fix), but the id is pre-stamped:
+    assert (inbox / "msg.json").exists()
+    assert a.handle_message.await_count == 1
+
+    # Retry: dedupe gate drops it — no second handle_message, no file.
+    a.handle_message = AsyncMock()
+    asyncio.run(a._poll_all())
+    assert not (inbox / "msg.json").exists()
+    assert a.handle_message.await_count == 0  # dedupe drops BEFORE dispatch
 
 
 # ── Task 3: BridgeConfig from manifest + _validate_target ────────────
