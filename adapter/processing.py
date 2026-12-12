@@ -636,6 +636,10 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         """
         thread = self._unified_threads[unified_name]
         n_members = len(thread.get("members", {}))
+        # The thread's mode dispatches every member message (T-059) — read
+        # it once here; the deterministic branches below AND the
+        # adaptive-digest participant branch depend on it (Q-F4).
+        mode = thread.get("mode", "participant")
         unified_chat_id = f"unified~{unified_name}"
         # The user's unified handle (T-066) is used for BOTH the session
         # user_name (the [Kesuek] prefix the gateway shows) AND the
@@ -691,107 +695,107 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # default) falls through to the normal dispatch path below — the
         # agent decides whether to reply. The other three modes are
         # deterministic, enforced here BEFORE the gateway sees the message.
-        if unified_name:
-            mode = self._unified_threads[unified_name].get("mode", "participant")
-            if mode == "reactive" and not self._is_mentioned(text, bridge):
-                # Mention-gating like a group chat: drop the message and the
-                # inbox file so it isn't re-seen.
-                self._unlink_inbox_file(filepath)
-                terminal = self._write_delivery_receipt(
-                    bridge, data, filepath, delivered=False,
-                    reason="mode_reactive_no_mention",
+        # (The call site only enters this phase with a truthy unified_name,
+        # so no per-branch presence guard is needed here — Q-F4.)
+        if mode == "reactive" and not self._is_mentioned(text, bridge):
+            # Mention-gating like a group chat: drop the message and the
+            # inbox file so it isn't re-seen.
+            self._unlink_inbox_file(filepath)
+            terminal = self._write_delivery_receipt(
+                bridge, data, filepath, delivered=False,
+                reason="mode_reactive_no_mention",
+            )
+            return source, routing_ctx, receipt_key, text, terminal
+        if mode == "off":
+            # Off: the agent gets nothing — no context, no turn. Drop
+            # the message and the inbox file. (Distinct from `silent`,
+            # which is the mute switch: the agent reads along via digest
+            # but never replies.)
+            self._unlink_inbox_file(filepath)
+            terminal = self._write_delivery_receipt(
+                bridge, data, filepath, delivered=False,
+                reason="mode_off",
+            )
+            return source, routing_ctx, receipt_key, text, terminal
+        if mode == "silent":
+            # Silent (mute switch): the agent reads along but never
+            # replies. EVERY message is collected into a per-thread
+            # buffer and flushed periodically (digest_interval) as one
+            # bundled turn, so the agent keeps context without
+            # responding. Unlike the adaptive digest (which only bundles
+            # under high frequency), silent always buffers — it's a mute
+            # switch, not a load-shedder. (Distinct from `off`, which
+            # drops messages entirely.)
+            # T-183 P2: silent mode runs on the ONE generic buffer
+            # machine (trigger="always", marker marks each flushed
+            # bundle read-only). Unauthorized traffic is never
+            # buffered (machine-wide rule, v2.0.1): it falls through
+            # to the normal path where the core gate decides.
+            sender_qualified = _qualified_user_id(bridge, sender)
+            if not self._is_user_allowed(bridge, sender_qualified):
+                logger.info(
+                    "silent digest: unauthorized sender %s on %s — skipping "
+                    "buffer (falls through to the gateway gate)", sender, bridge,
                 )
-                return source, routing_ctx, receipt_key, text, terminal
-            if mode == "off":
-                # Off: the agent gets nothing — no context, no turn. Drop
-                # the message and the inbox file. (Distinct from `silent`,
-                # which is the mute switch: the agent reads along via digest
-                # but never replies.)
-                self._unlink_inbox_file(filepath)
-                terminal = self._write_delivery_receipt(
-                    bridge, data, filepath, delivered=False,
-                    reason="mode_off",
+            else:
+                st = self._adaptive_state(unified_name)
+                act, detail = self._buffer_note(
+                    st, sender, text, self._buffer_profile_always(bridge),
+                    peer=unified_name,
                 )
-                return source, routing_ctx, receipt_key, text, terminal
-            if mode == "silent":
-                # Silent (mute switch): the agent reads along but never
-                # replies. EVERY message is collected into a per-thread
-                # buffer and flushed periodically (digest_interval) as one
-                # bundled turn, so the agent keeps context without
-                # responding. Unlike the adaptive digest (which only bundles
-                # under high frequency), silent always buffers — it's a mute
-                # switch, not a load-shedder. (Distinct from `off`, which
-                # drops messages entirely.)
-                # T-183 P2: silent mode runs on the ONE generic buffer
-                # machine (trigger="always", marker marks each flushed
-                # bundle read-only). Unauthorized traffic is never
-                # buffered (machine-wide rule, v2.0.1): it falls through
-                # to the normal path where the core gate decides.
-                sender_qualified = _qualified_user_id(bridge, sender)
-                if not self._is_user_allowed(bridge, sender_qualified):
-                    logger.info(
-                        "silent digest: unauthorized sender %s on %s — skipping "
-                        "buffer (falls through to the gateway gate)", sender, bridge,
-                    )
-                else:
-                    st = self._adaptive_state(unified_name)
-                    act, detail = self._buffer_note(
-                        st, sender, text, self._buffer_profile_always(bridge),
-                        peer=unified_name,
-                    )
-                    self._save_unified_threads()
-                    if act == "buffer":
-                        # Crash-safety: the stable id must be recorded
-                        # BEFORE the row is unlinked. The save + unlink
-                        # pair below is not transactional — a crash
-                        # between the two would re-poll the same row
-                        # after restart and buffer it a second time.
-                        # Recording the id first turns that re-poll into
-                        # a duplicate drop instead of a double turn.
-                        self._record_dispatched_id(
-                            bridge, data.get("id") or data.get("message_id") or ""
-                        )
-                        self._unlink_inbox_file(filepath)
-                        # Silence-guard: buffered, no turn yet.
-                        terminal = self._write_delivery_receipt(
-                            bridge, data, filepath, delivered=False,
-                            reason="silent_buffered",
-                        )
-                        return source, routing_ctx, receipt_key, text, terminal
-                    # Flush-on-entry: the bundle (including THIS message
-                    # and the read-only marker) rides the current
-                    # message's dispatch = ONE turn.
-                    text = detail
-                # Fall through to dispatch (the agent reads the digest but
-                # is instructed not to reply).
-            if mode == "protokoll":
-                # Protocol mode: collect the message into the live session
-                # (if one is open) instead of dispatching it. If no session
-                # is open, fall through to normal dispatch so a stray
-                # mode=protokoll without /unified protokoll open doesn't
-                # silently swallow messages.
-                prot = self._unified_threads[unified_name].get("protokoll")
-                if prot is not None:
-                    prot["messages"].append({
-                        "ts": _now_iso(),
-                        "sender": sender,
-                        "sender_name": data.get("sender_name") or sender,
-                        "text": text,
-                    })
-                    self._save_unified_threads()
-                    # Not dispatched — protocol logs, doesn't reply. Same
-                    # crash-safety as the buffer paths: record the stable
-                    # id BEFORE the unlink, or a crash between save and
-                    # unlink re-polls the row into the protocol log twice.
+                self._save_unified_threads()
+                if act == "buffer":
+                    # Crash-safety: the stable id must be recorded
+                    # BEFORE the row is unlinked. The save + unlink
+                    # pair below is not transactional — a crash
+                    # between the two would re-poll the same row
+                    # after restart and buffer it a second time.
+                    # Recording the id first turns that re-poll into
+                    # a duplicate drop instead of a double turn.
                     self._record_dispatched_id(
                         bridge, data.get("id") or data.get("message_id") or ""
                     )
                     self._unlink_inbox_file(filepath)
+                    # Silence-guard: buffered, no turn yet.
                     terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,
-                        reason="protokoll_collected",
+                        reason="silent_buffered",
                     )
                     return source, routing_ctx, receipt_key, text, terminal
+                # Flush-on-entry: the bundle (including THIS message
+                # and the read-only marker) rides the current
+                # message's dispatch = ONE turn.
+                text = detail
+            # Fall through to dispatch (the agent reads the digest but
+            # is instructed not to reply).
+        if mode == "protokoll":
+            # Protocol mode: collect the message into the live session
+            # (if one is open) instead of dispatching it. If no session
+            # is open, fall through to normal dispatch so a stray
+            # mode=protokoll without /unified protokoll open doesn't
+            # silently swallow messages.
+            prot = self._unified_threads[unified_name].get("protokoll")
+            if prot is not None:
+                prot["messages"].append({
+                    "ts": _now_iso(),
+                    "sender": sender,
+                    "sender_name": data.get("sender_name") or sender,
+                    "text": text,
+                })
+                self._save_unified_threads()
+                # Not dispatched — protocol logs, doesn't reply. Same
+                # crash-safety as the buffer paths: record the stable
+                # id BEFORE the unlink, or a crash between save and
+                # unlink re-polls the row into the protocol log twice.
+                self._record_dispatched_id(
+                    bridge, data.get("id") or data.get("message_id") or ""
+                )
+                self._unlink_inbox_file(filepath)
+                terminal = self._write_delivery_receipt(
+                    bridge, data, filepath, delivered=False,
+                    reason="protokoll_collected",
+                )
+                return source, routing_ctx, receipt_key, text, terminal
 
         # Adaptive digest (T-061): if the thread is in ``digesting`` state,
         # buffer the message instead of dispatching. Only applies in
@@ -809,51 +813,49 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # (trigger="frequency"). Unauthorized traffic is never buffered
         # (machine-wide rule, v2.0.1): it falls through to the normal
         # path where the gateway gate decides.
-        if unified_name:
-            mode = self._unified_threads[unified_name].get("mode", "participant")
-            if mode == "participant":
-                sender_qualified = _qualified_user_id(bridge, sender)
-                if not self._is_user_allowed(bridge, sender_qualified):
-                    logger.info(
-                        "adaptive digest: unauthorized sender %s on %s — skipping "
-                        "buffer (falls through to the gateway gate)", sender, bridge,
+        if mode == "participant":
+            sender_qualified = _qualified_user_id(bridge, sender)
+            if not self._is_user_allowed(bridge, sender_qualified):
+                logger.info(
+                    "adaptive digest: unauthorized sender %s on %s — skipping "
+                    "buffer (falls through to the gateway gate)", sender, bridge,
+                )
+            else:
+                st = self._adaptive_state(unified_name)
+                act, detail = self._buffer_note(
+                    st, sender, text, self._buffer_profile_frequency(bridge),
+                    peer=unified_name,
+                )
+                self._save_unified_threads()
+                if act == "flush":
+                    # Flush-on-entry: the bundle (including THIS
+                    # message) rides the current dispatch = ONE turn.
+                    # Swap the message text for the bundle and let the
+                    # normal dispatch path build the event + routing ctx.
+                    text = detail
+                elif act == "buffer":
+                    # "flip": the message opened the window (threshold
+                    # met); "wait"/"cool": the window was already open
+                    # (deferred — cooldown or unelapsed window).
+                    reason = (
+                        "adaptive_frequency_buffered"
+                        if detail == "flip"
+                        else "adaptive_digest_buffered"
                     )
-                else:
-                    st = self._adaptive_state(unified_name)
-                    act, detail = self._buffer_note(
-                        st, sender, text, self._buffer_profile_frequency(bridge),
-                        peer=unified_name,
+                    # Crash-safety: same pre-stamp as the silent path —
+                    # record the stable id BEFORE the unlink so a crash
+                    # between the save and the unlink turns the restart
+                    # re-poll into a duplicate drop, not a double buffer.
+                    self._record_dispatched_id(
+                        bridge, data.get("id") or data.get("message_id") or ""
                     )
-                    self._save_unified_threads()
-                    if act == "flush":
-                        # Flush-on-entry: the bundle (including THIS
-                        # message) rides the current dispatch = ONE turn.
-                        # Swap the message text for the bundle and let the
-                        # normal dispatch path build the event + routing ctx.
-                        text = detail
-                    elif act == "buffer":
-                        # "flip": the message opened the window (threshold
-                        # met); "wait"/"cool": the window was already open
-                        # (deferred — cooldown or unelapsed window).
-                        reason = (
-                            "adaptive_frequency_buffered"
-                            if detail == "flip"
-                            else "adaptive_digest_buffered"
-                        )
-                        # Crash-safety: same pre-stamp as the silent path —
-                        # record the stable id BEFORE the unlink so a crash
-                        # between the save and the unlink turns the restart
-                        # re-poll into a duplicate drop, not a double buffer.
-                        self._record_dispatched_id(
-                            bridge, data.get("id") or data.get("message_id") or ""
-                        )
-                        self._unlink_inbox_file(filepath)
-                        terminal = self._write_delivery_receipt(
-                            bridge, data, filepath, delivered=False,
-                            reason=reason,
-                        )
-                        return source, routing_ctx, receipt_key, text, terminal
-                    # act == "dispatch": fall through to the normal path.
+                    self._unlink_inbox_file(filepath)
+                    terminal = self._write_delivery_receipt(
+                        bridge, data, filepath, delivered=False,
+                        reason=reason,
+                    )
+                    return source, routing_ctx, receipt_key, text, terminal
+                # act == "dispatch": fall through to the normal path.
         return source, routing_ctx, receipt_key, text, None
 
     def _pi_direct_phase(

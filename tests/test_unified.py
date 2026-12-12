@@ -207,6 +207,36 @@ def test_unified_inbound_maps_to_virtual_thread(tmp_path):
     assert "unified thread 'projekt'" in event.text
 
 
+def test_unified_unknown_mode_falls_through_to_dispatch(tmp_path):
+    """Q-F4 pin: an unknown thread mode must not be consumed by any of the
+    deterministic gates, and the participant branch must key on
+    ``mode == "participant"`` (not an else-branch) so unknown modes fall
+    through to the normal dispatch path like participant mode."""
+    a = _make_adapter(tmp_path)
+    a._extra["allow_all"] = "true"
+    a._load_unified_threads()
+    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    # A stale/foreign state file could carry any mode string — the adapter
+    # must dispatch instead of silently dropping it.
+    a._unified_threads["projekt"]["mode"] = "weirdmode"
+    a._save_unified_threads()
+    a.handle_message = AsyncMock()
+
+    async def run():
+        await a._process_incoming(
+            "imsg",
+            {
+                "sender": "ronny",
+                "text": "Hallo",
+                "chat": {"id": "u1", "type": "direct"},
+            },
+            tmp_path / "x.json",
+        )
+
+    asyncio.run(run())
+    a.handle_message.assert_awaited_once()
+
+
 def test_unified_inbound_non_member_not_mapped(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
