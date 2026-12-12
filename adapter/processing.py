@@ -38,6 +38,7 @@ from .config import (
     DEFAULT_POLL_INTERVAL,
     MAX_MESSAGE_LENGTH,
     REGISTRY_DIR_NAME,
+    _mkdir_private,
     _now_iso,
     _qualified_user_id,
     read_manifest,
@@ -1053,7 +1054,7 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
     # Write the outbox JSON (same shape as _write_outbox).
     outbox_dir = bridge_dir / "outbox" / bridge
     try:
-        outbox_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
     except OSError as e:
         return {"error": f"bridge standalone send: cannot create outbox dir: {e}"}
 

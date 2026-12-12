@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Optional
-from .config import _now_iso
+from .config import _mkdir_private, _now_iso
 
 
 
@@ -1037,7 +1037,7 @@ class UnifiedMixin:
             )
         out_dir = self._protokoll_dir(name)
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
+            _mkdir_private(out_dir)  # S-F3: owner-only, umask-independent
         except OSError as e:
             return f"Failed to create protokoll dir: {e}"
         lines = [

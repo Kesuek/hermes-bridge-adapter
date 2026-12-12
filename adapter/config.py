@@ -205,6 +205,21 @@ def _safe_manifest_field(value: str, field: str) -> str:
     return value
 
 
+def _mkdir_private(path: Path) -> None:
+    """Create ``path`` with guaranteed owner-only permissions (review S-F3).
+
+    ``path.mkdir()`` without a mode derives permissions from the process
+    umask: an adapter launched under a permissive umask would create the
+    per-bridge data directories group/world-accessible. ``chmod`` AFTER
+    mkdir is umask-independent (unlike ``mkdir(mode=...)``, whose mode is
+    AND-ed with the umask) and re-tightens pre-existing directories on
+    every call, so dirs created by older adapter versions are closed the
+    next time they are used.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
 def load_manifest(data: dict) -> BridgeManifest:
     """Build a :class:`BridgeManifest` from a parsed YAML dict.
 

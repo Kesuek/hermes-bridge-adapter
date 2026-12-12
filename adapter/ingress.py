@@ -16,7 +16,13 @@ import shutil
 import time
 from pathlib import Path
 from typing import Optional
-from .config import BridgeConfig, BridgeManifest, REGISTRY_POLL_INTERVAL, read_manifest
+from .config import (
+    BridgeConfig,
+    BridgeManifest,
+    REGISTRY_POLL_INTERVAL,
+    _mkdir_private,
+    read_manifest,
+)
 
 
 
@@ -81,11 +87,18 @@ class IngressMixin:
         # Create the per-bridge directory tree so the next poll cycle can
         # use it immediately. inbox/outbox are created on demand by the
         # wrapper/adapter, but pre-creating avoids first-cycle races.
-        (self._bridge_dir / "inbox" / name).mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "outbox" / name).mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "status" / name).mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "media" / name / "incoming").mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "media" / name / "outgoing").mkdir(parents=True, exist_ok=True)
+        # S-F3: adapter-created dirs carry no explicit mode — under a
+        # permissive umask they would be group/world-accessible. Force
+        # owner-only on every leaf (umask-independent, also re-tightens
+        # dirs created by older adapter versions).
+        for leaf in (
+            self._bridge_dir / "inbox" / name,
+            self._bridge_dir / "outbox" / name,
+            self._bridge_dir / "status" / name,
+            self._bridge_dir / "media" / name / "incoming",
+            self._bridge_dir / "media" / name / "outgoing",
+        ):
+            _mkdir_private(leaf)
 
     def _unregister_bridge(self, name: str) -> None:
         """Unregister a bridge: drop it and clean up its status/media dirs.

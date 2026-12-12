@@ -27,6 +27,7 @@ from .config import (
     OUTBOX_CLEANUP_MAX_AGE,
     STATUS_POLL_INTERVAL,
     _WARNED_BAD_PATTERNS,
+    _mkdir_private,
     _now_iso,
     _parse_list_option,
 )
@@ -108,7 +109,7 @@ class DeliveryMixin:
             lines.append(json.dumps(receipt, ensure_ascii=False))
             del lines[:-self.DELIVERY_RECEIPT_CAP]
             try:
-                p.parent.mkdir(parents=True, exist_ok=True)
+                _mkdir_private(p.parent)  # S-F3: owner-only, umask-independent
                 tmp = p.with_suffix(".jsonl.tmp")
                 tmp.write_text(
                     "\n".join(lines) + "\n", encoding="utf-8")
@@ -554,12 +555,10 @@ class DeliveryMixin:
         if not self._bridge_dir:
             return
         for bridge in self._bridges:
-            (self._bridge_dir / "media" / bridge / "incoming").mkdir(
-                parents=True, exist_ok=True
-            )
-            (self._bridge_dir / "media" / bridge / "outgoing").mkdir(
-                parents=True, exist_ok=True
-            )
+            # S-F3: owner-only, umask-independent (re-tightens pre-existing
+            # dirs created by older adapter versions).
+            _mkdir_private(self._bridge_dir / "media" / bridge / "incoming")
+            _mkdir_private(self._bridge_dir / "media" / bridge / "outgoing")
 
     def _resolve_media_path(self, raw_path: str) -> Optional[Path]:
         """Resolve a (possibly relative) attachment path to an absolute path.
@@ -618,7 +617,7 @@ class DeliveryMixin:
             return None
 
         target_dir = self._bridge_dir / "media" / bridge / direction
-        target_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(target_dir)  # S-F3: owner-only, umask-independent
 
         ext = source_resolved.suffix or ""
         target_name = f"{msg_id}-{source_resolved.stem}{ext}"
@@ -694,7 +693,7 @@ class DeliveryMixin:
         mirror copies pass a ``{"dedupe_key": ...}``; plain sends keep ``{}``.
         """
         outbox_dir = self._bridge_dir / "outbox" / bridge
-        outbox_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
 
         msg_id = str(uuid.uuid4())
         outbox = {
