@@ -641,6 +641,44 @@ def test_standalone_send_empty_chat_id_fails(tmp_path):
     assert "empty" in res.get("error", "").lower()
 
 
+def test_standalone_send_traversal_bridge_name_fails(tmp_path):
+    """S-F5: the bridge half of a traversal chat_id is validated with the
+    S-F1 manifest-name family — the send fails with a clean error and no
+    path outside the bridge dir is touched (registry lookup or outbox
+    mkdir both resolve through the unvalidated name before the fix)."""
+    from adapter import _standalone_send
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    reg = bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text(
+        "name: imsg\ntarget_format: [email]\n", encoding="utf-8")
+    pconfig = _make_pconfig(bridge_dir)
+
+    for chat_id in (
+        "../evil~user@example.com",   # traversal → outbox/<bridge> escape
+        "../../evil~a@b",             # deeper traversal
+        "..@evil~a@b",                # '..' without separators
+        r"..\\..\\evil~a@b",          # backslash separators
+        "../outside",                 # bare chat_id — bridge = whole string
+    ):
+        res = asyncio.run(_standalone_send(pconfig, chat_id, "Hallo"))
+        assert res.get("success") is not True, chat_id
+        assert "bridge standalone send" in res.get("error", ""), chat_id
+
+    # Target-side traversal behind a valid bridge prefix is caught by the
+    # bridge's declared target_format (pre-existing path) — also no write.
+    res = asyncio.run(_standalone_send(pconfig, "imsg~../../etc", "Hallo"))
+    assert res.get("success") is not True
+    assert "target" in res.get("error", "").lower()
+
+    # No outbox dir was created (positive sends would create outbox/,
+    # traversal sends would have escaped: bridge_dir/outbox/../evil).
+    assert list(bridge_dir.iterdir()) == [reg]
+    assert not (tmp_path / "evil").exists()
+    assert not (tmp_path / "outside").exists()
+
+
 # ── Security: media path traversal (T-069 / T-070) ───────────────────
 
 

@@ -41,6 +41,7 @@ from .config import (
     _mkdir_private,
     _now_iso,
     _qualified_user_id,
+    _safe_manifest_field,
     read_manifest,
 )
 
@@ -1033,6 +1034,15 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
         bridge, _, target = chat_id.partition("~")
     else:
         bridge, target = chat_id, chat_id
+
+    # S-F5: the bridge half constructs filesystem paths below (the
+    # manifest lookup and the outbox dir) — validate it with the same
+    # validator family the manifest loader uses for manifest names (S-F1)
+    # so a crafted chat_id cannot traverse outside the bridge dir.
+    try:
+        bridge = _safe_manifest_field(bridge, "name")
+    except ValueError as e:
+        return {"error": f"bridge standalone send: invalid bridge name: {e}"}
 
     # Validate the target against the bridge's declared target_format.
     manifest = None
