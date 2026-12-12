@@ -216,6 +216,20 @@ def load_manifest(data: dict) -> BridgeManifest:
     name = str(data.get("name", "")).strip()
     if not name:
         raise ValueError("Manifest missing 'name'")
+    # S-F1: the name is a filesystem component — the reconcile loop builds
+    # inbox/outbox/status/media/<name> subtrees (and rmtree's status/media on
+    # unregister), delivery writes delivery_receipts/<name>.jsonl, and the
+    # name comes from the YAML *content*, not the file's own registry/
+    # filename. Validate it like every other path-bound identifier so a
+    # traversal name from a compromised wrapper (or an operator typo) cannot
+    # escape bridge_dir. The ValueError makes scan_registry skip the
+    # manifest → the bridge stays unregistered and no directories are made.
+    try:
+        name = _safe_manifest_field(name, "name")
+    except ValueError as e:
+        raise ValueError(
+            f"Manifest name contains path separator or traversal — {e}"
+        ) from None
 
     def _as_list(key):
         val = data.get(key)

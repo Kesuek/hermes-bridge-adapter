@@ -100,6 +100,26 @@ def test_load_manifest_invalid_empty_name():
         load_manifest({"name": "", "service": "imessage"})
 
 
+def test_load_manifest_invalid_name_traversal():
+    """S-F1: the name becomes a filesystem component — traversal is rejected."""
+    with pytest.raises(ValueError, match=r"path separator or traversal"):
+        load_manifest({"name": "../../backup"})
+
+
+def test_load_manifest_invalid_name_path_separators():
+    """S-F1: single- and double-slash / backslash names are rejected too."""
+    for bad in ("sub/bridge", "bridge/../evil", "a\\b", "x//y"):
+        with pytest.raises(ValueError, match=r"^Manifest name contains path"):
+            load_manifest({"name": bad})
+
+
+def test_load_manifest_valid_name_unaffected():
+    """S-F1 pin: plain identifiers (the deployed names) keep working."""
+    for good in ("imsg", "telegram", "bridge~t-123", "imsg-2.5.0"):
+        m = load_manifest({"name": good})
+        assert m.name == good
+
+
 def test_load_manifest_invalid_not_mapping():
     with pytest.raises(ValueError):
         load_manifest(["not", "a", "mapping"])  # type: ignore[arg-type]
@@ -238,6 +258,16 @@ def test_scan_registry_name_from_manifest_not_filename(tmp_path):
     assert "file-a" not in found
 
 
+def test_scan_registry_skips_traversal_name_manifest(tmp_path):
+    """S-F1: a traversal name never even reaches the reconcile registration."""
+    reg = tmp_path / "registry"
+    reg.mkdir()
+    (reg / "good.yaml").write_text("name: good\n", encoding="utf-8")
+    (reg / "evil.yaml").write_text("name: ../../backup\n", encoding="utf-8")
+    found = scan_registry(reg)
+    assert set(found) == {"good"}
+
+
 # ── Task 2/4: reconcile_registry via BridgeAdapter ────────────────────
 
 
@@ -307,6 +337,31 @@ def test_reconcile_no_registry_dir_is_noop(tmp_path):
     a = _make_adapter(tmp_path)
     a._reconcile_registry_sync()  # registry/ does not exist yet
     assert a._bridges == []
+
+
+def test_reconcile_traversal_name_stays_unregistered(tmp_path):
+    """S-F1 end-to-end: an invalid name registers nowhere and mkdirs nothing.
+
+    Without the name validation, ``_register_bridge("../../backup", …)``
+    would mkdir ``bridge/inbox/../../backup`` → ``<tmp>/backup`` (and
+    ``_unregister_bridge`` would ``shutil.rmtree`` that same escaped dir).
+    """
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "evil.yaml").write_text("name: ../../backup\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    assert a._bridges == []
+    assert a._manifests == {}
+    # Neither the escaped target nor an in-tree shadow exists.
+    assert not (a._bridge_dir / ".." / "backup").exists()
+    assert not (a._bridge_dir / "backup").exists()
+    # A later valid manifest still registers normally (no poisoned state).
+    (reg / "evil.yaml").unlink()
+    (reg / "good.yaml").write_text("name: good\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    assert "good" in a._bridges
+    assert (a._bridge_dir / "inbox" / "good").is_dir()
 
 
 def test_poll_all_picks_up_newly_registered_bridge(tmp_path):
