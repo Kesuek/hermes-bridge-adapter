@@ -14,8 +14,7 @@ import secrets
 import time
 import uuid
 from pathlib import Path
-from typing import Optional
-from .config import _now_iso
+from .config import _mkdir_private, _now_iso
 
 
 
@@ -153,7 +152,7 @@ class UnifiedMixin:
             return f"unified~{name}"
         return f"unified~{user_id}"
 
-    def _find_unified_for_member(self, bridge: str, chat_id: str) -> Optional[str]:
+    def _find_unified_for_member(self, bridge: str, chat_id: str) -> str | None:
         """Return the unified thread name ``{bridge}:{chat_id}`` belongs to.
 
         A member is identified by the key ``{bridge}:{chat_id}`` in a
@@ -912,7 +911,7 @@ class UnifiedMixin:
 
     # ── protokoll lifecycle (T-059) ──────────────────────────────────
 
-    def _safe_protokoll_name(self, raw: str) -> Optional[str]:
+    def _safe_protokoll_name(self, raw: str) -> str | None:
         """Filesystem-safe protokoll sitzung/thread leaf name (T-076).
 
         Mirrors :meth:`_resolve_media_path`: the candidate artifact path is
@@ -1037,7 +1036,7 @@ class UnifiedMixin:
             )
         out_dir = self._protokoll_dir(name)
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
+            _mkdir_private(out_dir)  # S-F3: owner-only, umask-independent
         except OSError as e:
             return f"Failed to create protokoll dir: {e}"
         lines = [

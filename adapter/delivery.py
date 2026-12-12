@@ -27,6 +27,7 @@ from .config import (
     OUTBOX_CLEANUP_MAX_AGE,
     STATUS_POLL_INTERVAL,
     _WARNED_BAD_PATTERNS,
+    _mkdir_private,
     _now_iso,
     _parse_list_option,
 )
@@ -78,7 +79,7 @@ class DeliveryMixin:
 
     def _write_delivery_receipt(
         self, bridge: str, data: dict, filepath: Path, *,
-        delivered: bool, reason: Optional[str] = None,
+        delivered: bool, reason: str | None = None,
         dedupe_key: str = "",
     ) -> dict:
         """Append one receipt line to ``delivery_receipts/<bridge>.jsonl``.
@@ -108,7 +109,7 @@ class DeliveryMixin:
             lines.append(json.dumps(receipt, ensure_ascii=False))
             del lines[:-self.DELIVERY_RECEIPT_CAP]
             try:
-                p.parent.mkdir(parents=True, exist_ok=True)
+                _mkdir_private(p.parent)  # S-F3: owner-only, umask-independent
                 tmp = p.with_suffix(".jsonl.tmp")
                 tmp.write_text(
                     "\n".join(lines) + "\n", encoding="utf-8")
@@ -208,7 +209,7 @@ class DeliveryMixin:
                 pass
             return False
 
-    def _resolve_reply_to(self, reply_to: Optional[str]) -> Optional[str]:
+    def _resolve_reply_to(self, reply_to: str | None) -> str | None:
         """Resolve a gateway_msg_id reply_to to the bridge-local id (T-060).
 
         If ``reply_to`` is a known gateway_msg_id in the reply map, return
@@ -220,7 +221,7 @@ class DeliveryMixin:
             return self._reply_map[reply_to]["local_msg_id"]
         return reply_to
 
-    def _agent_instructions_footer(self, bridge: str) -> Optional[str]:
+    def _agent_instructions_footer(self, bridge: str) -> str | None:
         """Labeled agent-instructions line from the manifest (T-184).
 
         Returns ``[Instructions (bridge <name>): line1 · line2]`` or None.
@@ -554,14 +555,12 @@ class DeliveryMixin:
         if not self._bridge_dir:
             return
         for bridge in self._bridges:
-            (self._bridge_dir / "media" / bridge / "incoming").mkdir(
-                parents=True, exist_ok=True
-            )
-            (self._bridge_dir / "media" / bridge / "outgoing").mkdir(
-                parents=True, exist_ok=True
-            )
+            # S-F3: owner-only, umask-independent (re-tightens pre-existing
+            # dirs created by older adapter versions).
+            _mkdir_private(self._bridge_dir / "media" / bridge / "incoming")
+            _mkdir_private(self._bridge_dir / "media" / bridge / "outgoing")
 
-    def _resolve_media_path(self, raw_path: str) -> Optional[Path]:
+    def _resolve_media_path(self, raw_path: str) -> Path | None:
         """Resolve a (possibly relative) attachment path to an absolute path.
 
         Security (T-069): the resolved path is canonicalized and must stay
@@ -589,7 +588,7 @@ class DeliveryMixin:
 
     def _copy_to_media_dir(
         self, bridge: str, source_path: str, msg_id: str, direction: str
-    ) -> Optional[str]:
+    ) -> str | None:
         """Copy a file to ``media/<bridge>/<direction>/<msg_id>-<filename>``.
 
         Returns the **relative** path (from bridge dir) on success, or None
@@ -618,7 +617,7 @@ class DeliveryMixin:
             return None
 
         target_dir = self._bridge_dir / "media" / bridge / direction
-        target_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(target_dir)  # S-F3: owner-only, umask-independent
 
         ext = source_resolved.suffix or ""
         target_name = f"{msg_id}-{source_resolved.stem}{ext}"
@@ -650,7 +649,7 @@ class DeliveryMixin:
                 return prefix
         return self._bridges[0] if self._bridges else "default"
 
-    def _resolve_bridge_or_none(self, chat_id: str) -> Optional[str]:
+    def _resolve_bridge_or_none(self, chat_id: str) -> str | None:
         """Resolve the bridge for a chat_id, or ``None`` if not routable.
 
         Unlike :meth:`_resolve_bridge`, this does NOT fall back to a default
@@ -694,7 +693,7 @@ class DeliveryMixin:
         mirror copies pass a ``{"dedupe_key": ...}``; plain sends keep ``{}``.
         """
         outbox_dir = self._bridge_dir / "outbox" / bridge
-        outbox_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
 
         msg_id = str(uuid.uuid4())
         outbox = {

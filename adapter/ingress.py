@@ -9,14 +9,21 @@ module-level ``scan_registry``. Pure mixin — all state stays in
 
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
-from typing import Optional
-from .config import BridgeConfig, BridgeManifest, REGISTRY_POLL_INTERVAL, read_manifest
+from .config import (
+    BridgeConfig,
+    BridgeManifest,
+    REGISTRY_POLL_INTERVAL,
+    _mkdir_private,
+    read_manifest,
+)
 
 
 
@@ -81,11 +88,18 @@ class IngressMixin:
         # Create the per-bridge directory tree so the next poll cycle can
         # use it immediately. inbox/outbox are created on demand by the
         # wrapper/adapter, but pre-creating avoids first-cycle races.
-        (self._bridge_dir / "inbox" / name).mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "outbox" / name).mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "status" / name).mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "media" / name / "incoming").mkdir(parents=True, exist_ok=True)
-        (self._bridge_dir / "media" / name / "outgoing").mkdir(parents=True, exist_ok=True)
+        # S-F3: adapter-created dirs carry no explicit mode — under a
+        # permissive umask they would be group/world-accessible. Force
+        # owner-only on every leaf (umask-independent, also re-tightens
+        # dirs created by older adapter versions).
+        for leaf in (
+            self._bridge_dir / "inbox" / name,
+            self._bridge_dir / "outbox" / name,
+            self._bridge_dir / "status" / name,
+            self._bridge_dir / "media" / name / "incoming",
+            self._bridge_dir / "media" / name / "outgoing",
+        ):
+            _mkdir_private(leaf)
 
     def _unregister_bridge(self, name: str) -> None:
         """Unregister a bridge: drop it and clean up its status/media dirs.
@@ -280,8 +294,31 @@ class IngressMixin:
                 if key in self._seen_files:
                     continue
 
+                # S-F4: the T-072 is_symlink() check above races this read
+                # (TOCTOU): a wrapper with inbox write access can swap a
+                # symlink into the path between the check and the open, and
+                # ``read_text`` would follow it. Open with O_NOFOLLOW instead
+                # — the open itself refuses a symlinked final component
+                # (ELOOP), so nothing swapped in after the check can be
+                # read through.
                 try:
-                    data = json.loads(filepath.read_text("utf-8"))
+                    try:
+                        fd = os.open(filepath, os.O_RDONLY | os.O_NOFOLLOW)
+                    except OSError as e:
+                        if e.errno == errno.ELOOP:
+                            logger.warning(
+                                "Rejecting symlink in inbox (T-072, race): %s",
+                                filepath,
+                            )
+                            self._seen_files.add(key)
+                            continue
+                        # Any other OSError (e.g. the file vanished between
+                        # the scan and the open) goes through the T-097
+                        # retry/quarantine path below, like before.
+                        raise
+                    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                        raw = fh.read()
+                    data = json.loads(raw)
                 except (json.JSONDecodeError, OSError) as e:
                     # T-097: do NOT mark seen — the file may be a torn read
                     # of a concurrent atomic write (T-094/T-096) or recover
@@ -349,7 +386,7 @@ class IngressMixin:
 
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str
-    ) -> tuple[Optional[str], str]:
+    ) -> tuple[str | None, str]:
         """Apply the manifest's ``inbound_rules`` (T-183). Drop-only.
 
         Returns ``(drop_reason, effective_text)``: a reason string when the
