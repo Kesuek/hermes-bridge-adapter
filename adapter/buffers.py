@@ -9,6 +9,7 @@ Pure mixin — state stays in ``BridgeAdapter.__init__``.
 
 import asyncio
 import logging
+import math
 import time
 from typing import Optional
 from gateway.config import Platform
@@ -24,7 +25,7 @@ from .config import BridgeConfig, _qualified_user_id
 logger = logging.getLogger("adapter")
 
 class BuffersMixin:
-    # ── Adaptive state machine (T-061) ──────────────────────────────────
+    # ── Adaptive state machine ──────────────────────────────────────────
 
     # Per-thread state machine: idle → active → digesting. Under high
     # message frequency (3 messages in 30s, or 5 in 60s) the thread
@@ -39,11 +40,11 @@ class BuffersMixin:
     ADAPTIVE_THRESHOLD_30 = 3  # messages in 30s → digest
     ADAPTIVE_THRESHOLD_60 = 5  # messages in 60s → digest
     ADAPTIVE_DIGEST_INTERVAL = 60  # seconds — flush after this
-    PARSE_FAILURE_LIMIT = 3  # failed inbox parses before quarantine (T-098)
+    PARSE_FAILURE_LIMIT = 3  # failed inbox parses before quarantine
     ADAPTIVE_COOLDOWN = 10  # seconds post-flush cooldown
-    # T-183 P3: the a2a digest (T-061E) moved into the a2a WRAPPER — the
-    # core no longer coalesces a2a peer traffic and the A2A_DIGEST_BRIDGES
-    # env / A2A_* class constants are gone (opt-in = running the wrapper).
+    # Since 2.5.0 the a2a digest moved into the a2a WRAPPER — the core no
+    # longer coalesces a2a peer traffic and the A2A_DIGEST_BRIDGES env /
+    # A2A_* class constants are gone (opt-in = running the wrapper).
 
     def _adaptive_state(self, name: str) -> dict:
         """Return the adaptive state dict for a thread, initialising it.
@@ -66,39 +67,10 @@ class BuffersMixin:
         })
         return st
 
-    def _adaptive_note_message(self, name: str, sender: str, text: str) -> str:
-        """Record a message for the adaptive state machine.
-
-        Returns ``"dispatch"`` if the message should be dispatched
-        normally (thread is in ``active`` state, frequency is low) or
-        ``"buffer"`` if the thread has flipped to ``digesting`` and the
-        message was appended to the buffer instead.
-
-        T-183 P2: thin shell over the ONE generic buffer machine
-        (trigger="frequency", sliding window). Kept for unit tests and
-        non-ingress callers; ``_process_incoming`` talks to the machine
-        directly (bridge-scoped profile + flush-on-entry translation).
-        """
-        st = self._adaptive_state(name)
-        act, detail = self._buffer_note(
-            st, sender, text, self._buffer_profile_frequency(""), peer=name,
-        )
-        self._save_unified_threads()
-        if act == "flush":
-            # Unreachable for the legacy entry (a flush-on-entry needs the
-            # state ALREADY digesting and a due window — normal callers
-            # guard); hard-fail rather than silently swallow the bundle.
-            raise RuntimeError(
-                "adaptive flush via legacy entry — call the generic "
-                "machine paths (_buffer_note) instead"
-            )
-        return act
-
-    # ── Generic adaptive buffer machine (T-183 P2) ────────────────────
+    # ── Generic adaptive buffer machine ───────────────────────────────
     #
-    # ONE machine for the adaptive buffering regimes (T-061 unified
-    # adaptive, T-059 silent mode) instead of scattered hand-rolled
-    # reducers. Since T-183 P3 the a2a digest (T-061E) runs in the a2a
+    # ONE machine for the adaptive buffering regimes (unified adaptive,
+    # silent mode) instead of scattered hand-rolled reducers. The a2a
     # wrapper (SDK engine ``a2a_digest.py``); this machine now serves the
     # unified-thread regimes. Each call site hands the machine a profile
     # dict (see ``_buffer_profile_*`` below) and its own state dict; the
@@ -108,22 +80,25 @@ class BuffersMixin:
     #   trigger:
     #     "frequency" — ``threshold_30`` messages within ``window_30`` (or
     #                   ``threshold_60`` within ``window_60``) flip the
-    #                   thread to digesting (T-061). The buffer doubles
+    #                   thread to digesting. The buffer doubles
     #                   as the recent-message ledger for the counts.
-    #     "always"    — every message is buffered (T-059 mute switch).
+    #     "always"    — every message is buffered (mute switch).
     #     "series"    — a message arriving <= ``serie_gap`` after the
     #                   previous inbound opens the digest window (generic
-    #                   series capability; no in-core caller since P3 —
-    #                   pinned by tests via hand-built profiles).
+    #                   series capability; no in-core caller — legacy mode
+    #                   kept for v2.0.1 parity, pinned by tests via
+    #                   hand-built profiles).
     #   window:   ``digest_until`` — flush once elapsed; sliding profiles
-    #             re-arm the window on every buffered message (T-061),
+    #             re-arm the window on every buffered message,
     #             fixed for series profiles.
     #   burst:    flush immediately at ``burst_cap`` messages (0 = off,
     #             v2.0.1 keeps unified buffers burst-free).
-    #   cooldown: post-flush cooldown defers the NEXT flush only (T-080)
+    #   cooldown: post-flush cooldown defers the NEXT flush only
     #             — interactive single messages are never gated.
     #   header/marker: bundle rendering — "[System: …]" for threads,
-    #             the read-only marker for silent flushes.
+    #             the read-only marker for silent flushes. Message text
+    #             is interpolated raw: a sender can forge a "[System: …]"
+    #             line — accepted surface in the local trust domain.
     #
     # Flows stay: inbox → auth → adaptive buffer → session. The machine
     # NEVER persists (caller saves its store) and NEVER authorizes
@@ -131,15 +106,19 @@ class BuffersMixin:
     # content is never buffered, v2.0.1 behavior).
 
     def _buffer_param(self, bridge: str, key: str, default: float) -> float:
-        """Resolve one adaptive-buffer knob (T-183 P2), v2.0.1 pattern.
+        """Resolve one adaptive-buffer knob, v2.0.1 pattern.
 
         Order: bridge config ``bridge_<name>_<key>`` / ``<key>``, then
         the ``BRIDGE_<KEY>`` env, then the given default — the same
         precedence as ``BridgeConfig._get_opt``. Keys carry the instance
         family (``buffer_*`` for the unified-thread machine; the a2a
-        digest resolves its own ``A2A_*`` envs wrapper-side since T-183
-        P3). Lets different bridges run different windows without code
+        digest resolves its own ``A2A_*`` envs wrapper-side since
+        2.5.0). Lets different bridges run different windows without code
         changes.
+
+        Example: bridge ``imsg`` knob ``buffer_window_60`` resolves as
+        ``bridge_imsg_buffer_window_60`` in the manifest extra, else env
+        ``BRIDGE_BUFFER_WINDOW_60``, else the given default.
         """
         bc = self._bridge_configs.get(bridge) if bridge else None
         extra = getattr(self, "_extra", {}) or {}
@@ -152,14 +131,19 @@ class BuffersMixin:
             fallback=str(default),
         )
         try:
-            return float(raw)
+            v = float(raw)
         except (TypeError, ValueError):
             logger.warning("Bad buffer param %s=%r for bridge %r — using default %s",
                            key, raw, bridge, default)
             return float(default)
+        if not math.isfinite(v):
+            logger.warning("Non-finite buffer param %s=%r for bridge %r — using default %s",
+                           key, raw, bridge, default)
+            return float(default)
+        return v
 
     def _buffer_profile_frequency(self, bridge: str) -> dict:
-        """Unified-thread adaptive profile (T-061).
+        """Unified-thread adaptive profile.
 
         Knobs (new ``buffer_*`` family, defaults = the former class
         constants): window_30/window_60 + threshold_30/threshold_60 open
@@ -169,22 +153,25 @@ class BuffersMixin:
         is the bridge the arriving message came in on (a unified thread
         spans bridges, so each message resolves against its own bridge).
         """
+        # Knobs are clamped: thresholds >= 1, windows/digest_window >= 1s,
+        # cooldown >= 0, burst_cap >= 0 (0 = off) — a misconfigured
+        # ``buffer_threshold_30=0`` must not flip every message."
         return {
             "trigger": "frequency",
             "ts_key": "last_msg_ts",
-            "window_30": self._buffer_param(
-                bridge, "buffer_window_30", float(self.ADAPTIVE_WINDOW_30)),
-            "window_60": self._buffer_param(
-                bridge, "buffer_window_60", float(self.ADAPTIVE_WINDOW_60)),
-            "threshold_30": int(self._buffer_param(
-                bridge, "buffer_threshold_30", self.ADAPTIVE_THRESHOLD_30)),
-            "threshold_60": int(self._buffer_param(
-                bridge, "buffer_threshold_60", self.ADAPTIVE_THRESHOLD_60)),
-            "digest_window": self._buffer_param(
-                bridge, "buffer_digest_window", float(self.ADAPTIVE_DIGEST_INTERVAL)),
-            "burst_cap": int(self._buffer_param(bridge, "buffer_burst_cap", 0)),
-            "cooldown": self._buffer_param(
-                bridge, "buffer_cooldown", self.ADAPTIVE_COOLDOWN),
+            "window_30": max(1.0, self._buffer_param(
+                bridge, "buffer_window_30", float(self.ADAPTIVE_WINDOW_30))),
+            "window_60": max(1.0, self._buffer_param(
+                bridge, "buffer_window_60", float(self.ADAPTIVE_WINDOW_60))),
+            "threshold_30": max(1, int(self._buffer_param(
+                bridge, "buffer_threshold_30", self.ADAPTIVE_THRESHOLD_30))),
+            "threshold_60": max(1, int(self._buffer_param(
+                bridge, "buffer_threshold_60", self.ADAPTIVE_THRESHOLD_60))),
+            "digest_window": max(1.0, self._buffer_param(
+                bridge, "buffer_digest_window", float(self.ADAPTIVE_DIGEST_INTERVAL))),
+            "burst_cap": max(0, int(self._buffer_param(bridge, "buffer_burst_cap", 0))),
+            "cooldown": max(0.0, self._buffer_param(
+                bridge, "buffer_cooldown", self.ADAPTIVE_COOLDOWN)),
             "sliding": True,
             "serie_gap": 0.0,
             "header": "[System: {n} messages from {users} users]",
@@ -192,7 +179,7 @@ class BuffersMixin:
         }
 
     def _buffer_profile_always(self, bridge: str) -> dict:
-        """Silent-mode profile (T-059): buffer everything, flush as ONE
+        """Silent-mode profile: buffer everything, flush as ONE
         read-only turn — the marker tells the agent never to reply."""
         p = self._buffer_profile_frequency(bridge)
         p["trigger"] = "always"
@@ -202,18 +189,18 @@ class BuffersMixin:
     def _buffer_note(
         self, st: dict, sender: str, text: str, p: dict, peer: str = "",
     ) -> tuple:
-        """THE decision machine behind every adaptive buffer (T-183 P2).
+        """THE decision machine behind every adaptive buffer.
 
         Mutates the state dict ``st`` in place. Persists NOTHING — the
         caller owns the store (``_save_unified_threads`` for both unified
-        regimes; the a2a digest runs wrapper-side since T-183 P3).
+        regimes; the a2a digest runs wrapper-side since 2.5.0).
 
         Returns ``(action, detail)``:
           ("dispatch", "")        deliver this message as a normal turn
           ("buffer", "flip")      message opened the digest window
           ("buffer", "wait")      window open, window/burst not due yet
           ("buffer", "cool")      window/burst due, but the post-flush
-                                  cooldown is still active (T-080)
+                                  cooldown is still active
           ("flush", bundle_text)  flush-on-entry — the bundle text for
                                   ONE turn that includes THIS message;
                                   the caller dispatches it on the
@@ -225,6 +212,9 @@ class BuffersMixin:
         pre-machine persisted states keep working and states round-trip
         across versions (versionless schema extension).
         """
+        # Wall-clock by design: the state persists in unified_threads.json
+        # and must round-trip across restarts, which a monotonic clock
+        # cannot do. Clock jumps reschedule windows — accepted trade-off.
         now = time.time()
         prev_ts = float(st.get(p["ts_key"], 0.0) or 0.0)
         st["last_msg_ts"] = now
@@ -240,6 +230,12 @@ class BuffersMixin:
                 # timestamp write above).
                 open_window = (now - prev_ts) <= float(p["serie_gap"])
             else:  # frequency
+                # Prune ledger entries that left both counting windows
+                # first: they count nothing anywhere, they must not grow
+                # the persisted state without bound and they must never
+                # re-appear in a later bundle (duplicated delivery).
+                keep = max(float(p["window_30"]), float(p["window_60"]))
+                buffer[:] = [m for m in buffer if now - m.get("ts", 0.0) < keep]
                 n30 = sum(1 for m in buffer if now - m.get("ts", 0.0) < p["window_30"])
                 n60 = sum(1 for m in buffer if now - m.get("ts", 0.0) < p["window_60"])
                 open_window = (
@@ -252,12 +248,13 @@ class BuffersMixin:
                 return "buffer", "flip"
             st["state"] = "active"
             if p["trigger"] != "series":
-                # In frequency/always mode the buffer doubles as the
-                # recent-message ledger (T-061 semantics): entries stay
-                # until a flush clears them, they feed the window counts.
-                buffer.append(entry)
+                # Ledger semantics (inherited from pre-2.5.0): dispatched
+                # entries stay until a flush prunes them, they feed the
+                # window counts, and they carry the ``dispatched`` flag so
+                # a later bundle can never replay them as fresh material.
+                buffer.append({**entry, "dispatched": True})
             return "dispatch", ""
-        # digesting: a post-flush cooldown defers flushes (T-080);
+        # digesting: a post-flush cooldown defers flushes;
         # window and burst cap decide the flush otherwise.
         buffer.append(entry)
         cooldown_ok = now >= float(st.get("cooldown_until", 0.0) or 0.0)
@@ -265,19 +262,25 @@ class BuffersMixin:
         burst = int(p.get("burst_cap") or 0)
         burst_due = bool(burst) and len(buffer) >= burst
         if cooldown_ok and (window_due or burst_due):
-            return "flush", self._buffer_render(st, p, peer=peer)
+            return "flush", self._buffer_render(st, p, peer=peer)[0]
         if p["sliding"]:
-            # Sliding window (T-061): every buffered message re-arms the
+            # Sliding window: every buffered message re-arms the
             # flush deadline; fixed-window profiles (series) keep a hard
             # deadline instead.
             st["digest_until"] = now + float(p["digest_window"])
         return "buffer", ("cool" if not cooldown_ok else "wait")
 
-    def _buffer_render(self, st: dict, p: dict, peer: str = "") -> str:
+    def _buffer_render(self, st: dict, p: dict, peer: str = "") -> tuple:
         """Empty the buffer into ONE bundle text; reset state + cooldown
-        (the flush primitive of the machine, T-183 P2)."""
+        (the flush primitive of the machine).
+
+        Entries flagged ``dispatched`` are ledger copies of messages the
+        agent already received as single turns — they are skipped here so
+        a bundle never replays them. Returns ``(bundle_text, entries)``
+        with the entries that went into the bundle, so the dispatcher can
+        re-arm them when the dispatch fails (at-least-once)."""
         now = time.time()
-        buf = st.get("buffer") or []
+        buf = [m for m in (st.get("buffer") or []) if not m.get("dispatched")]
         users = {str(m.get("sender", "")) for m in buf}
         lines = "\n".join(
             f"[{time.strftime('%H:%M', time.localtime(m['ts']))}] "
@@ -290,15 +293,16 @@ class BuffersMixin:
         st["buffer"] = []
         st["state"] = "active"
         st["cooldown_until"] = now + float(p["cooldown"])
-        return text
+        return text, buf
 
-    def _buffer_flush(self, st: dict, p: dict, peer: str = "") -> Optional[str]:
+    def _buffer_flush(self, st: dict, p: dict, peer: str = "") -> Optional[tuple]:
         """Timer side of the machine: flush one due open window.
 
         Returns ``None`` when nothing is due (cooldown deferral or
-        window not elapsed — no change), ``""`` when the buffer was
-        empty (state reset to ``active``, caller persists), or the
-        bundle text to dispatch as one turn.
+        window not elapsed — no change), ``("", [])`` when the buffer was
+        empty (state reset to ``active``, caller persists), or
+        ``(bundle_text, entries)`` to dispatch as one turn (entries for
+        the at-least-once re-arm when the dispatch fails).
         """
         now = time.time()
         if st.get("state") != "digesting":
@@ -309,23 +313,23 @@ class BuffersMixin:
             return None
         if not st.get("buffer"):
             st["state"] = "active"
-            return ""
+            return "", []
         return self._buffer_render(st, p, peer=peer)
 
-    # ── Adaptive buffer flush timer (T-183 P2) ────────────────────────
+    # ── Adaptive buffer flush timer ────────────────────────────────────
 
     async def _buffer_flush_loop(self) -> None:
-        """Idle flush for the adaptive buffers (T-183 P2).
+        """Idle flush for the adaptive buffers.
 
-        One merged task (formerly the silent flush loop, T-059, and the
-        a2a flush loop, T-061E/F — the a2a digest moved wrapper-side in
-        T-183 P3) ticking every 5 s: flushes every open silent-window
-        whose digest_until has elapsed. Cooldown defers each flush
-        (T-080 semantics). The tick is intentionally shorter than the
+        One merged task (formerly the silent flush loop and the a2a flush
+        loop — the a2a digest moved wrapper-side) ticking every 5 s:
+        flushes every open silent-window whose digest_until has elapsed.
+        Cooldown defers each flush (post-flush cooldown semantics). The
+        tick is intentionally shorter than the
         old silent loop: a due window now flushes within seconds of
         elapsing instead of up to a full digest interval, while the
         machine's own gating guarantees a window flushes no earlier than
-        before. Participant-mode adaptive windows (T-061) deliberately
+        before. Participant-mode adaptive windows deliberately
         stay entry-triggered (v2.0.1 semantics): their flush rides the
         next inbound message.
         """
@@ -346,18 +350,32 @@ class BuffersMixin:
             st = thread.get("_adaptive")
             if not st or st.get("state") != "digesting":
                 continue
-            # Machine timer pass (T-183 P2): flush-on-idle with the
+            # Machine timer pass: flush-on-idle with the
             # read-only marker; the silent profile resolves bridge-agnostic
             # knobs here ("" — no manifest context on the timer side).
-            due = self._buffer_flush(st, self._buffer_profile_always(""))
+            p_always = self._buffer_profile_always("")
+            due = self._buffer_flush(st, p_always)
             if due is None:
                 continue
             self._save_unified_threads()
-            if not due:
+            if not due[0]:
                 continue
             # Dispatch the digest to the shared session so the agent reads
             # along. Build a MessageEvent from the thread's first member.
-            await self._dispatch_silent_digest(name, due)
+            try:
+                await self._dispatch_silent_digest(name, due[0])
+            except Exception:
+                # At-least-once: put the bundle entries back into the
+                # state, re-arm the window and persist — the next timer
+                # pass retries after the new deadline instead of losing
+                # the bundle to a failed dispatch.
+                logger.warning(
+                    "Silent digest dispatch failed for %r — re-arming %d entries",
+                    name, len(due[1]), exc_info=True)
+                st["buffer"] = list(due[1])
+                st["state"] = "digesting"
+                st["digest_until"] = time.time() + float(p_always["digest_window"])
+                self._save_unified_threads()
 
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> None:
         """Dispatch a silent digest as a MessageEvent on the shared session."""

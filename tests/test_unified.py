@@ -966,7 +966,8 @@ def test_adaptive_state_transitions(tmp_path):
     a._load_unified_threads()
     a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
     # idle → active on first message
-    a._adaptive_note_message("projekt", "ronny", "hi")
+    act, _ = a._buffer_note(a._adaptive_state("projekt"), "ronny", "hi", a._buffer_profile_frequency(""))
+    assert act == "dispatch"
     assert a._unified_threads["projekt"].get("_adaptive", {}).get("state") == "active"
 
 
@@ -979,7 +980,7 @@ def test_adaptive_buffers_in_digest_mode(tmp_path):
     a.handle_message = AsyncMock()
     # 5 fast messages → digesting
     for i in range(5):
-        a._adaptive_note_message("projekt", "ronny", f"msg {i}")
+        a._buffer_note(a._adaptive_state("projekt"), "ronny", f"msg {i}", a._buffer_profile_frequency(""))
     assert a._unified_threads["projekt"]["_adaptive"]["state"] == "digesting"
     # next message is buffered, not dispatched
     async def run():
@@ -999,7 +1000,7 @@ def test_adaptive_flush_dispatches_bundle(tmp_path):
     a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
     for i in range(5):
-        a._adaptive_note_message("projekt", "ronny", f"msg {i}")
+        a._buffer_note(a._adaptive_state("projekt"), "ronny", f"msg {i}", a._buffer_profile_frequency(""))
     # set digest_until into the past → flush is due
     a._unified_threads["projekt"]["_adaptive"]["digest_until"] = time.time() - 1
     async def run():

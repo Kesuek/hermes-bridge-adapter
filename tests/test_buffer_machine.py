@@ -352,8 +352,8 @@ def test_series_trigger_generic_profile(tmp_path):
     assert act == "buffer"
     st["digest_until"] = time.time() - 1  # window elapsed → due
     out = a._buffer_flush(st, series, peer="P1")
-    assert out is not None and out.startswith("[Series: 2 messages from P1]")
-    assert "m2" in out and "m3" in out
+    assert out is not None and out[0].startswith("[Series: 2 messages from P1]")
+    assert "m2" in out[0] and "m3" in out[0]
     assert st["state"] == "active" and st["buffer"] == []
 
 
@@ -486,7 +486,7 @@ def test_machine_writes_both_timestamp_keys(tmp_path):
     new states load under (pre-P3) old code."""
     a = _make_adapter(tmp_path)
     now = time.time()
-    a._adaptive_note_message("t1", "ronny", "hi")
+    a._buffer_note(a._adaptive_state("t1"), "ronny", "hi", a._buffer_profile_frequency(""))
     st1 = a._adaptive_state("t1")
     assert st1["last_msg_ts"] >= now - 5
     assert st1["last_inbound_ts"] >= now - 5  # mirrored for round-trips
@@ -514,3 +514,90 @@ def test_flush_timer_sweeps_silent_windows(tmp_path):
     a.handle_message.assert_awaited_once()
     texts = [c.args[0].text for c in a.handle_message.await_args_list]
     assert any(SILENT_MARKER in t for t in texts)
+
+# ── Review 2026-12-10 fixes ──────────────────────────────────────────
+
+
+def test_ledger_prune_and_bundle_excludes_dispatched(tmp_path):
+    """Ledger hygiene: dispatched entries (pre-2.5.0 semantics) must not
+    grow the state unbounded and must never re-appear in a bundle."""
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    p = a._buffer_profile_frequency("")
+    now = time.time()
+    # 100 already-dispatched ledger entries, one per 5 minutes going back
+    for i in range(100):
+        st["buffer"].append(
+            {"ts": now - (i + 1) * 300.0, "sender": "ronny",
+             "text": f"old {i}", "dispatched": True})
+    st["state"] = "active"
+    st["last_msg_ts"] = now - 300.0
+    st["last_inbound_ts"] = now - 300.0
+    for i in range(4):
+        a._buffer_note(st, "ronny", f"new {i}", p)
+    # the 100 old entries are pruned (>= max(window_30, window_60) old);
+    # new 0/1 stay as dispatched ledger, new 2/3 are digest material
+    assert st["state"] == "digesting"
+    assert len(st["buffer"]) == 4
+    st["digest_until"] = time.time() - 1.0
+    st["cooldown_until"] = 0.0
+    text, entries = a._buffer_flush(st, p)
+    # new 0/1/2 were dispatched individually (threshold_30=3 counts before
+    # the append) — only the flip message plus digesting entries bundle
+    assert len(entries) == 1
+    assert [m["text"] for m in entries] == ["new 3"]
+    assert "[System: 1 messages from 1 users]" in text
+    assert "old " not in text and all("new 0" not in m["text"] for m in entries)
+    assert st["buffer"] == []
+
+
+def _mk_silent_thread(a, name):
+    """Persisted silent thread mid-digest, as it would survive a restart."""
+    now = time.time()
+    st = {
+        "state": "digesting",
+        "buffer": [
+            {"ts": now - 120.0, "sender": "ronny", "text": "restart me 1"},
+            {"ts": now - 60.0, "sender": "ronny", "text": "restart me 2"},
+        ],
+        "digest_until": now - 30.0,  # already elapsed pre-restart
+        "cooldown_until": 0.0,
+        "last_msg_ts": now - 120.0,
+        "last_inbound_ts": now - 120.0,
+    }
+    a._unified_threads[name] = {
+        "created_by": "ronny", "mode": "silent",
+        "members": {"imsg:u1": {"bridge": "imsg", "user_id": "ronny",
+                                "user_name": "ronny"}},
+        "_adaptive": st,
+    }
+    return st
+
+
+def test_timer_flushes_persisted_due_window_after_restart(tmp_path):
+    """Restart case: an already-elapsed digest window flushes on the
+    next timer pass without any new inbound message."""
+    a = _make_adapter(tmp_path)
+    st = _mk_silent_thread(a, "t1")
+    a.handle_message = AsyncMock()
+    asyncio.run(a._flush_due_silent_digests())
+    assert a.handle_message.await_count == 1
+    ev = a.handle_message.await_args.args[0]
+    assert "restart me 1" in ev.text and "restart me 2" in ev.text
+    assert "Silent digest" in ev.text
+    after = a._unified_threads["t1"]["_adaptive"]
+    assert after["state"] == "active" and after["buffer"] == []
+
+
+def test_dispatch_failure_re_arms_bundle(tmp_path):
+    """At-least-once: a failed digest dispatch puts the bundle entries
+    back into the state and re-arms the window — nothing is lost."""
+    a = _make_adapter(tmp_path)
+    st = _mk_silent_thread(a, "t1")
+    a.handle_message = AsyncMock(side_effect=RuntimeError("session down"))
+    asyncio.run(a._flush_due_silent_digests())
+    after = a._unified_threads["t1"]["_adaptive"]
+    assert after["state"] == "digesting"
+    assert [m["text"] for m in after["buffer"]] == ["restart me 1", "restart me 2"]
+    assert after["digest_until"] > time.time()
+    assert a.handle_message.await_count == 1
