@@ -9,9 +9,11 @@ module-level ``scan_registry``. Pure mixin — all state stays in
 
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -293,8 +295,31 @@ class IngressMixin:
                 if key in self._seen_files:
                     continue
 
+                # S-F4: the T-072 is_symlink() check above races this read
+                # (TOCTOU): a wrapper with inbox write access can swap a
+                # symlink into the path between the check and the open, and
+                # ``read_text`` would follow it. Open with O_NOFOLLOW instead
+                # — the open itself refuses a symlinked final component
+                # (ELOOP), so nothing swapped in after the check can be
+                # read through.
                 try:
-                    data = json.loads(filepath.read_text("utf-8"))
+                    try:
+                        fd = os.open(filepath, os.O_RDONLY | os.O_NOFOLLOW)
+                    except OSError as e:
+                        if e.errno == errno.ELOOP:
+                            logger.warning(
+                                "Rejecting symlink in inbox (T-072, race): %s",
+                                filepath,
+                            )
+                            self._seen_files.add(key)
+                            continue
+                        # Any other OSError (e.g. the file vanished between
+                        # the scan and the open) goes through the T-097
+                        # retry/quarantine path below, like before.
+                        raise
+                    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                        raw = fh.read()
+                    data = json.loads(raw)
                 except (json.JSONDecodeError, OSError) as e:
                     # T-097: do NOT mark seen — the file may be a torn read
                     # of a concurrent atomic write (T-094/T-096) or recover

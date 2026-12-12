@@ -394,6 +394,43 @@ def test_symlink_in_inbox_rejected(tmp_path):
     assert target.exists(), "target of the symlink must not be deleted"
 
 
+def test_symlink_race_after_check_is_not_followed(tmp_path, monkeypatch):
+    """S-F4: the T-072 is_symlink() check races the read (TOCTOU). A wrapper
+    with inbox write access can swap a symlink into the path between the
+    check and the open; the O_NOFOLLOW inbox open must refuse the swap-in
+    instead of following the link. ``is_symlink`` is patched to False to
+    emulate exactly that race window — the check ran before the swap, the
+    open runs after it.
+    """
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\ntarget_format: [chat_id]\n",
+                                   encoding="utf-8")
+    a._reconcile_registry_sync()
+    a._extra["allow_all"] = "true"
+    a.handle_message = AsyncMock()
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "evil.json"
+    target.write_text('{"sender": "x", "text": "hi", "chat": {"id": "c1"}}',
+                      encoding="utf-8")
+    f = inbox / "msg.json"
+    f.symlink_to(target)
+
+    # Emulate the race: the symlink check passes (the link was swapped in
+    # after it) — the open must fail closed, not follow the link.
+    monkeypatch.setattr(Path, "is_symlink", lambda self: False)
+
+    asyncio.run(a._poll_all())
+    a.handle_message.assert_not_awaited()
+    # Rejected + marked seen (same semantics as the T-072 reject): no
+    # infinite retry, and the link is not followed or unlinked.
+    assert str(f.absolute()) in a._seen_files
+    assert target.exists(), "target of the symlink must not be deleted"
+
+
 def test_manifest_path_traversal_rejected(tmp_path):
     """T-072b: a manifest with a ``service`` field that contains path
     traversal must be rejected at registry reconcile — the evil bridge must
