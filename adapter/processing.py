@@ -126,11 +126,11 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         )
 
         # Internal state
-        self._poll_task: Optional[asyncio.Task] = None
-        self._cleanup_task: Optional[asyncio.Task] = None
-        self._status_task: Optional[asyncio.Task] = None
-        self._registry_task: Optional[asyncio.Task] = None
-        self._buffer_flush_task: Optional[asyncio.Task] = None
+        self._poll_task: asyncio.Task | None = None
+        self._cleanup_task: asyncio.Task | None = None
+        self._status_task: asyncio.Task | None = None
+        self._registry_task: asyncio.Task | None = None
+        self._buffer_flush_task: asyncio.Task | None = None
         self._running = False
         self._seen_files: set[str] = set()
         self._parse_failures: dict[str, int] = {}  # T-098 quarantine counter
@@ -296,7 +296,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
 
     async def _process_incoming(
         self, bridge: str, data: dict, filepath: Path
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Parse an inbox JSON file and dispatch as MessageEvent or reaction.
 
         Returns the deliver receipt (T-274 P5) for message paths —
@@ -452,7 +452,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
 
     def _pi_missing_sender(
         self, bridge: str, data: dict, filepath: Path
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Terminal when the row carries no ``sender`` (unlink + receipt)."""
         sender = data.get("sender", "")
         if not sender:
@@ -597,7 +597,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
 
     def _pi_resolve_unified_target(
         self, bridge: str, sender: str, chat_id: str
-    ) -> Optional[str]:
+    ) -> str | None:
         """Unified-thread name for ``{bridge}:{chat_id}`` (pause/switch-aware)."""
         unified_name = self._find_unified_for_member(bridge, chat_id)
         # T-068: if the user exited (paused) this thread, do NOT route the
@@ -971,7 +971,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
     def _pi_group_mention_gate(
         self, bridge: str, data: dict, filepath: Path, text: str,
         chat_type: str,
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Terminal receipt when non-direct and not mentioned."""
         # Mention gating for group chats
         if chat_type != "direct" and not self._is_mentioned(text, bridge):
@@ -1005,7 +1005,7 @@ def validate_config(config) -> bool:
     return bool(extra.get("bridge_dir") or os.getenv("BRIDGE_DIR"))
 
 
-def _resolve_bridge_dir(pconfig) -> Optional[Path]:
+def _resolve_bridge_dir(pconfig) -> Path | None:
     """Resolve the bridge directory from a PlatformConfig or env."""
     extra = getattr(pconfig, "extra", {}) or {}
     bridge_dir = extra.get("bridge_dir") or os.getenv("BRIDGE_DIR", "").strip()
@@ -1091,7 +1091,7 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
             "message_id": outbox["id"]}
 
 
-def env_enablement_fn() -> Optional[dict]:
+def env_enablement_fn() -> dict | None:
     """Seed PlatformConfig.extra from env vars before adapter construction."""
     bridge_dir = os.getenv("BRIDGE_DIR", "").strip()
     if not bridge_dir:

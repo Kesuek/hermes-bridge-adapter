@@ -14,7 +14,6 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 try:
     import hermes_yaml as yaml_mod
 except ImportError:  # Hermes releases before hermes_yaml shipped
@@ -125,10 +124,10 @@ class BridgeManifest:
         name: str,
         service: str = "",
         host: str = "",
-        target_format: Optional[list] = None,
-        capabilities: Optional[list] = None,
-        inbound_rules: Optional[dict] = None,
-        agent_instructions: Optional[list] = None,
+        target_format: list | None = None,
+        capabilities: list | None = None,
+        inbound_rules: dict | None = None,
+        agent_instructions: list | None = None,
     ):
         self.name = name
         self.service = service or name

@@ -11,7 +11,6 @@ import asyncio
 import logging
 import math
 import time
-from typing import Optional
 from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -295,7 +294,7 @@ class BuffersMixin:
         st["cooldown_until"] = now + float(p["cooldown"])
         return text, buf
 
-    def _buffer_flush(self, st: dict, p: dict, peer: str = "") -> Optional[tuple]:
+    def _buffer_flush(self, st: dict, p: dict, peer: str = "") -> tuple | None:
         """Timer side of the machine: flush one due open window.
 
         Returns ``None`` when nothing is due (cooldown deferral or

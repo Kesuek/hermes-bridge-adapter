@@ -17,7 +17,6 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Optional
 from .config import (
     BridgeConfig,
     BridgeManifest,
@@ -360,7 +359,7 @@ class IngressMixin:
 
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str
-    ) -> tuple[Optional[str], str]:
+    ) -> tuple[str | None, str]:
         """Apply the manifest's ``inbound_rules`` (T-183). Drop-only.
 
         Returns ``(drop_reason, effective_text)``: a reason string when the
