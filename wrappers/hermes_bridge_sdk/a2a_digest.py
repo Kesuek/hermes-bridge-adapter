@@ -165,6 +165,7 @@ class A2aDigest:
         self._bridge_dir = Path(bridge_dir) if bridge_dir else None
         self._states: Optional[dict] = None
         self._bundled_ids: Optional[list] = None  # disposition ring (lazy)
+        self._stale_resets: set = set()  # peers whose reset failed to persist
         self._state_path: Optional[Path] = None
         if self._bridge_dir is not None:
             self._state_path = self._state_file()
@@ -292,6 +293,7 @@ class A2aDigest:
                 self._state_path,
                 json.dumps(payload, ensure_ascii=False, indent=2),
             )
+            self._stale_resets.clear()  # disk == memory for every peer
             return True
         except OSError as e:
             logger.warning("a2a digest: state save failed: %s", e)
@@ -335,7 +337,16 @@ class A2aDigest:
         """
         # Crash-safety first: fold any still-ledgered emission into the
         # state so fresh requests never join a stale reloaded buffer.
-        self._reconcile_emissions()
+        blocked = self._reconcile_emissions()
+        if peer in blocked and peer:
+            # an unresolved emission record holds this peer's stale window —
+            # fresh requests go out standalone and never coalesce into it;
+            # stamp the idempotency ring so retries stay collapsed
+            self._remember(msg_id, self._recent())
+            if not self._save():
+                logger.warning(
+                    "a2a digest: state save failed while peer %r blocked — best effort", peer)
+            return "dispatch"
         # Strict mode: peers outside the optional allowlist are never
         # coalesced — their messages pass through one-by-one and the core
         # gate decides per file ("unauthorized is never buffered", v2.0.1).
@@ -399,7 +410,10 @@ class A2aDigest:
                 burst = self.burst_cap
                 if (burst and len(buffer) >= burst
                         and now >= float(st.get("cooldown_until", 0.0) or 0.0)):
-                    self._flush_peer(peer, st, now, len(buffer))
+                    if self._flush_peer(peer, st, now, len(buffer)) is None:
+                        # publish blocked (ledger write failed) — nothing
+                        # went out; the entry reports as still buffered
+                        return "buffer"
                     return "flush"
                 return "buffer"
             st["state"] = "active"
@@ -496,7 +510,8 @@ class A2aDigest:
         st["buffer"] = []
         st["state"] = "active"
         st["cooldown_until"] = now + self.cooldown
-        self._save()
+        if not self._save():
+            self._stale_resets.add(peer)  # disk still holds the emitted buffer
         return text
 
     def _write_bundle_file(
@@ -606,8 +621,14 @@ class A2aDigest:
 
     def _record_emission(self, peer: str, entries: list, bundle_id: str, chat_type: str) -> None:
         """Persist a record BEFORE the bundle file exists: a crash later
-        leaves a recoverable trace (deterministic re-write on reconcile)."""
+        leaves a recoverable trace (deterministic re-write on reconcile).
+        The cap is a backstop, not a trim of unresolved records — with the
+        ledger full, publishing stops (OSError → flush abort) until
+        reconciliation frees space; entries would otherwise be lost by the
+        oldest-first trim while still unaccounted."""
         records = self._read_emissions()
+        if len(records) >= EMISSIONS_LIMIT:
+            raise OSError("emissions ledger full — unresolved records would be trimmed")
         records.append({
             "peer": peer, "bundle_id": bundle_id, "chat_type": chat_type,
             "ts": time.time(), "entries": [dict(e) for e in entries],
@@ -627,10 +648,11 @@ class A2aDigest:
             return
         records = self._read_emissions()
         if not records:
-            return
+            return set()
         states = self._all_states()
         remaining: list = []
         changed = False
+        trimmed: list = []
         for rec in sorted(records, key=lambda r: float(r.get("ts") or 0.0)):
             peer = str(rec.get("peer") or "")
             entries = [e for e in (rec.get("entries") or []) if isinstance(e, dict)]
@@ -656,17 +678,22 @@ class A2aDigest:
             # fails, their content already went out in this bundle)
             self._remember_bundled(entries)
             del buffer[:len(entries)]
+            trimmed.append((peer, list(entries)))
             changed = True
             logger.info(
                 "a2a digest: reconciled emitted bundle %s for peer %s (%d entries)",
                 rec.get("bundle_id"), peer, len(entries))
-        # Retire ONLY after the reconciled state persisted: a crash or a
-        # failed save in between would leave the old buffer on disk without
-        # its recovery records (redelivery window). Obsolete-only rounds
-        # retire with the same guarantee.
+        # Retire only after the reconciled state persisted — and roll back
+        # the RAM trims when the persist fails so a second pass re-matches
+        # the records instead of retiring them (RAM == disk discipline).
         saved_ok = True
         if changed:
             saved_ok = self._save()
+            if not saved_ok:
+                for peer, entries in trimmed:
+                    st = states.get(peer)
+                    if isinstance(st, dict):
+                        st.setdefault("buffer", [])[:0] = list(entries)
         if saved_ok:
             try:
                 self._write_emissions(remaining)
@@ -675,9 +702,12 @@ class A2aDigest:
                     "a2a digest: ledger rewrite failed (%s) — stale records "
                     "stay on disk and reconcile again", e)
         else:
+            # nothing retires: every record (and only these) blocks its peer
+            remaining = list(records)
             logger.warning(
                 "a2a digest: reconciled persist failed — ledger records kept "
                 "for recovery")
+        return {str(r.get("peer") or "") for r in remaining if r.get("peer")}
 
     # ── timer side ────────────────────────────────────────────────────
 
@@ -686,12 +716,12 @@ class A2aDigest:
         Returns ``{peer: bundle_text}`` for the bundles written this pass."""
         written: dict = {}
         now = time.time()
-        self._reconcile_emissions()
+        blocked = self._reconcile_emissions()
         states = self._all_states()
         for peer, st in list(states.items()):
             if peer.startswith("_") or not isinstance(st, dict):
                 continue
-            if st.get("state") != "digesting":
+            if peer in blocked or st.get("state") != "digesting":
                 continue
             if now < float(st.get("cooldown_until", 0.0) or 0.0):
                 continue

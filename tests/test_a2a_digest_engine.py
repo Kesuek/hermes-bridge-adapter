@@ -851,3 +851,106 @@ def test_adopted_peers_with_foreign_bridge_attr_are_skipped(tmp_path):
     d = A2aDigest(_bridge(tmp_path), bridge="a2a")
     data = d._load()
     assert list(data.keys()) == ["P1"]  # PX belongs to relay2 — skipped
+
+
+# ── round 6: abort verdict, peer block, cap backstop, reset order ─────
+
+
+def test_open_window_burst_after_ledger_failure_reports_buffer(tmp_path, monkeypatch):
+    """Cap-1 burst on a freshly opened window with a failed ledger write:
+    verdict `buffer`, no bundle file, entry still queued — the abort path
+    must not phantom-report `flush` (wrapper would ack into nothing)."""
+    monkeypatch.setenv("A2A_BURST_CAP", "1")
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.note("P1", "P1", "m1", msg_id="r1") == "dispatch"
+
+    def _no_disk(records):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(d, "_write_emissions", _no_disk)
+    verd = d.note("P1", "P1", "m2", msg_id="r2")
+    assert verd == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert [e["text"] for e in d.state("P1")["buffer"]] == ["m2"]
+
+
+def test_reconcile_save_failure_rolls_back_ram_and_keeps_ledger(tmp_path, monkeypatch):
+    """Reconcile trimmed the RAM buffer but the persist failed: the trim
+    must roll back (RAM == disk again) and the ledger records must stay —
+    a second pass may otherwise retire records whose entries still sit in
+    the on-disk buffer (round-4 gap)."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    rec = {"peer": "P1", "bundle_id": "bdg7", "chat_type": "direct",
+           "ts": 1700000002.0, "entries": entries}
+    d._state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(d._emissions_path(), json.dumps([rec], ensure_ascii=False))
+    monkeypatch.setattr(d, "_save", lambda: False)  # reconciled persist fails
+    d._reconcile_emissions()
+    # RAM rolled back: the entries are back exactly as on disk
+    assert [e["id"] for e in d.state("P1")["buffer"]] == ["r2", "r3"]
+    # ledger NOT retired while the persist failed
+    ledger = json.loads(d._emissions_path().read_text("utf-8"))
+    records = ledger.get("records", ledger) if isinstance(ledger, dict) else ledger
+    assert [r.get("bundle_id") for r in records] == ["bdg7"]
+
+
+def test_unresolved_record_blocks_peer_buffering(tmp_path, monkeypatch):
+    """While a peer carries an unresolved emission record, its fresh
+    requests dispatch standalone and never join the stale window — no
+    old+new mixing under a second bundle id."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    rec = {"peer": "P1", "bundle_id": "x1", "chat_type": "direct",
+           "ts": 1700000001.0, "entries": entries}
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    d._state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(d._emissions_path(), json.dumps([rec], ensure_ascii=False))
+
+    def _fail_bundle(self_peer, text, n, **kw):
+        raise OSError("target down")
+
+    monkeypatch.setattr(d, "_write_bundle_file", _fail_bundle)
+    d.flush_due()                     # reconcile cannot resolve P1
+    assert _inbox_files(tmp_path / "bridge") == []
+    verd = d.note("P1", "P1", "m4", msg_id="r4")
+    assert verd == "dispatch"         # standalone, never coalesced
+    assert [e["id"] for e in d.state("P1")["buffer"]] == ["r2"]
+
+
+def test_ledger_cap_stops_publishing_instead_of_trimming(tmp_path, monkeypatch):
+    """The ledger cap is a backstop, not a trim of unresolved records: with
+    the cap reached, publishing stops until reconciliation frees space."""
+    import hermes_bridge_sdk.a2a_digest as m
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    rec = {"peer": "P1", "bundle_id": "x1", "chat_type": "direct",
+           "ts": 1700000001.0, "entries": entries}
+    # P1 carries a digesting state matching the record → the record stays
+    # unresolved while its re-write fails (it occupies the ledger cap)
+    _state_snapshot(tmp_path, entries=entries)
+    (tmp_path / "bridge" / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "bridge" / "state" / "a2a_digest_emissions.json").write_text(
+        json.dumps({"records": [rec]}, ensure_ascii=False), encoding="utf-8")
+
+    def _fail_for_foreign(self_peer, text, n, **kw):
+        if self_peer == "P1":
+            raise OSError("target down")
+        return "ok"
+
+    # P2 opens a window and bursts at the cap — publish must be blocked
+    # while the P1 record is unresolved (records == cap).
+    monkeypatch.setattr(m, "EMISSIONS_LIMIT", 1)
+    monkeypatch.setenv("A2A_BURST_CAP", "1")  # the a2 note bursts at once
+    d = A2aDigest(_bridge(tmp_path))
+    monkeypatch.setattr(d, "_write_bundle_file", _fail_for_foreign)
+    d.note("P2", "P2", "a1", msg_id="p1")  # P1 reconcile fails → ledger stays full
+    verd = d.note("P2", "P2", "a2", msg_id="p2")
+    assert verd == "buffer"           # cap backstop: publish stopped …
+    assert _inbox_files(tmp_path / "bridge") == []
+    # … and the queued entry is intact (a1 went standalone by design — a
+    # fresh peer has no series history, a2 opens the burst window)
+    assert [e["text"] for e in d.state("P2")["buffer"]] == ["a2"]

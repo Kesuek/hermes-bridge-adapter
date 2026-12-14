@@ -556,6 +556,10 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # Alias: /u <sub> is shorthand for /unified <sub> (T-067).
         stripped = text.strip()
         if stripped.startswith("/unified") or stripped.startswith("/u "):
+            # the handler parses from ``data["text"]`` — feed it the
+            # marker-stripped effective text, not the raw row copy
+            data = dict(data)
+            data["text"] = stripped
             if stripped.startswith("/u "):
                 # normalize /u c Team1 → /unified create Team1
                 # (subcommand aliases: c→create, j→join, l→leave, x→exit,

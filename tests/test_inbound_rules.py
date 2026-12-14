@@ -233,3 +233,19 @@ def test_marker_payload_from_others_still_flows(tmp_path):
               "chat": {"id": "peer", "type": "direct"}})
     assert r["delivered_to_agent"] is True
     assert a.handle_message.await_args.args[0].text.splitlines()[0] == "real text"
+
+
+def test_marker_stripped_text_drives_command_parse(tmp_path):
+    """An /unified command riding a marker-stripped payload must be parsed
+    from the EFFECTIVE text (the handler reads data["text"]) — the raw
+    marker prefix made the subcommand unparseable (unknown-command)."""
+    a = _adapter(tmp_path, rules={"echo_marker": "[a2a-service echo]"})
+    data = {"sender": "peer", "text": "[a2a-service echo] /unified create TeamA",
+            "chat": {"id": "peer", "type": "direct"}}
+    receipt, text = a._pi_apply_inbound_rules_gate(
+        "a2a", data, tmp_path / "f.json", data["text"])
+    assert receipt is None
+    a._extra["allow_all"] = "true"
+    import asyncio
+    asyncio.run(a._pi_unified_command_gate("a2a", data, tmp_path / "f.json", text))
+    assert "TeamA" in a._unified_threads
