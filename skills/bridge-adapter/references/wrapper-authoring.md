@@ -1,23 +1,25 @@
-# Eigenen Bridge-Wrapper schreiben (Kondensat)
+# Write your own bridge wrapper (condensed)
 
-Volltext mit erweiterten Beispielen: `~/projects/hermes-bridge-adapter/WRAPPER_GUIDE.md` (Repo-Wahrheit; bei Abweichung gewinnt das Repo).
+Full text with extended examples: `~/projects/hermes-bridge-adapter/WRAPPER_GUIDE.md` (repo truth; on mismatch the repo wins).
 
-## Architektur in drei Sätzen
+## Architecture in three sentences
 
-Ein Wrapper ist ein eigenes Skript/Service, das eine Plattform (iMessage, Talk, Mail, Matrix, …) pollt und als JSON-Zeilen über das Bridge-Dir mit dem Adapter redet: **inbound** → `inbox/<bridge>/<id>.json` (Selbst-Registrierung per `registry/<name>.yaml`), **outbound** → konsumiert `outbox/<bridge>/*.json` und delivered über die Plattform-API. Die SDK (`wrappers/hermes_bridge_sdk/`) nimmt Datei-Contract, Heartbeat, Last-Seen-Dedup, Atomic-Write und Outbox-Drain ab — der Wrapper implementiert nur Plattform-Logik.
+A wrapper is a standalone script/service that polls a platform (iMessage, Talk, Mail, Matrix, …) and talks JSON rows with the adapter over the bridge dir: **inbound** → it writes `inbox/<bridge>/<id>.json` (self-registration via `registry/<name>.yaml`); **outbound** → it consumes `outbox/<bridge>/*.json` and delivers via the platform API. The SDK (`wrappers/hermes_bridge_sdk/`) takes care of the file contract, heartbeat, last-seen dedup, atomic writes and the outbox drain — the wrapper implements only platform logic.
 
-## Die vier Hooks (SDK `BridgeRunner`)
+## The four hooks (SDK `BridgeRunner`)
 
-| Hook | Signatur | Zweck |
+| Hook | Signature | Purpose |
 |---|---|---|
-| `send` | `(target, text, attachments, …kw) -> None` | Outbox-Nachricht über die Plattform-API zustellen |
-| `build_inbox_msg` | platform-Ereignis → inbox-dict | Felder aufs Adapter-Schema mappen |
-| `is_own` | event → bool | Self-Echo/System-Nachrichten erkennen (nicht spiegeln) |
-| inbound loop | `Thread` via `extra_threads` | Platform pollt; `write_inbox_private()` je Nachricht |
+| `send` | `(target, text, attachments, …kw) -> bool` | deliver an outbox message; return value = delivery verdict (below) |
+| `build_inbox_msg` | platform event → inbox dict | map fields onto the adapter schema |
+| `is_own` | event → bool | recognize self-echoes/system messages (do not mirror) |
+| inbound loop | `Thread` via `extra_threads` | polls the platform; `write_inbox_private()` per message |
 
-Optional: **Input-Shaping vor dem Inbox-Write** — für Agent-zu-Agent/Burst-Transporte den `A2aDigest` (s. u.); Echo-Unterdrückung alternativ manifest-seitig via `inbound_rules` (drop-only).
+**Send-return contract (SDK drain):** explicit `False` (or a raise) = delivery failed → the row stays for the next sweep (at-least-once; max-age cleanup bounds the retry window); `True`/truthy = delivered → the row is deleted; `None` is the legacy fire-and-forget contract of older wrappers and counts as delivered. On transport failures ALWAYS return explicit `False` instead of only logging — the drain deletes the row at normal function end, and log-only silently loses the message.
 
-## Minimal-Wrapper (Muster)
+Optional: **input shaping before the inbox write** — for agent-to-agent or burst transports, run a coalescing engine that can buffer and flush instead of writing every message straight to the inbox ("Optional coalescing" below); echo suppression alternatively manifest-side via `inbound_rules` (drop-only).
+
+## Minimal wrapper (pattern)
 
 ```python
 #!/usr/bin/env python3
@@ -29,7 +31,7 @@ from hermes_bridge_sdk.bridge_runner import BridgeRunner
 BRIDGE = "mybridge"
 
 def send(target, text, attachments, **_):
-    ...  # Plattform-API
+    ...  # platform API
 
 def build_inbox_msg(raw_event) -> dict:
     return {"id": raw_event["id"], "sender": raw_event["from"],
@@ -39,52 +41,54 @@ def build_inbox_msg(raw_event) -> dict:
 def is_own(raw_event) -> bool: return False
 
 BridgeRunner(bridge=BRIDGE, send=send, build_inbox_msg=build_inbox_msg,
-             is_own=is_own).run()   # registriert Manifest, Heartbeat, Drain
+             is_own=is_own).run()   # registers manifest, heartbeat, drain
 ```
 
-Der Runner schreibt beim Start das Manifest, hält `status/<bridge>/status.json` als Herzschlag, driftet die Outbox ab (at-least-once: Datei bleibt bei Send-Fehler) und unregistriert sich sauber beim Shutdown. (Exakte Runner-Signaturen im Repo-Guide nachschlagen, nicht raten — die Beispiele hier sind das CONTRACT-Muster, die Vollsignatur liegt in `wrappers/hermes_bridge_sdk/bridge_runner.py`.)
+The runner writes the manifest at start, keeps `status/<bridge>/status.json` as a heartbeat, drains the outbox (at-least-once: the file stays on send failure) and unregisters cleanly on shutdown. (Check exact runner signatures against the repo guide — the examples here show the CONTRACT pattern; the full signatures live in `wrappers/hermes_bridge_sdk/bridge_runner.py`.)
 
-## Registry (Selbst-Registrierung)
+## Registry (self-registration)
 
-`registry/<name>.yaml` — Anwesenheit = registriert, `rm` = abgemeldet; Dirs werden automatisch erzeugt. Schema und die optionalen Blöcke `inbound_rules` (drop-only: `echo_marker`/`drop_empty_from`/`drop_own_sender` mit Receipt-Reasons `echo_marker_empty`/`echo_ack_dropped`/`echo_own_sender`) und `agent_instructions` (3 Zeilen/500 Zeichen, unified-exempt) stehen kondensiert im Ops-Manual (`references/ops-manual.md`) und voll im README.
+`registry/<name>.yaml` — presence = registered, `rm` = unregistered; directories are created automatically. The schema and the optional blocks `inbound_rules` (drop-only: `echo_marker`/`drop_empty_from`/`drop_own_sender` with receipt reasons `echo_marker_empty`/`echo_ack_dropped`/`echo_own_sender`) and `agent_instructions` (3 lines / 500 chars, unified-exempt) are condensed in the ops manual (`references/ops-manual.md`) and documented in full in the README.
 
-## Inbox-JSON (Wrapper → Adapter)
+## Inbox JSON (wrapper → adapter)
 
-`{bridge?, id, sender, sender_name?, text, timestamp?, chat:{id,type,name?}, attachments?, reply_to?, metadata?}` — flat Strings; `metadata` wird durchgereicht (dedupe_key-Hop-Propagation). Bundle-Zeilen sind gewöhnliche Rows (deterministische `id`), der Core kann sie nicht und muss nicht von Singles unterscheiden.
+`{bridge?, id, sender, sender_name?, text, timestamp?, chat:{id,type,name?}, attachments?, reply_to?, metadata?}` — flat strings; `metadata` is passed through (dedupe-key hop propagation). Bundle rows are ordinary rows (deterministic `id`); the core cannot and need not distinguish them from singles.
 
-## Outbox-JSON (Adapter → Wrapper)
+## Outbox JSON (adapter → wrapper)
 
-`{id, target, text, attachments:[{type,path,caption}], typing, reply_to?, thread_id?, metadata}` — `target` kann `<bridge>~`-Prefix tragen (`strip_bridge_prefix`). SDK-Standard-Drain reicht NUR `(target, text, attachments)` durch — wer `reply_to`/`metadata` braucht, löst sie im eigenen `send()` aus der Row selbst (felix-Wrapper macht das; SDK-Loop ist kwargs-kompatibel erweiterbar).
+`{id, target, text, attachments:[{type,path,caption}], typing, reply_to?, thread_id?, metadata}` — `target` may carry a `<bridge>~` prefix (`strip_bridge_prefix`). The SDK standard drain passes through ONLY `(target, text, attachments)` — wrappers that need `reply_to`/`metadata` extract them from the row inside their own `send()`; the SDK loop is kwargs-compatible and extensible.
 
-## Wrapper-seitiges Coalescing (A2aDigest, optional)
+## Optional coalescing (worked example)
+
+The SDK ships `hermes_bridge_sdk.a2a_digest.A2aDigest` — a self-contained engine that shows how to shape input BEFORE the inbox write (buffer a burst, flush it as one bundle):
 
 ```python
 from hermes_bridge_sdk.a2a_digest import A2aDigest
 
 digest = A2aDigest(BRIDGE_DIR, bridge=BRIDGE)
 act = digest.note(peer=chat_id, sender=sender, text=text, msg_id=request_id)
-if act == "buffer":  return          # Fenster offen — KEIN Inbox-Write, ack/return
-if act == "flush":   return          # Engine schrieb EINE Bundle-Row (a2a_digest_<sha256>) — ack
+if act == "buffer":  return          # window open — NO inbox write, ack/return
+if act == "flush":   return          # engine wrote ONE bundle row (a2a_digest_<sha256>) — ack
 write_inbox_private(BRIDGE, build_inbox_msg(raw))   # act == "dispatch"
 ```
 
-Defaults 20 s Serie/25 s Fenster/Cap 8/Cooldown 10 s (nie Singles); `note()` ist idempotent per msg_id (256er-Ring); State `<bridge_dir>/state/a2a_digest_states.json`; Legacy-Core-State wird adoptiert + Recovery einmalig. Opt-in — bestehende Wrapper ohne Shaping bleiben unangetastet. Live-Beispiel: `~/.hermes/a2a/a2a-wrapper.py` (Zeile ~131, `A2aDigest(BRIDGE_ROOT, bridge=BRIDGE)`).
+Defaults: 20 s serie gap / 25 s window / burst cap 8 / 10 s cooldown (singles are never gated); `note()` is idempotent per msg_id (256-slot ring); state at `<bridge_dir>/state/a2a_digest_states.json`; a legacy core state file is adopted once. Opt-in — existing wrappers without shaping are untouched. Full knobs and contract: `wrappers/hermes_bridge_sdk/a2a_digest.py` + the CHANGELOG entry.
 
-## Deployment-Checkliste (Wrapper onboarden)
+## Deployment checklist (onboarding a wrapper)
 
-1. Wrapper-Script + `hermes_bridge_sdk/` ins Bridge-Dir (`~/.hermes/bridge/`); Engine-Dateien byte-identisch zum Repo halten.
-2. Unit: `~/.config/systemd/user/<name>-bridge-wrapper.service` (Muster: bestehende Units; `Restart=always`, BRIDGE_DIR + bridge-spezifische Envs), `systemctl --user daemon-reload && systemctl --user enable --now <name>`.
-3. Manifest schreibt der Runner beim Start selbst — Registry-Poll macht die Brücke live (~5 s, ohne Restart).
-4. Allowlist: qualifizierte `<bridge>~<sender>`-Einträge (`.env` UND config.yaml extra) — sonst Unauthorized.
-5. Verifikation: `status/<name>/status.json` connected, Test-Nachricht → `delivery_receipts/<name>.jsonl` delivered-Row, Outbound → Wrapper-Send-Beweis (sent.log-Row nur, wenn der Wrapper sie schreibt).
+1. Wrapper script + the whole `hermes_bridge_sdk/` directory into the bridge dir (`~/.hermes/bridge/`); keep engine files byte-identical to the repo.
+2. Unit: `~/.config/systemd/user/<name>.service` (pattern: existing units; `Restart=always`, `BRIDGE_DIR` + bridge-specific envs), then `systemctl --user daemon-reload && systemctl --user enable --now <name>`.
+3. The runner writes the manifest at start itself — the registry poll makes the bridge live (~5 s, no restart).
+4. Allowlist: qualified `<bridge>~<sender>` entries (`.env` AND config.yaml extra) — otherwise unauthorized.
+5. Verification: `status/<name>/status.json` connected; test message → `delivery_receipts/<name>.jsonl` delivered row; outbound → proof of the wrapper's platform-side delivery (a sent-log row, where the wrapper writes one).
 
 ## Testing
 
-- Unit-Tests im Repo: `PYTHONPATH=$HOME/.hermes/hermes-agent .venv/bin/python -m pytest tests/ -q` (337 grün, Stand 2026-12-09).
-- Wrapper-Tests mit Mock-Subprozess statt node-cli (Muster: `tests/test_a2a_threading.py`, `env -u PYTHONPATH python3` im Wrapper-Dir).
-- Live-Smoke: Test-Wrapper `wrappers/test-wrapper.py` — schreibt eigene Inbox-Rows, Receipts unter `delivery_receipts/t054check.jsonl`.
-- Guide-/Doc-Beispiele IMMER gegen das deployed Artefakt prüfen, nicht aus der Erinnerung schreiben (API-Signatur-Falle: `bridge_dir=` vs. `state_dir=`).
+- Unit tests in the repo: `PYTHONPATH=$HOME/.hermes/hermes-agent .venv/bin/python -m pytest tests/ -q` (measure the count fresh, never quote old logs).
+- Wrapper tests with a mock subprocess instead of the real platform CLI (browse the `tests/` tree for patterns; run the wrapper with `env -u PYTHONPATH python3` from its directory).
+- Live smoke: the test wrapper `wrappers/test-wrapper.py` — writes its own inbox rows against the live adapter.
+- Guide/doc examples ALWAYS verified against the deployed artifact, never written from memory (API signature pitfall: `bridge_dir=` vs `state_dir=`).
 
-## Trust-Grenze (wichtigstes Designgesetz)
+## Trust boundary (the most important design law)
 
-Der Wrapper CLAIMT die Sender-Identität und darf seinen Stream nur verkleinern (drop/shaping/buffer — `inbound_rules`, `allowlist`, Digest). Grant-Rechte (`BRIDGE_ALLOWED_USERS`, exact match `<bridge>~<sender>`) bleiben operator-owned am Core; Auth vor Buffer auf jedem Pfad. Ein Hook-Slot für Authorization existiert NICHT und wird nicht gebaut.
+The wrapper CLAIMS the sender identity and may only narrow its stream (drop/shaping/buffer — `inbound_rules`, allowlist, coalescing). Grant rights (`BRIDGE_ALLOWED_USERS`, exact match `<bridge>~<sender>`) stay operator-owned in the core; auth before buffer on every path. An authorization hook slot does NOT exist and will not be built.

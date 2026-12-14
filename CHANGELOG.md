@@ -5,48 +5,7 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Fixed
-
-- **Outbox drain delivery contract** — the SDK outbox drain keeps the
-  row when `send` reports an explicit `False` return or raises
-  (at-least-once retry, bounded by the max-age cleanup); a normal
-  return unlinks as before. `None` remains the legacy
-  fire-and-forget contract of older wrappers.
-- **imsg wrapper reports delivery failures** — `send` returns `False`
-  on transport failure (non-zero exit) or target-resolution failure so
-  the drain retries; previously failures were only logged and the row
-  was deleted, silently losing the message.
-- **Failed outbox writes are no longer reported as delivered** —
-  `_atomic_write_json` returns its verdict and `_write_outbox` returns
-  `SendResult(success=False)` when the row could not be written.
-- **Crash-safety for unified buffer/protocol collection** — the stable
-  message id is recorded in the dedup ledger BEFORE the inbox row is
-  unlinked, so a crash between persist and unlink turns a
-  post-restart re-poll of the same message into a duplicate drop
-  instead of a double buffer/protocol entry.
-- **Inbox rows without a `sender` are unlinked** after the
-  `missing_sender` receipt instead of lingering until the next restart
-  sweep (which re-emitted the receipt forever).
-- **Packaged-docs task references removed** — the wrappers table, the
-  security-areas list, and the contributing commit-message example no
-  longer cite internal task ids (the example now uses a `(task-id)`
-  placeholder).
-- **Minimal wrapper template fixed** — the WRAPPER_GUIDE.md template
-  again compiles and imports cleanly against the SDK (missing call
-  parentheses on `Path.home()`/`Path(__file__).resolve()`, a
-  `def inbound_loop():` syntax error, and the runner started via
-  `.main` without the call are fixed); the `send` hook table documents
-  the `None | bool` delivery-verdict return (with the legacy `None`
-  behaviour).
-- **Diagnosability in the README** — the delivery-receipt trail
-  (`delivery_receipts/<bridge>.jsonl`) and its `drop_reason` classes are
-  documented, the buffer-knob table states the clamping minima applied
-  to the `buffer_*` knobs, and UNIFIED_THREADS.md wording no longer
-  refers to internal release phases.
-
-## [2.5.0] - 2026-12-08
+## [2.5.0] - 2026-12-14
 
 ### Migration (from 2.0.x)
 
@@ -134,22 +93,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes both the native and the mirrored timestamp key (`last_msg_ts` /
   `last_inbound_ts`) into every state — versionless schema extension,
   so states round-trip across adapter versions.
+- **Manifest `agent_instructions` rider:** optional
+  operator/wrapper-owned context lines (string or list) that ride
+  under the per-bridge routing footer as a labeled line
+  `[Instructions (bridge <name>): …]`. Capped at 3 lines /
+  500 characters (warn-once + truncate, fail-soft). Normal
+  per-bridge dispatch path only — unified threads are exempt
+  (silence/protokoll digest flushes included). Same trust class as
+  the sender claim; no authorization semantics.
+- **Bundled Hermes skill:** the packaged tree ships
+  `skills/bridge-adapter/` — a condensed ops manual +
+  wrapper-authoring guide (manifest schema incl. `inbound_rules` /
+  `agent_instructions`, authz cascade, buffer knobs, optional wrapper-side coalescing as a worked example,
+  deploy-sync checklist, receipts ladder; SDK hooks, minimal
+  wrapper, trust boundary). README installation
+  documents packaging + skill exposure to Hermes discovery.
 
-  - **Manifest `agent_instructions` rider:** optional
-    operator/wrapper-owned context lines (string or list) that ride
-    under the per-bridge routing footer as a labeled line
-    `[Instructions (bridge <name>): …]`. Capped at 3 lines /
-    500 characters (warn-once + truncate, fail-soft). Normal
-    per-bridge dispatch path only — unified threads are exempt
-    (silence/protokoll digest flushes included). Same trust class as
-    the sender claim; no authorization semantics.
-  - **Bundled Hermes skill:** the packaged tree ships
-    `skills/bridge-adapter/` — a condensed ops manual +
-    wrapper-authoring guide (manifest schema incl. `inbound_rules` /
-    `agent_instructions`, authz cascade, buffer knobs, a2a digest,
-    deploy-sync checklist, receipts ladder; SDK hooks, minimal
-    wrapper, `A2aDigest` engine, trust boundary). README installation
-    documents packaging + skill exposure to Hermes discovery.
 ### Removed
 - **Core a2a digest code paths:** the `A2A_DIGEST_BRIDGES` env is gone
   (opt-in = running the a2a wrapper), plus the `a2a_*` knob family
@@ -176,17 +135,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the wrapper digest state until the flush — the same trust domain as
   the request files the wrapper already holds.
 
+- **`.gitignore` pattern anchored to `/bridge-adapter/`:** the unanchored pattern silently ignored the bundled `skills/bridge-adapter/` directory.
+
+- **Outbox drain delivery contract** — the SDK outbox drain keeps the
+  row when `send` reports an explicit `False` return or raises
+  (at-least-once retry, bounded by the max-age cleanup); a normal
+  return unlinks as before. `None` remains the legacy
+  fire-and-forget contract of older wrappers.
+- **imsg wrapper reports delivery failures** — `send` returns `False`
+  on transport failure (non-zero exit) or target-resolution failure so
+  the drain retries; previously failures were only logged and the row
+  was deleted, silently losing the message.
+- **Failed outbox writes are no longer reported as delivered** —
+  `_atomic_write_json` returns its verdict and `_write_outbox` returns
+  `SendResult(success=False)` when the row could not be written.
+- **Crash-safety for unified buffer/protocol collection** — the stable
+  message id is recorded in the dedup ledger BEFORE the inbox row is
+  unlinked, so a crash between persist and unlink turns a
+  post-restart re-poll of the same message into a duplicate drop
+  instead of a double buffer/protocol entry.
+- **Inbox rows without a `sender` are unlinked** after the
+  `missing_sender` receipt instead of lingering until the next restart
+  sweep (which re-emitted the receipt forever).
+- **Packaged-docs task references removed** — the wrappers table, the
+  security-areas list, and the contributing commit-message example no
+  longer cite internal task ids (the example now uses a `(task-id)`
+  placeholder).
+- **Minimal wrapper template fixed** — the WRAPPER_GUIDE.md template
+  again compiles and imports cleanly against the SDK (missing call
+  parentheses on `Path.home()`/`Path(__file__).resolve()`, a
+  `def inbound_loop():` syntax error, and the runner started via
+  `.main` without the call are fixed); the `send` hook table documents
+  the `None | bool` delivery-verdict return (with the legacy `None`
+  behaviour).
+- **Diagnosability in the README** — the delivery-receipt trail
+  (`delivery_receipts/<bridge>.jsonl`) and its `drop_reason` classes are
+  documented, the buffer-knob table states the clamping minima applied
+  to the `buffer_*` knobs, and UNIFIED_THREADS.md wording no longer
+  refers to internal release phases.
+
 ### Docs
 - README: "a2a digest tuning" → "Adaptive buffer tuning" for the core
   machine's `buffer_*` family; the a2a knobs live in the wrapper engine
   (`A2A_*` envs); UNIFIED_THREADS.md documents the one-machine model and
   the digest hand-off.
-
-### Fixed
-
-  - `.gitignore` pattern anchored to `/bridge-adapter/` — the
-    unanchored pattern silently ignored the bundled
-    `skills/bridge-adapter/` directory.
 
 ## [2.0.1] - 2026-12-08
 
