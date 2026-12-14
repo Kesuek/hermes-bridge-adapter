@@ -1,4 +1,4 @@
-"""Tests for the registry-based bridge adapter (T-050).
+"""Tests for the registry-based bridge adapter.
 
 These tests cover the manifest loader, registry scanning, target
 validation, and the runtime reconcile logic. They run against the
@@ -102,20 +102,20 @@ def test_load_manifest_invalid_empty_name():
 
 
 def test_load_manifest_invalid_name_traversal():
-    """S-F1: the name becomes a filesystem component — traversal is rejected."""
+    """The name becomes a filesystem component — traversal is rejected."""
     with pytest.raises(ValueError, match=r"path separator or traversal"):
         load_manifest({"name": "../../backup"})
 
 
 def test_load_manifest_invalid_name_path_separators():
-    """S-F1: single- and double-slash / backslash names are rejected too."""
+    """Single- and double-slash / backslash names are rejected too."""
     for bad in ("sub/bridge", "bridge/../evil", "a\\b", "x//y"):
         with pytest.raises(ValueError, match=r"^Manifest name contains path"):
             load_manifest({"name": bad})
 
 
 def test_load_manifest_valid_name_unaffected():
-    """S-F1 pin: plain identifiers (the deployed names) keep working."""
+    """Pin: plain identifiers (the deployed names) keep working."""
     for good in ("imsg", "telegram", "bridge~t-123", "imsg-2.5.0"):
         m = load_manifest({"name": good})
         assert m.name == good
@@ -260,7 +260,7 @@ def test_scan_registry_name_from_manifest_not_filename(tmp_path):
 
 
 def test_scan_registry_skips_traversal_name_manifest(tmp_path):
-    """S-F1: a traversal name never even reaches the reconcile registration."""
+    """A traversal name never even reaches the reconcile registration."""
     reg = tmp_path / "registry"
     reg.mkdir()
     (reg / "good.yaml").write_text("name: good\n", encoding="utf-8")
@@ -341,7 +341,7 @@ def test_reconcile_no_registry_dir_is_noop(tmp_path):
 
 
 def test_reconcile_traversal_name_stays_unregistered(tmp_path):
-    """S-F1 end-to-end: an invalid name registers nowhere and mkdirs nothing.
+    """End-to-end: an invalid name registers nowhere and mkdirs nothing.
 
     Without the name validation, ``_register_bridge("../../backup", …)``
     would mkdir ``bridge/inbox/../../backup`` → ``<tmp>/backup`` (and
@@ -384,7 +384,7 @@ def test_poll_all_picks_up_newly_registered_bridge(tmp_path):
 
 
 def test_poll_all_transient_error_survives_and_reprocesses(tmp_path):
-    """Q-F1: one transient handle_message failure must not tombstone the file.
+    """One transient handle_message failure must not tombstone the file.
 
     Regression for the P1: the seen-mark was added *before* the
     _process_incoming call without a guard, so any exception silently
@@ -433,7 +433,7 @@ def test_poll_all_transient_error_survives_and_reprocesses(tmp_path):
 
 
 def test_poll_all_retry_with_wrapper_id_drops_duplicate(tmp_path):
-    """Q-F1 pin: the pre-stamped wrapper-id tradeoff is untouched (T-100).
+    """Pin: the pre-stamped wrapper-id tradeoff is untouched.
 
     A message WITH a stable id gets pre-stamped before dispatch; a retry
     after a transient failure therefore lands in the dedupe gate
@@ -538,7 +538,7 @@ def test_connect_without_registry_starts_and_waits(tmp_path):
     assert a._bridges == []
     asyncio.run(a.disconnect())
 
-# ── T-051: routing context injection ────────────────────────────────
+# ── Routing context injection ────────────────────────────────
 
 
 def test_process_incoming_injects_routing_context(tmp_path):
@@ -572,7 +572,7 @@ def test_process_incoming_injects_routing_context(tmp_path):
     assert "[Message from user@example.com, bridge imsg," in event.text
     assert "reply to imsg~user@example.com" in event.text
     # The session chat_id must be the routable address so a session reply
-    # routes back to the bridge (regression guard for T-056).
+    # routes back to the bridge (separator regression guard).
     assert event.source.chat_id == "imsg~user@example.com"
     assert "reply_to abc123" in event.text
     # original text preserved
@@ -619,7 +619,7 @@ def test_group_chat_without_mention_deletes_file(tmp_path):
     assert not inbox_file.exists(), "mention-gated file should be deleted"
 
 
-# ── T-056: bridge-target separator `~` ────────────────────────────────
+# ── Bridge-target separator `~` ────────────────────────────────
 
 
 def test_resolve_bridge_tilde_separator(tmp_path):
@@ -672,7 +672,7 @@ def test_send_tilde_separator_strips_prefix_for_validation(tmp_path):
     assert "alice" in res.error
 
 
-# ── T-053: routing fallback — unroutable target → SendResult error ──
+# ── Routing fallback — unroutable target → SendResult error ──
 
 
 def test_send_routable_writes_outbox(tmp_path):
@@ -718,7 +718,7 @@ def test_send_without_any_bridges_fails(tmp_path):
     assert res.success is False
 
 
-# ── T-057: standalone_sender_fn (out-of-process cron delivery) ──────
+# ── standalone_sender_fn (out-of-process cron delivery) ──────
 
 
 def _make_pconfig(bridge_dir: Path):
@@ -782,8 +782,8 @@ def test_standalone_send_empty_chat_id_fails(tmp_path):
 
 
 def test_standalone_send_traversal_bridge_name_fails(tmp_path):
-    """S-F5: the bridge half of a traversal chat_id is validated with the
-    S-F1 manifest-name family — the send fails with a clean error and no
+    """The bridge half of a traversal chat_id is validated with the
+    manifest-name family — the send fails with a clean error and no
     path outside the bridge dir is touched (registry lookup or outbox
     mkdir both resolve through the unvalidated name before the fix)."""
     from adapter import _standalone_send
@@ -819,7 +819,7 @@ def test_standalone_send_traversal_bridge_name_fails(tmp_path):
     assert not (tmp_path / "outside").exists()
 
 
-# ── Security: media path traversal (T-069 / T-070) ───────────────────
+# ── Security: media path traversal ───────────────────
 
 
 def test_resolve_media_path_rejects_traversal(tmp_path):
@@ -875,12 +875,12 @@ def test_copy_to_media_dir_accepts_inside(tmp_path):
     assert (a._bridge_dir / rel).exists()
 
 
-# ── T-092: host field must accept URLs (Talk-registry regression) ────
+# ── Host field must accept URLs (registry regression) ────
 
 
 def test_manifest_host_accepts_url():
-    """T-092 fail-beweis: `host: https://cloud.example.com` contains `/` — the
-    T-072 separator check rejected it, so scan_registry skipped the whole
+    """Host-exemption evidence: `host: https://cloud.example.com` contains `/` — the
+    former separator check rejected it, so scan_registry skipped the whole
     talk.yaml manifest and the Talk bridge was never registered. host is a
     network endpoint, never used in path construction."""
     m = adapter.load_manifest(
@@ -890,7 +890,7 @@ def test_manifest_host_accepts_url():
 
 
 def test_manifest_host_still_rejects_traversal():
-    """T-092: the host exemption must not reopen a traversal hole."""
+    """The host exemption must not reopen a traversal hole."""
     with pytest.raises(ValueError):
         adapter.load_manifest({"name": "evil", "host": "../.."})
     with pytest.raises(ValueError):
@@ -898,6 +898,14 @@ def test_manifest_host_still_rejects_traversal():
 
 
 def test_manifest_service_separator_check_unchanged():
-    """T-072 contract stays: service/name-like fields still reject separators."""
+    """Contract stays: service/name-like fields still reject separators."""
     with pytest.raises(ValueError):
         adapter.load_manifest({"name": "talk", "service": "a/b"})
+
+
+def test_load_manifest_invalid_dot_name():
+    """A bridge name of ``.`` would make ``status/<name>``/``media/<name>``
+    resolve onto the shared roots — and an unregister would rmtree them
+    (every bridge's data with it). The manifest gate rejects it."""
+    with pytest.raises(ValueError):
+        load_manifest({"name": ".", "service": "x"})
