@@ -909,3 +909,31 @@ def test_load_manifest_invalid_dot_name():
     (every bridge's data with it). The manifest gate rejects it."""
     with pytest.raises(ValueError):
         load_manifest({"name": ".", "service": "x"})
+
+
+def test_reconcile_refreshes_edited_manifest(tmp_path):
+    """Editing a registered bridge's manifest (restart-free updates are
+    the documented contract — e.g. inbound_rules or agent_instructions)
+    takes effect on the next reconcile without any unregister or
+    directory churn."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text(
+        "name: imsg\nservice: imessage\ntarget_format: [email]\n",
+        encoding="utf-8",
+    )
+    a._reconcile_registry_sync()
+    assert "imsg" in a._bridges
+    assert a._manifests["imsg"].agent_instructions == []
+    tree_before = sorted(str(p) for p in a._bridge_dir.rglob("*") if p.is_dir())
+    (reg / "imsg.yaml").write_text(
+        "name: imsg\nservice: imessage\ntarget_format: [email]\n"
+        "agent_instructions:\n  - keep answers short\n",
+        encoding="utf-8",
+    )
+    a._reconcile_registry_sync()
+    assert a._manifests["imsg"].agent_instructions == ["keep answers short"]
+    assert a._bridge_configs["imsg"].manifest.agent_instructions == ["keep answers short"]
+    tree_after = sorted(str(p) for p in a._bridge_dir.rglob("*") if p.is_dir())
+    assert tree_after == tree_before

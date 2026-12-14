@@ -71,6 +71,17 @@ class IngressMixin:
             if name not in self._bridges:
                 self._register_bridge(name, m)
                 logger.info("Bridge '%s' registered (registry)", name)
+                continue
+            cached = self._manifests.get(name)
+            if cached is not m and vars(cached) != vars(m):
+                # Manifest edited on disk — restart-free updates are the
+                # documented contract (e.g. edited inbound_rules or
+                # agent_instructions take effect on the next reconcile).
+                # The bridges/config caches swap in place; directories are
+                # left alone (no unregister/re-register churn).
+                self._manifests[name] = m
+                self._bridge_configs[name] = BridgeConfig(name, self._extra, manifest=m)
+                logger.info("Bridge '%s' manifest refreshed (registry edit)", name)
 
         # Removed bridges: drop any known bridge no longer in the registry.
         for name in list(self._bridges):
@@ -88,7 +99,7 @@ class IngressMixin:
         # Create the per-bridge directory tree so the next poll cycle can
         # use it immediately. inbox/outbox are created on demand by the
         # wrapper/adapter, but pre-creating avoids first-cycle races.
-        # S-F3: adapter-created dirs carry no explicit mode — under a
+        # adapter-created dirs carry no explicit mode — under a
         # permissive umask they would be group/world-accessible. Force
         # owner-only on every leaf (umask-independent, also re-tightens
         # dirs created by older adapter versions).
@@ -119,7 +130,7 @@ class IngressMixin:
             if d.exists():
                 shutil.rmtree(d, ignore_errors=True)
 
-    # T-100: inbound dedup. The delivery contract is at-least-once: a crash
+    # Inbound dedup. The delivery contract is at-least-once: a crash
     # between ``handle_message`` and ``_unlink_inbox_file`` leaves the file
     # on disk and it is dispatched again on the next poll (or after a
     # restart — ``_seen_files`` is in-memory). Wrappers that carry a stable
@@ -146,7 +157,7 @@ class IngressMixin:
             logger.warning("Bad dedup_map.json: %s", e)
 
     def _record_dispatched_id(self, bridge: str, local_id: str) -> None:
-        """Record a dispatched inbound message id (T-100), with TTL prune.
+        """Record a dispatched inbound message id, with TTL prune.
 
         Mirrors the reply-map persistence pattern: prune entries older than
         ``DEDUP_TTL`` on save, hard cap as second safety net. The dedup key
@@ -160,7 +171,7 @@ class IngressMixin:
         """Record one seen-dedup key with TTL prune + cap + persist.
 
         Shared ledger writer for both namespaces in ``dedup_map.json``
-        (T-100: ``bridge~local_id``; T-274: ``dk~<dedupe_key>``).
+        (seen ids ``bridge~local_id``; mirror keys ``dk~<dedupe_key>``).
         """
         now = time.time()
         ttl = self.DEDUP_TTL
@@ -183,7 +194,7 @@ class IngressMixin:
             self._atomic_write_json(p, self._dedup_map)
 
     def _is_duplicate(self, bridge: str, data: dict) -> bool:
-        """True if this inbound message was already dispatched (T-100).
+        """True if this inbound message was already dispatched.
 
         Only messages carrying a wrapper-provided stable id (``id`` or
         ``message_id``) can be deduped; without one the adapter stays
@@ -197,7 +208,7 @@ class IngressMixin:
             return True
         return False
 
-    # ── Mirror dedupe_key (T-274 P2) ─────────────────────────────────
+    # ── Mirror dedupe_key ─────────────────────────────────
     #
     # Unified-thread mirror copies identify the LOGICAL message they carry
     # via ``metadata.dedupe_key`` instead of the transport-local id. a2a
@@ -207,7 +218,7 @@ class IngressMixin:
     # a2a peers). The dedupe_key is minted once by the FIRST dispatch of the
     # logical message and propagated verbatim by every mirror; a copy coming
     # back with a seen key is dropped before any turn or relay. Keys live in
-    # the same ``dedup_map.json`` ledger as T-100, namespaced ``dk~``.
+    # the same ``dedup_map.json`` ledger as the id dedup, namespaced ``dk~``.
     DEDUP_KEY_PREFIX = "dk~"
 
     @staticmethod
@@ -227,11 +238,11 @@ class IngressMixin:
         return ""
 
     def _is_seen_dedupe_key(self, key: str) -> bool:
-        """True if this dedupe_key was already dispatched (T-274 P2)."""
+        """True if this dedupe_key was already dispatched."""
         return bool(key) and (self.DEDUP_KEY_PREFIX + key) in self._dedup_map
 
     def _record_dedupe_key(self, key: str) -> None:
-        """Record a dedupe_key in the persisted ledger (T-274 P2)."""
+        """Record a dedupe_key in the persisted ledger."""
         if not key:
             return
         self._record_seen_key(self.DEDUP_KEY_PREFIX + key)
@@ -239,7 +250,7 @@ class IngressMixin:
     # ── Polling ─────────────────────────────────────────────────────
 
     def _unlink_inbox_file(self, filepath: Path) -> None:
-        """Remove a processed inbox file and its seen-marker (T-089).
+        """Remove a processed inbox file and its seen-marker.
 
         Wraps the plain unlink in OSError-quiet (like every caller did) and
         additionally discards the path from ``_seen_files``: previously the
@@ -278,7 +289,7 @@ class IngressMixin:
             for filepath in files:
                 if not filepath.suffix == ".json":
                     continue
-                # T-072: reject symlinks in the inbox. The inbox is a
+                # Reject symlinks in the inbox. The inbox is a
                 # drop-point that the wrapper writes real files to; a
                 # symlink could point at /etc/passwd or another bridge's
                 # state file, letting a malicious or compromised wrapper
@@ -286,7 +297,7 @@ class IngressMixin:
                 # + mark seen) without following the link.
                 if filepath.is_symlink():
                     logger.warning(
-                        "Rejecting symlink in inbox (T-072): %s", filepath
+                        "Rejecting symlink in inbox: %s", filepath
                     )
                     self._seen_files.add(str(filepath.absolute()))
                     continue
@@ -294,7 +305,7 @@ class IngressMixin:
                 if key in self._seen_files:
                     continue
 
-                # S-F4: the T-072 is_symlink() check above races this read
+                # the is_symlink() check above races this read
                 # (TOCTOU): a wrapper with inbox write access can swap a
                 # symlink into the path between the check and the open, and
                 # ``read_text`` would follow it. Open with O_NOFOLLOW instead
@@ -307,23 +318,23 @@ class IngressMixin:
                     except OSError as e:
                         if e.errno == errno.ELOOP:
                             logger.warning(
-                                "Rejecting symlink in inbox (T-072, race): %s",
+                                "Rejecting symlink in inbox (race): %s",
                                 filepath,
                             )
                             self._seen_files.add(key)
                             continue
                         # Any other OSError (e.g. the file vanished between
-                        # the scan and the open) goes through the T-097
+                        # the scan and the open) goes through the
                         # retry/quarantine path below, like before.
                         raise
                     with os.fdopen(fd, "r", encoding="utf-8") as fh:
                         raw = fh.read()
                     data = json.loads(raw)
                 except (json.JSONDecodeError, OSError) as e:
-                    # T-097: do NOT mark seen — the file may be a torn read
-                    # of a concurrent atomic write (T-094/T-096) or recover
+                    # do NOT mark seen — the file may be a torn read
+                    # of a concurrent atomic write, or recover
                     # later. Retried on the next poll — up to
-                    # PARSE_FAILURE_LIMIT attempts (T-098), after which the
+                    # PARSE_FAILURE_LIMIT attempts, after which the
                     # file is quarantined as *.corrupt (renamed, not
                     # deleted — content stays available for forensics) so
                     # the *.json glob no longer picks it up. A permanently
@@ -342,7 +353,7 @@ class IngressMixin:
                         self._seen_files.add(key)
                         logger.error(
                             "Quarantined inbox file after %d failed parses"
-                            " (T-098): %s -> %s (%s)",
+                            " (quarantine): %s -> %s (%s)",
                             n, filepath, corrupt, e,
                         )
                     else:
@@ -355,7 +366,7 @@ class IngressMixin:
                 self._parse_failures.pop(key, None)
                 self._seen_files.add(key)
 
-                # Q-F1: a transient processing failure must not turn the
+                # a transient processing failure must not turn the
                 # just-added seen-entry into a tombstone. An exception
                 # escaping _process_incoming (e.g. from handle_message)
                 # previously killed this file until a restart reset the
@@ -367,7 +378,7 @@ class IngressMixin:
                 # receipt (a processing_error receipt here would double up
                 # on the wrapper's receipt accounting). The wrapper-id
                 # pre-stamp inside _process_incoming is deliberately
-                # untouched: that stays the documented T-100 at-least-once
+                # untouched: that stays the documented at-least-once
                 # tradeoff.
                 try:
                     await self._process_incoming(bridge, data, filepath)
@@ -387,7 +398,7 @@ class IngressMixin:
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str
     ) -> tuple[str | None, str]:
-        """Apply the manifest's ``inbound_rules`` (T-183). Drop-only.
+        """Apply the manifest's ``inbound_rules``. Drop-only.
 
         Returns ``(drop_reason, effective_text)``: a reason string when the
         message must be dropped (caller unlinks the inbox file and writes
@@ -405,7 +416,7 @@ class IngressMixin:
         - ``drop_own_sender``: a message whose raw sender id is in the
           declared own-identity list → drop (``echo_own_sender``).
 
-        No authorization rule exists here by design (T-183 trust boundary:
+        No authorization rule exists here by design (trust boundary:
         a wrapper may only narrow its own stream; the gateway gates decide
         what is authorized).
         """
@@ -418,7 +429,10 @@ class IngressMixin:
             payload = text.strip()[len(marker):].strip()
             if not payload:
                 return "echo_marker_empty", text
-            return None, payload
+            # Strip the marker but KEEP evaluating the remaining rules:
+            # an own-identity sender must not ride a marker-prefixed
+            # payload past ``drop_own_sender`` (no guard bypass).
+            text = payload
         empty_from = rules.get("drop_empty_from")
         if (
             empty_from
