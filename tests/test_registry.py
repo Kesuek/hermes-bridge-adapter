@@ -937,3 +937,18 @@ def test_reconcile_refreshes_edited_manifest(tmp_path):
     assert a._bridge_configs["imsg"].manifest.agent_instructions == ["keep answers short"]
     tree_after = sorted(str(p) for p in a._bridge_dir.rglob("*") if p.is_dir())
     assert tree_after == tree_before
+
+
+def test_reconcile_survives_bridge_without_cached_manifest(tmp_path):
+    """A bridge whose entries were seeded outside the reconcile (no
+    manifest cache) must not crash the registry scan on manifest edit."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text(
+        "name: imsg\nservice: imessage\ntarget_format: [email]\n",
+        encoding="utf-8",
+    )
+    a._bridges.append("imsg")  # externally seeded, manifest cache empty
+    a._reconcile_registry_sync()
+    assert a._manifests["imsg"].service == "imessage"

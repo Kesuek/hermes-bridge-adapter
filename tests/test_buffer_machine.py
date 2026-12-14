@@ -664,3 +664,30 @@ def test_burst_cap_counts_only_undelivered(tmp_path, monkeypatch):
     action, meta = a._buffer_note(st, "ronny", "new 7", p)
     assert action == "flush"
     assert "old " not in meta
+
+
+def test_timer_flush_uses_per_bridge_cooldown(tmp_path):
+    """The idle flush timer resolves the thread's BRIDGE profile (not a
+    bridge-agnostic one): a per-bridge cooldown governs the post-flush
+    cooldown of timer flushes too."""
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_buffer_cooldown": "120"})
+    a._extra["allow_all"] = "true"
+    name = _mk_thread(a)
+    a._unified_threads[name] = {
+        "created_by": "x", "mode": "silent",
+        "members": {"imsg:u1": {"bridge": "imsg", "user_id": "u1",
+                                "user_name": "u1"}},
+        "_adaptive": {
+            "state": "digesting",
+            "buffer": [{"ts": time.time() - 10, "sender": "u1", "text": "s1"}],
+            "digest_until": time.time() - 1,
+            "cooldown_until": 0.0,
+            "last_msg_ts": time.time() - 10,
+            "last_inbound_ts": time.time() - 10,
+        },
+    }
+    a.handle_message = AsyncMock()
+    asyncio.run(a._flush_due_silent_digests())
+    st = a._unified_threads[name]["_adaptive"]
+    assert st["state"] == "active" and st["buffer"] == []
+    assert st["cooldown_until"] - time.time() >= 100  # 120 s cooldown, not 10

@@ -314,7 +314,27 @@ def test_send_succeeds_when_attachments_present(monkeypatch, tmp_path):
     (bdir / "media" / "outgoing" / "pic.png").write_bytes(b"x")
     monkeypatch.setattr(mod, "BRIDGE_DIR", bdir)
     monkeypatch.setattr(mod, "resolve_chat_identifier", lambda t: "+123456")
+    sent = []
     monkeypatch.setattr(mod, "ssh_run",
-                        lambda cmd: type("R", (), {"returncode": 0, "stderr": ""})())
+                        lambda cmd: (sent.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})()))
     att = {"type": "image", "path": "media/outgoing/pic.png"}
     assert mod.send_imessage("chat@example.com", "the text", [att]) is True
+    # the attachment must ACTUALLY go out (no silent text-only success)
+    assert any("--file" in c and "pic.png" in c for c in sent)
+
+
+def test_send_attachment_only_row_delivers_file(monkeypatch, tmp_path):
+    """An attachment-only row (no text) with the file on disk must perform
+    the SSH send — the SDK deletes the row on success, so returning
+    True without sending silently loses the attachment."""
+    mod = _load_wrapper_module()
+    bdir = tmp_path / "bridge"
+    (bdir / "media" / "outgoing").mkdir(parents=True)
+    (bdir / "media" / "outgoing" / "only.png").write_bytes(b"x")
+    monkeypatch.setattr(mod, "BRIDGE_DIR", bdir)
+    monkeypatch.setattr(mod, "resolve_chat_identifier", lambda t: "+123456")
+    sent = []
+    monkeypatch.setattr(mod, "ssh_run", lambda cmd: (sent.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})()))
+    att = {"type": "image", "path": "media/outgoing/only.png"}
+    assert mod.send_imessage("chat@example.com", "", [att]) is True
+    assert any("--file" in c for c in sent)
