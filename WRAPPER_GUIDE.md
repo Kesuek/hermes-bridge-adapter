@@ -179,7 +179,7 @@ To support emoji reactions, write a reaction event to the inbox (via `write_inbo
 
 ```python
 write_inbox_private(BRIDGE, {
-    "id": f"reac_{uuid.uuid4.hex[:8]}",
+    "id": f"reac_{uuid.uuid4().hex[:8]}",
     "type": "reaction",
     "event": "reaction:added",       # or "reaction:removed"
     "reaction": "👍",
@@ -199,7 +199,7 @@ A `/unified` command is just an inbox JSON message whose `text` starts with `/un
 
 ```python
 write_inbox_private(BRIDGE, {
-    "id": str(uuid.uuid4), "type": "message", "sender": sender,
+    "id": str(uuid.uuid4()), "type": "message", "sender": sender,
     "text": command_text,            # e.g. "/unified create projekt"
     "chat": {"id": chat_id, "type": "direct", "name": sender},
 })
@@ -253,14 +253,14 @@ The thread creator (`created_by`) is the thread's **leader**. The routing-contex
 
 ```python
 # Leader opens a session (mode switches to protokoll, messages start being collected)
-write_inbox_private(BRIDGE, {"id": str(uuid.uuid4), "type": "message", "sender": leader,
+write_inbox_private(BRIDGE, {"id": str(uuid.uuid4()), "type": "message", "sender": leader,
                              "text": "/unified protokoll open projekt sitzung-2026-08-10",
                              "chat": {"id": leader_chat, "type": "direct"}})
 
 # ... members keep chatting normally; the adapter collects, the agent stays silent ...
 
 # Leader closes the session (artifact written, mode reverts to participant)
-write_inbox_private(BRIDGE, {"id": str(uuid.uuid4), "type": "message", "sender": leader,
+write_inbox_private(BRIDGE, {"id": str(uuid.uuid4()), "type": "message", "sender": leader,
                              "text": "/unified protokoll close projekt",
                              "chat": {"id": leader_chat, "type": "direct"}})
 ```

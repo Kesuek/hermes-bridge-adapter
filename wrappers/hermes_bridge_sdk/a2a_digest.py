@@ -337,11 +337,14 @@ class A2aDigest:
         """
         # Crash-safety first: fold any still-ledgered emission into the
         # state so fresh requests never join a stale reloaded buffer.
-        blocked = self._reconcile_emissions()
+        blocked, queued_ids = self._reconcile_emissions()
         if peer in blocked and peer:
             # an unresolved emission record holds this peer's stale window —
-            # fresh requests go out standalone and never coalesce into it;
-            # stamp the idempotency ring so retries stay collapsed
+            # fresh (never-emitted) requests go out standalone; ids that rode
+            # a recovered bundle or still sit in a queued record are
+            # suppressed (their content is already emitted or will be)
+            if msg_id and (msg_id in self._bundled() or msg_id in queued_ids):
+                return "buffer"
             self._remember(msg_id, self._recent())
             if not self._save():
                 logger.warning(
@@ -596,13 +599,15 @@ class A2aDigest:
     def _read_emission_records(path: Path) -> list:
         try:
             raw = path.read_text("utf-8")
-        except OSError:
-            return []
+        except FileNotFoundError:
+            return []                 # no ledger yet — a fresh engine
         try:
             parsed = json.loads(raw)
         except (json.JSONDecodeError, ValueError) as e:
-            logger.warning("a2a digest: emissions ledger unreadable (%s) — starting fresh", e)
-            return []
+            # Fail-Closed: a corrupt ledger cannot be overwritten by guessing —
+            # unresolved records would be lost. Raising aborts publishing until
+            # the file is repaired.
+            raise OSError(f"emissions ledger corrupt — refuse to overwrite ({e})")
         records = parsed.get("records") if isinstance(parsed, dict) else parsed
         return records if isinstance(records, list) else []
 
@@ -645,10 +650,19 @@ class A2aDigest:
         entries never match the reloaded buffer is obsolete (a later reset
         survived) and retires as well."""
         if self._bridge_dir is None:
-            return
-        records = self._read_emissions()
+            return set(), set()
+        try:
+            records = self._read_emissions()
+        except OSError as e:
+            # The ledger cannot be read → no recovery decisions on guesswork:
+            # nothing retires and publishing stays blocked (record writes
+            # fail-closed as well) until the ledger is repaired.
+            logger.warning(
+                "a2a digest: emissions ledger unreadable (%s) — fail-closed, "
+                "publishing blocked until repaired", e)
+            return set(), set()
         if not records:
-            return set()
+            return set(), set()
         states = self._all_states()
         remaining: list = []
         changed = False
@@ -656,6 +670,11 @@ class A2aDigest:
         for rec in sorted(records, key=lambda r: float(r.get("ts") or 0.0)):
             peer = str(rec.get("peer") or "")
             entries = [e for e in (rec.get("entries") or []) if isinstance(e, dict)]
+            if peer and peer in self._stale_resets:
+                # the emitted buffer is still un-persisted on disk: the record
+                # stays and the peer stays blocked until a successful save
+                remaining.append(rec)
+                continue
             st = states.get(peer)
             buffer = (st.get("buffer") or []) if isinstance(st, dict) else []
             if not entries or len(buffer) < len(entries) or any(
@@ -707,7 +726,13 @@ class A2aDigest:
             logger.warning(
                 "a2a digest: reconciled persist failed — ledger records kept "
                 "for recovery")
-        return {str(r.get("peer") or "") for r in remaining if r.get("peer")}
+        blocked = {str(r.get("peer") or "") for r in remaining if r.get("peer")}
+        queued = {
+            str(e.get("id") or "")
+            for r in remaining for e in (r.get("entries") or [])
+            if isinstance(e, dict) and e.get("id")
+        }
+        return blocked, queued
 
     # ── timer side ────────────────────────────────────────────────────
 
@@ -716,7 +741,7 @@ class A2aDigest:
         Returns ``{peer: bundle_text}`` for the bundles written this pass."""
         written: dict = {}
         now = time.time()
-        blocked = self._reconcile_emissions()
+        blocked, _queued = self._reconcile_emissions()
         states = self._all_states()
         for peer, st in list(states.items()):
             if peer.startswith("_") or not isinstance(st, dict):

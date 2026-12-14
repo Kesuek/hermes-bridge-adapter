@@ -17,7 +17,7 @@ A wrapper is a standalone script/service that polls a platform (iMessage, Talk, 
 
 **Send-return contract (SDK drain):** explicit `False` (or a raise) = delivery failed → the row stays for the next sweep (at-least-once; max-age cleanup bounds the retry window); `True`/truthy = delivered → the row is deleted; `None` is the legacy fire-and-forget contract of older wrappers and counts as delivered. On transport failures ALWAYS return explicit `False` instead of only logging — the drain deletes the row at normal function end, and log-only silently loses the message.
 
-Optional: **input shaping before the inbox write** — for agent-to-agent or burst transports, run a coalescing engine that can buffer and flush instead of writing every message straight to the inbox ("Optional coalescing" below); echo suppression alternatively manifest-side via `inbound_rules` (drop-only). **Engine duty cycle:** a coalescing engine MUST run its idle-flush sweep (`flush_due()`) and its pending-bundle recovery (`take_legacy_pending()`, then `flush_due()` again to reconcile emission records) on a periodic tick of your own loop — the engine never auto-ticks, and a wrapper without a traffic-driven flush leaves buffered requests standing until the window's engine state resolves on the next restart-robust pass.
+Optional: **input shaping before the inbox write** — for agent-to-agent or burst transports, run a coalescing engine that can buffer and flush instead of writing every message straight to the inbox ("Optional coalescing" below); echo suppression alternatively manifest-side via `inbound_rules` (drop-only). **Engine duty cycle:** a coalescing engine MUST run its idle-flush sweep (`flush_due()`) and its pending-bundle recovery — for every entry `take_legacy_pending()` returns call `write_legacy_bundle(entry)` (stable recovered ids; without it the tombstone survives and entries never reach the inbox) — plus `flush_due()` to reconcile the emission ledger, all on a periodic tick of your own loop — the engine never auto-ticks, and a wrapper without a traffic-driven flush leaves buffered requests standing until the window's engine state resolves on the next restart-robust pass.
 
 ## Minimal wrapper (pattern)
 
@@ -27,11 +27,12 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hermes_bridge_sdk.bridge_runner import BridgeRunner
+from hermes_bridge_sdk.files import write_inbox_private
 
 BRIDGE = "mybridge"
 
-def send(target, text, attachments, **_):
-    ...  # platform API
+def send(target, text, attachments=None):
+    ...  # platform API; return the delivery verdict (True / False / None)
 
 def build_inbox_msg(raw_event) -> dict:
     return {"id": raw_event["id"], "sender": raw_event["from"],
@@ -40,8 +41,22 @@ def build_inbox_msg(raw_event) -> dict:
 
 def is_own(raw_event) -> bool: return False
 
-BridgeRunner(bridge=BRIDGE, send=send, build_inbox_msg=build_inbox_msg,
-             is_own=is_own).main()   # registers manifest, heartbeat, drain
+def poll_loop():
+    """Your platform fetch — runs as its own thread."""
+    while True:
+        for raw in fetch_platform_events():        # platform-specific fetch
+            if is_own(raw):
+                continue
+            write_inbox_private(BRIDGE, build_inbox_msg(raw))
+        time.sleep(3)
+
+d = BridgeRunner(
+    bridge=BRIDGE, service="mybridge-service", host="my-host",
+    target_format=["chat_id"],    # email | phone | chat_id — routing gate
+    capabilities=["text"], send=send,
+    extra_threads=[poll_loop],
+)
+d.main()   # manifest, heartbeat, outbox drain, clean shutdown
 ```
 
 The runner writes the manifest at start, keeps `status/<bridge>/status.json` as a heartbeat, drains the outbox (at-least-once: the file stays on send failure) and unregisters cleanly on shutdown. (Check exact runner signatures against the repo guide — the examples here show the CONTRACT pattern; the full signatures live in `wrappers/hermes_bridge_sdk/bridge_runner.py`.)

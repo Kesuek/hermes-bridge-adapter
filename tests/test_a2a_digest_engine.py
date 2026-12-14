@@ -954,3 +954,95 @@ def test_ledger_cap_stops_publishing_instead_of_trimming(tmp_path, monkeypatch):
     # … and the queued entry is intact (a1 went standalone by design — a
     # fresh peer has no series history, a2 opens the burst window)
     assert [e["text"] for e in d.state("P2")["buffer"]] == ["a2"]
+
+
+# ── round 7: retire-vs-stale, retry suppression, ledger fail-closed, no-dir ─
+
+
+def _seed_record(d, rec):
+    d._state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(d._emissions_path(), json.dumps(rec, ensure_ascii=False))
+
+
+def test_stale_reset_retires_never_before_persist(tmp_path, monkeypatch):
+    """After a published flush whose state reset failed to persist, the
+    emission record stays across repeated reconcile passes — the already
+    cleared RAM buffer must not make the record 'obsolete' while the disk
+    buffer still carries the emitted entries. A restart then still sees
+    both (state + record) and the recovery path works."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    _state_snapshot(tmp_path, entries=entries, digesting=True)
+    d = A2aDigest(_bridge(tmp_path))
+    monkeypatch.setattr(d, "_save", lambda: False)  # reset persists NEVER
+    d.flush_due()                     # publishes, reset fails, record kept
+    rec_ids = [r["bundle_id"] for r in d._read_emissions()]
+    assert rec_ids  # record exists
+    # same-session reconcile passes NEVER retire while the reset is stale
+    d._reconcile_emissions()
+    d._reconcile_emissions()
+    assert [r["bundle_id"] for r in d._read_emissions()] == rec_ids
+    # a fresh instance (stale set empty) COMPLETES the recovery: bundle
+    # re-written under its deterministic id, entries trimmed + persisted,
+    # record consumed — no new-id redelivery, nothing stranded
+    d2 = A2aDigest(_bridge(tmp_path))
+    d2._reconcile_emissions()
+    assert d2._read_emissions() == []
+    disk_state = json.load(open(tmp_path / "bridge" / "state" / "a2a_digest_states.json"))["P1"]
+    assert disk_state["buffer"] == []
+
+
+def test_blocked_peer_suppresses_bundled_and_queued_ids(tmp_path, monkeypatch):
+    """A blocked peer dispatches only NEW requests: a retry of an id that
+    rode a recovered bundle (or sits inside a still-unresolved record) is
+    suppressed ('buffer'), never re-dispatched standalone."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    _state_snapshot(tmp_path, entries=entries, digesting=True)
+    d = A2aDigest(_bridge(tmp_path))
+    rec = [{"peer": "P1", "bundle_id": "x9", "chat_type": "direct",
+            "ts": 1700000002.0, "entries": entries}]
+    _seed_record(d, rec)
+
+    def _fail_bundle(peer, text, n, **kw):
+        raise OSError("target down")
+
+    monkeypatch.setattr(d, "_write_bundle_file", _fail_bundle)
+    d._reconcile_emissions()          # publish blocked → record stays queued
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"   # queued id
+    assert d.note("P1","P1","m",msg_id="r_new") == "dispatch"  # NEW rides out
+    # and an id that rode a RECOVERED bundle (ring) is suppressed likewise
+    d._remember_bundled(entries)
+    monkeypatch.setattr(d, "_write_bundle_file",
+                        lambda *a, **kw: Path(tmp_path / "bridge" / "inbox" / "a2a" / "b.json"))
+    d._reconcile_emissions()          # re-write succeeds → trim …
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"   # bundled id
+
+
+def test_corrupt_ledger_is_fail_closed(tmp_path, monkeypatch):
+    """A corrupt emissions ledger must not be overwritten by guessing:
+    publish stays blocked (flush aborts) and the file bytes stay intact —
+    manual repair, then the normal flow resumes."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    _state_snapshot(tmp_path, entries=entries, digesting=True)
+    d = A2aDigest(_bridge(tmp_path))
+    corrupted = '{ "records": [ { "peer": '  # broken json
+    ep = d._emissions_path()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    ep.write_text(corrupted, encoding="utf-8")
+    verd = d.note("P1", "P1", "m2", msg_id="r2")
+    assert verd == "buffer"           # publish blocked — nothing went out
+    assert ep.read_text("utf-8") == corrupted   # bytes untouched
+    assert _inbox_files(tmp_path / "bridge") == []
+
+
+def test_engine_without_bridge_dir_is_usable(tmp_path):
+    """The no-argument engine (no bridge dir) reconciles to an EMPTY set —
+    note() must not crash with a TypeError (round-6 slip)."""
+    d = A2aDigest()
+    assert d._reconcile_emissions() == (set(), set())
+    assert d.note("P1", "P1", "hi", msg_id="r1") == "dispatch"
