@@ -1,20 +1,20 @@
-"""Tests for T-183 P2: ONE generic adaptive buffer machine.
+"""Tests: ONE generic adaptive buffer machine.
 
-T-061 (unified adaptive) and T-059 (silent mode) are unified onto
+Unified adaptive and silent mode are unified onto
 ``_buffer_note``/``_buffer_render``/``_buffer_flush`` with per-bridge
 profiles resolved via the v2.0.1 pattern
 (``bridge_<name>_<key>`` → env → default).
 
-T-183 P3: the a2a digest (T-061E) moved into the wrapper (SDK engine
+The a2a digest moves into the wrapper (SDK engine
 ``a2a_digest.py``, covered by ``test_a2a_digest_engine.py``). The core
 machine keeps its GENERIC series trigger (no in-core caller anymore —
 pinned here via hand-built profiles), serves the unified regimes only,
 and the one flush timer sweeps silent-mode threads only.
 
 P2 acceptance groups (task body):
-- Relay vor Buffer   — the T-063 relay fires BEFORE a message is buffered.
+- Relay first        — the relay fires BEFORE a message is buffered.
 - silent-Flush-Marker — every silent flush carries the read-only marker.
-- T-274-Keys         — the dedupe ledger precedes the buffer; buffered
+- Dedupe keys        — the dedupe ledger precedes the buffer; buffered
   messages keep their ledger entry (replay → dedupe_key_seen).
 - Migration          — pre-machine states (adaptive blocks in
   unified_threads.json) still load and continue.
@@ -114,7 +114,7 @@ def _all_outbox(a: BridgeAdapter, bridge: str) -> list[dict]:
     ]
 
 
-# ── Relay vor Buffer (T-063 relay runs BEFORE buffering) ─────────────
+# ── Relay first (relay runs BEFORE buffering) ────────────────────────
 
 
 def test_relay_fires_before_buffer_swallows(tmp_path):
@@ -186,7 +186,7 @@ def test_silent_idle_flush_carries_read_only_marker(tmp_path):
     st = a._unified_threads[name]["_adaptive"]
     assert st["state"] == "active"
     assert st["buffer"] == []
-    assert st["cooldown_until"] > time.time()  # T-080: next flush deferred
+    assert st["cooldown_until"] > time.time()  # next flush deferred
 
 
 def test_silent_entry_flush_carries_read_only_marker(tmp_path):
@@ -210,11 +210,11 @@ def test_silent_entry_flush_carries_read_only_marker(tmp_path):
     assert receipt["drop_reason"] is None
 
 
-# ── T-274 keys × buffer ──────────────────────────────────────────────
+# ── Dedupe keys × buffer ─────────────────────────────────────────────
 
 
 def test_dedupe_key_dropped_before_buffer(tmp_path):
-    """A replayed mirror copy is dropped by the T-274 ledger BEFORE the
+    """A replayed mirror copy is dropped by the dedupe ledger BEFORE the
     buffer would swallow it — the buffer never grows off the loop."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
@@ -329,7 +329,7 @@ def test_buffer_param_bad_value_uses_default(tmp_path, monkeypatch):
 
 def test_series_trigger_generic_profile(tmp_path):
     """The machine's generic series trigger stays a machine capability
-    (no in-core caller since T-183 P3 — the a2a wrapper runs its own
+    (no in-core caller since the wrapper split — the a2a wrapper runs its own
     engine) and keeps its fixed-window semantics: gap <= serie_gap opens
     the window, the buffer flushes on the fixed deadline."""
     a = _make_adapter(tmp_path)
@@ -497,7 +497,7 @@ def test_machine_writes_both_timestamp_keys(tmp_path):
 
 def test_flush_timer_sweeps_silent_windows(tmp_path):
     """The ONE flush task's sweep covers the silent-mode thread store
-    (since T-183 P3 the a2a digest timers live in the wrapper engine)."""
+    (the a2a digest timers live in the wrapper engine)."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
@@ -601,3 +601,66 @@ def test_dispatch_failure_re_arms_bundle(tmp_path):
     assert [m["text"] for m in after["buffer"]] == ["restart me 1", "restart me 2"]
     assert after["digest_until"] > time.time()
     assert a.handle_message.await_count == 1
+
+
+# ── Release findings: buffer-machine fixes ───────────────────────────
+
+
+def test_dispatch_failure_keeps_entries_buffered_during_await(tmp_path):
+    """At-least-once during the await: entries a poller buffered while a
+    digest dispatch was in flight must survive the failure re-arm (the
+    former code REPLACED the buffer with the failed batch, discarding
+    already-stamped messages whose inbox rows were gone)."""
+
+    a = _make_adapter(tmp_path)
+    st = _mk_silent_thread(a, "t1")
+
+    def _race_then_fail(event):
+        st["buffer"].append(
+            {"ts": time.time(), "sender": "ronny", "text": "race entry"})
+        raise RuntimeError("session down")
+
+    a.handle_message = AsyncMock(side_effect=_race_then_fail)
+    asyncio.run(a._flush_due_silent_digests())
+    after = a._unified_threads["t1"]["_adaptive"]
+    texts = [m["text"] for m in after["buffer"]]
+    assert "restart me 1" in texts and "restart me 2" in texts
+    assert "race entry" in texts
+    assert after["digest_until"] > time.time()
+
+
+def test_burst_cap_flushes_on_window_open(tmp_path, monkeypatch):
+    """A window-opening entry counts toward the burst cap: with cap=1 the
+    first buffered message flushes immediately instead of waiting for
+    another inbound or the timer (the cap means 'flush at N', not 'flush
+    from the second buffered message on')."""
+    monkeypatch.setenv("BRIDGE_BUFFER_BURST_CAP", "1")
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    p = dict(a._buffer_profile_always(""))
+    action, meta = a._buffer_note(st, "ronny", "first", p)
+    assert action == "flush"
+    assert st["state"] == "active" and st["buffer"] == []
+
+
+def test_burst_cap_counts_only_undelivered(tmp_path, monkeypatch):
+    """Dispatched ledger entries (already received as singles) do not
+    advance the burst counter: with 3 ledger entries and cap 8, the
+    machine flushes after 8 UNDELIVERED buffered messages, not after 5."""
+    monkeypatch.setenv("BRIDGE_BUFFER_BURST_CAP", "8")
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    p = dict(a._buffer_profile_frequency(""))
+    now = time.time()
+    for i in range(3):
+        st["buffer"].append({"ts": now - (i + 1) * 30.0, "sender": "ronny",
+                             "text": f"old {i}", "dispatched": True})
+    st["state"] = "digesting"
+    st["cooldown_until"] = 0.0
+    st["digest_until"] = now + 9999.0
+    for i in range(7):
+        action, meta = a._buffer_note(st, "ronny", f"new {i}", p)
+        assert action == "buffer"  # 5 pending must NOT flush via old count 8
+    action, meta = a._buffer_note(st, "ronny", "new 7", p)
+    assert action == "flush"
+    assert "old " not in meta
