@@ -160,7 +160,7 @@ class A2aDigest:
     """Wrapper-side a2a digest: coalesce requests before the inbox
     write; the core receives only single-or-bundle files."""
 
-    def __init__(self, bridge_dir: Optional[Path] = None, bridge: str = "a2a"):
+    def __init__(self, bridge_dir: Path, bridge: str = "a2a"):
         self._bridge = bridge
         self._bridge_dir = Path(bridge_dir) if bridge_dir else None
         self._states: Optional[dict] = None
@@ -464,6 +464,34 @@ class A2aDigest:
         ring = self._bundled()
         ring.extend(ids)
         del ring[:-RECENT_IDS_LIMIT]
+        self._mark_tombstone_recovered(ids)
+
+    def _mark_tombstone_recovered(self, ids: list) -> None:
+        """Persist recovery progress INSIDE the legacy tombstone: the
+        disposition ring is bounded (256) and re-shuffles on longer
+        recoveries; entries confirmed as re-written must stay marked or a
+        300-entry recovery never finishes. Corrupt tombstones stay
+        untouched (they are data, not an empty list)."""
+        if not ids or self._bridge_dir is None:
+            return
+        tomb = (self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME).with_name(
+            LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
+        parsed = self._parse_pending_file(tomb) if tomb.exists() else None
+        if not parsed:
+            return  # absent or corrupt: nothing durable to advance
+        bundles, rec = parsed
+        bundle_ids = {str(b.get("id") or "").strip() for b in bundles}
+        new = [i for i in ids if i and i in bundle_ids and i not in rec]
+        if not new:
+            return
+        rec.extend(new)
+        try:
+            write_private(tomb, json.dumps(
+                {"bundles": bundles, "recovered": rec}, ensure_ascii=False))
+        except OSError as e:
+            logger.warning(
+                "a2a digest: tombstone progress write failed (%s) — "
+                "keeps the older progress, take retries", e)
 
     def _maybe_flush_entry(self, peer: str, st: dict, now: float) -> bool:
         """Flush-on-entry evaluation for an open window (cooldown defers).
@@ -601,6 +629,8 @@ class A2aDigest:
             raw = path.read_text("utf-8")
         except FileNotFoundError:
             return []                 # no ledger yet — a fresh engine
+        except (OSError, UnicodeDecodeError) as e:
+            raise OSError(f"emissions ledger unreadable — refuse to overwrite ({e})")
         try:
             parsed = json.loads(raw)
         except (json.JSONDecodeError, ValueError) as e:
@@ -609,7 +639,11 @@ class A2aDigest:
             # the file is repaired.
             raise OSError(f"emissions ledger corrupt — refuse to overwrite ({e})")
         records = parsed.get("records") if isinstance(parsed, dict) else parsed
-        return records if isinstance(records, list) else []
+        if not isinstance(records, list):
+            # Valid JSON with a wrong schema (dict "records", null, …) is
+            # corrupt, not empty — guessing would overwrite unresolved records.
+            raise OSError("emissions ledger schema mismatch — refuse to overwrite")
+        return [r for r in records if isinstance(r, dict)]
 
     def _read_emissions(self) -> list:
         if self._bridge_dir is None:
@@ -671,10 +705,13 @@ class A2aDigest:
             peer = str(rec.get("peer") or "")
             entries = [e for e in (rec.get("entries") or []) if isinstance(e, dict)]
             if peer and peer in self._stale_resets:
-                # the emitted buffer is still un-persisted on disk: the record
-                # stays and the peer stays blocked until a successful save
-                remaining.append(rec)
-                continue
+                # the emitted buffer is still un-persisted on disk: retry the
+                # reset persist on this periodic pass — once it lands the
+                # record retires below without waiting for new traffic
+                self._save()
+                if peer in self._stale_resets:  # still failing
+                    remaining.append(rec)
+                    continue
             st = states.get(peer)
             buffer = (st.get("buffer") or []) if isinstance(st, dict) else []
             if not entries or len(buffer) < len(entries) or any(
@@ -783,10 +820,21 @@ class A2aDigest:
         if not main.exists() and not tomb.exists():
             return []
         bundles: list = []
+        tomb_recovered: set = set()
+        corrupt_sources: list = []
         if main.exists():
-            bundles.extend(self._parse_pending_file(main))
+            parsed = self._parse_pending_file(main)
+            if parsed is None:
+                corrupt_sources.append(main)
+            else:
+                bundles.extend(parsed[0])
         if tomb.exists():
-            bundles.extend(self._parse_pending_file(tomb))
+            parsed = self._parse_pending_file(tomb)
+            if parsed is None:
+                corrupt_sources.append(tomb)
+            else:
+                bundles.extend(parsed[0])
+                tomb_recovered.update(parsed[1])
         # a partial prior hand-over can duplicate an entry across both files
         seen: set = set()
         merged: list = []
@@ -797,11 +845,13 @@ class A2aDigest:
             if bid:
                 seen.add(bid)
             merged.append(b)
-        # confirmed re-writes never come back (disposition ring decides)
+        # confirmed re-writes never come back: the disposition ring AND the
+        # tombstone's durable "recovered" progress both count as confirmed
         unconfirmed = [
             b for b in merged
             if not (str(b.get("id") or "").strip()
-                    and str(b.get("id")).strip() in self._bundled())
+                    and (str(b.get("id")).strip() in self._bundled()
+                         or str(b.get("id")).strip() in tomb_recovered))
         ]
         if main.exists():
             if tomb.exists():
@@ -826,13 +876,19 @@ class A2aDigest:
                 except OSError as e:
                     logger.warning("a2a digest: legacy pending rename failed: %s", e)
                     return []
+        if corrupt_sources:
+            logger.warning(
+                "a2a digest: pending recovery skipped corrupt sources (%s) — "
+                "kept on disk unchanged, never retired", corrupt_sources)
         if bundles:
             logger.info(
                 "a2a digest: pending-bundle recovery: %d entries (%d unconfirmed)",
                 len(merged), len(unconfirmed),
             )
-        if not unconfirmed and not main.exists() and tomb.exists():
-            # every recovered entry was re-written and confirmed → retire
+        if (not unconfirmed and not main.exists() and tomb.exists()
+                and not corrupt_sources):
+            # every recovered entry was re-written and confirmed → retire;
+            # a corrupt tombstone NEVER retires (it holds unknown data)
             try:
                 tomb.unlink()
                 logger.info("a2a digest: pending-bundle recovery retired")
@@ -841,22 +897,36 @@ class A2aDigest:
         return unconfirmed
 
     @staticmethod
-    def _parse_pending_file(path: Path) -> list:
-        """Read one pending-bundles file (dict-with-bundles or bare list);
-        tolerant against unreadable/corrupt content (returns ``[]``)."""
+    def _parse_pending_file(path: Path) -> Optional[tuple]:
+        """Parse one pending-bundles file (dict-with-bundles or bare list).
+
+        Returns ``(bundles, recovered_ids)`` on success, ``None`` when the
+        file is unreadable, corrupt or schema-wrong — a CORRUPT source is
+        data (fail-safe): callers keep it on disk untouched and never
+        retire it. Only an ABSENT file parses as empty."""
         try:
             raw = path.read_text("utf-8")
-        except OSError:
-            return []
+        except FileNotFoundError:
+            return ([], [])
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning(
+                "a2a digest: pending file unreadable (%s) — kept unchanged", e)
+            return None
         try:
             parsed = json.loads(raw)
         except (json.JSONDecodeError, ValueError) as e:
             logger.warning(
-                "a2a digest: pending bundles unreadable (%s) — skipped", e
+                "a2a digest: pending bundles unreadable (%s) — kept "
+                "unchanged", e
             )
-            return []
+            return None
         if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
-            return parsed["bundles"]
+            rec = parsed.get("recovered")
+            rec_ids = ([str(x) for x in rec if isinstance(x, str)]
+                       if isinstance(rec, list) else [])
+            return ([b for b in parsed["bundles"] if isinstance(b, dict)],
+                    rec_ids)
         if isinstance(parsed, list):
-            return parsed
-        return []
+            return [b for b in parsed if isinstance(b, dict)], []
+        logger.warning("a2a digest: pending file schema mismatch — kept unchanged")
+        return None

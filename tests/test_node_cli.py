@@ -86,9 +86,9 @@ def test_env_empty_string_falls_through(tmp_path, monkeypatch):
 
 def test_node_yaml_quoted_wins_when_no_env(tmp_path):
     ny = tmp_path / "node.yaml"
-    ny.write_text('node_cli_path: "/opt/relaytools/bin/relay-cli"\n', "utf-8")
+    ny.write_text('node_cli_path: "/opt/iowap-node/.venv/bin/iowap-cli"\n', "utf-8")
     assert resolve_node_cli(node_yaml=ny) == (
-        "/opt/relaytools/bin/relay-cli",
+        "/opt/iowap-node/.venv/bin/iowap-cli",
         "node_yaml",
     )
 
@@ -98,7 +98,7 @@ def test_node_yaml_live_shape(tmp_path):
     document — only the exact flat key counts."""
     ny = tmp_path / "node.yaml"
     ny.write_text(
-        'node_cli_path: "/opt/relaytools/bin/relay-cli"\n'
+        'node_cli_path: "/opt/iowap-node/.venv/bin/iowap-cli"\n'
         "capabilities:\n"
         "- name: chat.ai\n"
         "  description: 'General chat — takes prompt, returns text.'\n"
@@ -110,7 +110,7 @@ def test_node_yaml_live_shape(tmp_path):
     )
     path, source = resolve_node_cli(node_yaml=ny)
     assert source == "node_yaml"
-    assert path.endswith("relay-cli")
+    assert path.endswith("iowap-cli")
 
 
 def test_node_yaml_unquoted_value(tmp_path):
@@ -149,7 +149,7 @@ def test_no_personal_fallback_binary_in_public_tree(tmp_path, monkeypatch):
 
 
 def test_parse_node_yaml_variants():
-    assert _parse_node_yaml_cli('node_cli_path: "/a/b relay-cli"') == "/a/b relay-cli"
+    assert _parse_node_yaml_cli('node_cli_path: "/a/b iowap-cli"') == "/a/b iowap-cli"
     assert _parse_node_yaml_cli("node_cli_path: '/a/b'  # relay-managed") == "/a/b"
     assert _parse_node_yaml_cli("node_cli_path: /unquoted/x # cmt") == "/unquoted/x"
     assert _parse_node_yaml_cli("node_cli_path:\n-other") == ""          # unusable

@@ -23,7 +23,7 @@ Optional: **input shaping before the inbox write** — for agent-to-agent or bur
 
 ```python
 #!/usr/bin/env python3
-import sys
+import sys, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hermes_bridge_sdk.bridge_runner import BridgeRunner
@@ -42,7 +42,8 @@ def build_inbox_msg(raw_event) -> dict:
 def is_own(raw_event) -> bool: return False
 
 def poll_loop():
-    """Your platform fetch — runs as its own thread."""
+    """Your platform fetch — the runner starts each extra_threads entry
+    by CALLING it, so pass a FACTORY returning the thread."""
     while True:
         for raw in fetch_platform_events():        # platform-specific fetch
             if is_own(raw):
@@ -54,7 +55,7 @@ d = BridgeRunner(
     bridge=BRIDGE, service="mybridge-service", host="my-host",
     target_format=["chat_id"],    # email | phone | chat_id — routing gate
     capabilities=["text"], send=send,
-    extra_threads=[poll_loop],
+    extra_threads=[lambda: threading.Thread(target=poll_loop, daemon=True)],
 )
 d.main()   # manifest, heartbeat, outbox drain, clean shutdown
 ```

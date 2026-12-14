@@ -2,8 +2,8 @@
 
 Repo-side counterpart of the deployed a2a-wrapper's relay transport (the
 wrapper itself is node-specific and lives outside this repo). Historically
-the wrapper hardcoded ``NODE_CLI`` to a personal venv binary; when that
-binary was renamed, every relay task submit
+the wrapper hardcoded ``NODE_CLI`` to the pre-rename venv binary; when
+it was renamed to ``iowap-cli``, every relay task submit
 died as FileNotFoundError — logged "(retryable)" but never retried, while
 the sent.log row already claimed delivery (live finding 2026-12-08).
 This module owns the three reusable pieces:

@@ -1040,9 +1040,107 @@ def test_corrupt_ledger_is_fail_closed(tmp_path, monkeypatch):
     assert _inbox_files(tmp_path / "bridge") == []
 
 
-def test_engine_without_bridge_dir_is_usable(tmp_path):
-    """The no-argument engine (no bridge dir) reconciles to an EMPTY set —
-    note() must not crash with a TypeError (round-6 slip)."""
-    d = A2aDigest()
-    assert d._reconcile_emissions() == (set(), set())
-    assert d.note("P1", "P1", "hi", msg_id="r1") == "dispatch"
+
+
+# ── round 9: api strictness, schema fail-closed, stale retry, tombstone ──
+
+
+def test_engine_requires_bridge_dir():
+    """The engine is useless without a persisted home — a no-dir instance
+    would ack buffered traffic it can never recover. The constructor takes
+    the bridge dir as a REQUIRED positional."""
+    import pytest
+    with pytest.raises(TypeError):
+        A2aDigest()  # type: ignore[call-arg]
+
+
+def _corrupt_ledger_case(tmp_path, content, monkeypatch):
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    ep = d._emissions_path()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    ep.write_bytes(content)
+    before = ep.read_bytes()
+    verd = d.note("P1", "P1", "m2", msg_id="r2")
+    assert verd == "buffer"                      # nothing published
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_bytes() == before             # bytes preserved
+
+
+def test_emissions_schema_mismatch_is_fail_closed(tmp_path):
+    """Valid JSON with a WRONG schema (dict instead of list) is corrupt:
+    publish stays blocked and the bytes survive."""
+    _corrupt_ledger_case(
+        tmp_path, b'{"records": {"peer": "P"}}', None)
+
+
+def test_emissions_null_payload_is_fail_closed(tmp_path):
+    """A JSON null is corrupt, not empty."""
+    _corrupt_ledger_case(tmp_path, b'null', None)
+
+
+def test_emissions_bad_utf8_is_fail_closed(tmp_path):
+    """Invalid UTF-8 in the ledger must not crash ingestion: fail-closed
+    read, publish blocked, bytes preserved."""
+    _corrupt_ledger_case(tmp_path, b"\xff\xfe{", None)
+
+
+def test_stale_reset_retries_on_periodic_pass(tmp_path, monkeypatch):
+    """A lost reset persist heals WITHOUT new traffic: the periodic
+    flush_due pass retries the state persist; once it lands the record
+    retires in the same pass (the emitted entries stay recoverable until
+    then)."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    monkeypatch.setattr(d, "_save", lambda: False)  # reset persist fails
+    d.flush_due()                        # publishes; reset stays un-persisted
+    rec = [r["bundle_id"] for r in d._read_emissions()]
+    assert rec
+    monkeypatch.undo()                   # disk heals (real _save clears stale)
+    d.flush_due()
+    assert d._read_emissions() == []     # retired in the SAME healthy pass
+    disk = json.load(open(tmp_path / "bridge" / "state" / "a2a_digest_states.json"))["P1"]
+    assert disk["buffer"] == []
+
+
+def test_corrupt_tombstone_is_never_retired(tmp_path):
+    """A corrupt recovery tombstone is data, not an empty list — it stays
+    on disk unchanged and is never retired by a take pass."""
+    d = A2aDigest(_bridge(tmp_path))
+    main = d._bridge_dir / "a2a_pending_bundles.json"
+    tomb = main.with_name("a2a_pending_bundles.json.recovered")
+    tomb.write_text("{ bundles: [ { broken", encoding="utf-8")
+    d.take_legacy_pending()
+    assert tomb.exists()
+    assert tomb.read_text("utf-8") == "{ bundles: [ { broken"
+
+
+def test_recovery_progress_outlives_the_ring(tmp_path):
+    """Recovery with more entries than the disposition ring holds must
+    still FINISH: progress persists in the tombstone ("recovered"), not
+    in the bounded ring — with 300 entries, exactly 300 takes complete."""
+    import time as _t
+    entries = [
+        {"id": f"r{i:04d}", "ts": 1700000000.0 + i, "peer": "P1",
+         "chat_type": "thread", "text": f"m{i}"}
+        for i in range(300)
+    ]
+    d = A2aDigest(_bridge(tmp_path))
+    main = d._bridge_dir / "a2a_pending_bundles.json"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps({"bundles": entries}, ensure_ascii=False))
+    passes = 0
+    while True:
+        got = d.take_legacy_pending()   # the wrapper's real loop:
+        passes += 1                     # write → stamp → retake
+        assert passes <= 6              # monotonic progress, never churns
+        for entry in got:
+            d.write_legacy_bundle(entry)   # stamps the tombstone progress
+        if not got:
+            break
+    assert not (main.with_name(main.name + ".recovered")).exists() and not main.exists()

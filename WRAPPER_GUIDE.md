@@ -343,6 +343,19 @@ if act == "flush":
 write_inbox_private(BRIDGE, build_inbox_msg(raw, ...))
 ```
 
+**The wrapper owns the engine duty cycle** — the engine never ticks
+itself: run a periodic loop that drains legacy pending bundles and
+flushes due windows, otherwise nothing moves without fresh traffic:
+
+```python
+digest = A2aDigest(BRIDGE_DIR, bridge="a2a")
+while True:
+    for entry in digest.take_legacy_pending():        # startup recovery
+        digest.write_legacy_bundle(entry)             # stable recovered ids
+    digest.flush_due()                                # idle windows + reconcile
+    time.sleep(3)
+```
+
 Machine contract (defaults `20 s` series gap / `25 s` window / burst
 cap `8` / post-flush cooldown `10 s`, which never gates quiet-channel
 singles; tuning via `A2A_SERIE_GAP` / `A2A_DIGEST_WINDOW` /
