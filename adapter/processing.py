@@ -67,6 +67,30 @@ from .delivery import DeliveryMixin
 
 
 
+def _adaptive_snapshot(st: dict) -> dict:
+    """Deep-enough copy of an adaptive state dict for a persist-failure
+    rollback (buffer lists and scalar knobs)."""
+    snap = {}
+    for k, v in st.items():
+        if isinstance(v, list):
+            snap[k] = [dict(e) if isinstance(e, dict) else e for e in v]
+        elif isinstance(v, dict):
+            snap[k] = dict(v)
+        else:
+            snap[k] = v
+    return snap
+
+def _adaptive_restore(st: dict, snap: dict) -> None:
+    """Restore an adaptive state dict from a snapshot (RAM == disk again)."""
+    st.clear()
+    for k, v in snap.items():
+        if isinstance(v, list):
+            st[k] = [dict(e) if isinstance(e, dict) else e for e in v]
+        elif isinstance(v, dict):
+            st[k] = dict(v)
+        else:
+            st[k] = v
+
 class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, BasePlatformAdapter):
     """Gateway platform adapter that polls JSON files from a bridge directory.
 
@@ -309,13 +333,19 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         except asyncio.CancelledError:
             self._release_pending_dedupe_key(self._active_pending_key)
             self._active_pending_key = None
+            self._release_dispatched_ids()
+            self._rearm_entry_flush()
             raise
         except Exception:
             self._release_pending_dedupe_key(self._active_pending_key)
             self._active_pending_key = None
+            self._release_dispatched_ids()
+            self._rearm_entry_flush()
             raise
         self._promote_dedupe_key(self._active_pending_key)
         self._active_pending_key = None
+        self._confirm_dispatched_ids()
+        self._entry_flush_context = None
         return receipt
 
     async def _process_incoming_impl(
@@ -455,6 +485,8 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # between here and the unlink must read as duplicate, not replay).
         local_mid = data.get("id") or data.get("message_id") or ""
         self._record_dispatched_id(bridge, local_mid)
+        if local_mid:
+            self._active_pending_ids.add(f"{bridge}~{local_mid}")
 
         await self.handle_message(event)
 
@@ -769,11 +801,25 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 )
             else:
                 st = self._adaptive_state(unified_name)
+                pre = _adaptive_snapshot(st)
                 act, detail = self._buffer_note(
                     st, sender, text, self._buffer_profile_always(bridge),
                     peer=unified_name,
                 )
-                self._save_unified_threads()
+                if not self._save_unified_threads():
+                    # Persist failed: acking a buffered message whose only
+                    # copy lives in RAM would consume the row. Roll the
+                    # state back to the disk truth and dispatch the row
+                    # normally (at-least-once, review round-7).
+                    _adaptive_restore(st, pre)
+                    logger.warning(
+                        "unified state persist failed — %r falls through "
+                        "to a normal dispatch instead of silent buffering",
+                        unified_name,
+                    )
+                    # the rendered bundle (if any) is void after the
+                    # rollback — the ORIGINAL row dispatches instead
+                    return source, routing_ctx, receipt_key, text, None
                 if act == "buffer":
                     # Crash-safety: the stable id must be recorded
                     # BEFORE the row is unlinked. The save + unlink
@@ -785,6 +831,9 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     self._record_dispatched_id(
                         bridge, data.get("id") or data.get("message_id") or ""
                     )
+                    _mid = str(data.get("id") or data.get("message_id") or "")
+                    if _mid:
+                        self._active_pending_ids.add(f"{bridge}~{_mid}")
                     self._unlink_inbox_file(filepath)
                     # Silence-guard: buffered, no turn yet.
                     terminal = self._write_delivery_receipt(
@@ -852,16 +901,42 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 )
             else:
                 st = self._adaptive_state(unified_name)
+                pre = _adaptive_snapshot(st)
                 act, detail = self._buffer_note(
                     st, sender, text, self._buffer_profile_frequency(bridge),
                     peer=unified_name,
                 )
-                self._save_unified_threads()
+                saved_ok = self._save_unified_threads()
+                if not saved_ok:
+                    # Persist failed: acking here would consume the row
+                    # while only the in-memory copy exists. Roll the state
+                    # back to the disk truth and dispatch the row normally.
+                    _adaptive_restore(st, pre)
+                    logger.warning(
+                        "unified state persist failed — %r falls through "
+                        "to a normal dispatch instead of buffering",
+                        unified_name,
+                    )
+                    return source, routing_ctx, receipt_key, text, None
                 if act == "flush":
                     # Flush-on-entry: the bundle (including THIS
                     # message) rides the current dispatch = ONE turn.
                     # Swap the message text for the bundle and let the
                     # normal dispatch path build the event + routing ctx.
+                    # Failure re-arm: the flushed entries (pre-note buffer
+                    # + this message) go into the funnel's recovery context
+                    # — a throwaway render must never cost the buffered
+                    # material (round-7 review). Reconstruct from the
+                    # snapshot; the machine already emptied the buffer.
+                    import time as _t
+                    flushed = [dict(e) for e in (pre.get("buffer") or [])]
+                    flushed.append({"ts": _t.time(), "sender": sender,
+                                    "text": text})
+                    self._entry_flush_context = {
+                        "name": unified_name,
+                        "entries": flushed,
+                        "window": float(self._buffer_profile_frequency(bridge)["digest_window"]),
+                    }
                     text = detail
                 elif act == "buffer":
                     # "flip": the message opened the window (threshold
@@ -879,6 +954,9 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     self._record_dispatched_id(
                         bridge, data.get("id") or data.get("message_id") or ""
                     )
+                    _mid = str(data.get("id") or data.get("message_id") or "")
+                    if _mid:
+                        self._active_pending_ids.add(f"{bridge}~{_mid}")
                     self._unlink_inbox_file(filepath)
                     terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,

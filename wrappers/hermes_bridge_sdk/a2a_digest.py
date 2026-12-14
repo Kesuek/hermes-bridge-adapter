@@ -138,6 +138,20 @@ def _bundle_id(peer: str, text: str, basis: str = "") -> str:
     return f"a2a_digest_{digest[:12]}"
 
 
+def _entry_recovery_id(entry: dict) -> str:
+    """Stable recovery identity for a legacy pending entry: its explicit
+    id, or — for the pre-P3 format that carries none — the same
+    deterministic bundle hash the re-write mints (peer+text)."" only when
+    the entry is not recoverable at all (no peer/text)."""
+    entry_id = str(entry.get("id") or "").strip()
+    if entry_id:
+        return entry_id
+    peer = str(entry.get("peer") or "").strip()
+    text = str(entry.get("text") or "").strip()
+    if peer and text:
+        return _bundle_id(peer, text)
+    return ""
+
 def _entry_sig(e: dict) -> tuple:
     """Comparable signature of one buffer entry (id, full ts, sender, text)."""
     return (str(e.get("id") or ""), repr(float(e.get("ts") or 0.0)),
@@ -161,8 +175,12 @@ class A2aDigest:
     write; the core receives only single-or-bundle files."""
 
     def __init__(self, bridge_dir: Path, bridge: str = "a2a"):
+        if bridge_dir is None or (isinstance(bridge_dir, str) and not bridge_dir.strip()):
+            raise ValueError(
+                "A2aDigest requires a bridge directory — a no-dir engine "
+                "would ack buffered traffic it can never recover")
         self._bridge = bridge
-        self._bridge_dir = Path(bridge_dir) if bridge_dir else None
+        self._bridge_dir = Path(bridge_dir)
         self._states: Optional[dict] = None
         self._bundled_ids: Optional[list] = None  # disposition ring (lazy)
         self._stale_resets: set = set()  # peers whose reset failed to persist
@@ -480,7 +498,7 @@ class A2aDigest:
         if not parsed:
             return  # absent or corrupt: nothing durable to advance
         bundles, rec = parsed
-        bundle_ids = {str(b.get("id") or "").strip() for b in bundles}
+        bundle_ids = {_entry_recovery_id(b) for b in bundles}
         new = [i for i in ids if i and i in bundle_ids and i not in rec]
         if not new:
             return
@@ -607,10 +625,12 @@ class A2aDigest:
             peer, text, lines or 1, msg_id=msg_id, chat_type=chat_type,
             extra_meta={"a2a_digest_recovered": True},
         )
-        if path is not None and entry_id:
+        if path is not None:
             # disposition: this entry is confirmed re-written — take()
-            # never returns it again
-            self._remember_bundled([{"id": entry_id}])
+            # never returns it again. Id-less entries stamp their
+            # deterministic synthetic identity (the one the take filter
+            # computes), so they complete recovery too.
+            self._remember_bundled([{"id": _entry_recovery_id(entry)}])
         return path
 
     # ── emissions ledger (crash recovery for the emit/flush window) ──
@@ -639,11 +659,13 @@ class A2aDigest:
             # the file is repaired.
             raise OSError(f"emissions ledger corrupt — refuse to overwrite ({e})")
         records = parsed.get("records") if isinstance(parsed, dict) else parsed
-        if not isinstance(records, list):
-            # Valid JSON with a wrong schema (dict "records", null, …) is
-            # corrupt, not empty — guessing would overwrite unresolved records.
+        if not isinstance(records, list) or any(
+                not isinstance(r, dict) for r in records):
+            # Valid JSON with a wrong schema (dict "records", null, stray
+            # scalar entries…) is corrupt, not filterable — filtering would
+            # silently shrink the ledger and the next append overwrites it.
             raise OSError("emissions ledger schema mismatch — refuse to overwrite")
-        return [r for r in records if isinstance(r, dict)]
+        return records
 
     def _read_emissions(self) -> list:
         if self._bridge_dir is None:
@@ -846,13 +868,23 @@ class A2aDigest:
                 seen.add(bid)
             merged.append(b)
         # confirmed re-writes never come back: the disposition ring AND the
-        # tombstone's durable "recovered" progress both count as confirmed
+        # tombstone's durable "recovered" progress both count as confirmed.
+        # Entries WITHOUT an id get the same deterministic identity the
+        # re-write mints (hash of peer+text) — legacy id-less rows progress
+        # instead of being re-offered forever.
         unconfirmed = [
             b for b in merged
-            if not (str(b.get("id") or "").strip()
-                    and (str(b.get("id")).strip() in self._bundled()
-                         or str(b.get("id")).strip() in tomb_recovered))
+            if not (_entry_recovery_id(b)
+                    and (_entry_recovery_id(b) in self._bundled()
+                         or _entry_recovery_id(b) in tomb_recovered))
         ]
+        if corrupt_sources:
+            # Fail-safe ordering: NEVER merge/rename/unlink while a corrupt
+            # source sits in play — the merge would overwrite the corrupt
+            # tombstone and unlink its main, destroying unknown data that
+            # the log above promises to keep. The main entries re-offer on
+            # the next take (the core's dedupe collapses the retry).
+            return unconfirmed
         if main.exists():
             if tomb.exists():
                 # Persist the MERGED set under the tombstone BEFORE retiring
@@ -862,8 +894,13 @@ class A2aDigest:
                 # stay untouched on failure; the next take retries.
                 try:
                     tomb.parent.mkdir(parents=True, exist_ok=True)
-                    write_private(
-                        tomb, json.dumps({"bundles": merged}, ensure_ascii=False))
+                    write_private(tomb, json.dumps(
+                        {"bundles": merged,
+                         # carried over: durable recovery progress must
+                         # survive the merge (a reset would re-deliver the
+                         # already-confirmed entries)
+                         "recovered": sorted(tomb_recovered)},
+                        ensure_ascii=False))
                     main.unlink()
                 except OSError as e:
                     logger.warning(
@@ -921,12 +958,30 @@ class A2aDigest:
             )
             return None
         if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
+            bundles = parsed["bundles"]
+            if any(not isinstance(b, dict) for b in bundles):
+                # A non-dict in the bundles list is CORRUPT data, not a
+                # filterable entry — dropping it would retire real content.
+                logger.warning(
+                    "a2a digest: pending file bundles schema mismatch — "
+                    "kept unchanged")
+                return None
             rec = parsed.get("recovered")
-            rec_ids = ([str(x) for x in rec if isinstance(x, str)]
-                       if isinstance(rec, list) else [])
-            return ([b for b in parsed["bundles"] if isinstance(b, dict)],
-                    rec_ids)
+            if rec is None:
+                rec = []  # legacy tombstone without the field
+            if not isinstance(rec, list) or any(
+                    not isinstance(x, str) for x in rec):
+                logger.warning(
+                    "a2a digest: pending file progress schema mismatch — "
+                    "kept unchanged")
+                return None
+            return bundles, rec
         if isinstance(parsed, list):
-            return [b for b in parsed if isinstance(b, dict)], []
+            if any(not isinstance(b, dict) for b in parsed):
+                logger.warning(
+                    "a2a digest: pending file bundles schema mismatch — "
+                    "kept unchanged")
+                return None
+            return parsed, []
         logger.warning("a2a digest: pending file schema mismatch — kept unchanged")
         return None

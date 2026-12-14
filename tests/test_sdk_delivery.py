@@ -302,8 +302,9 @@ def test_write_inbox_preserves_wrapper_id(tmp_path):
 
 
 def test_write_inbox_id_less_payload_end_to_end_dedup(tmp_path):
-    """End-to-end: SDK-stamped id survives into the adapter's dedup map
-    (a re-poll of the same file is suppressed)."""
+    """End-to-end: SDK-stamped id survives into the adapter's dedup map.
+    Two-phase (round-10): the pending pre-stamp does NOT drop the
+    crash-window retry; the CONFIRMED id (after a completed turn) does."""
     ROOT = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(ROOT))
     from test_unified import _make_adapter
@@ -315,10 +316,13 @@ def test_write_inbox_id_less_payload_end_to_end_dedup(tmp_path):
 
     adapter_root = tmp_path / "adapter"
     (adapter_root / "bridge").mkdir(parents=True)
-    from gateway.config import PlatformConfig
     from adapter import BridgeAdapter
+    from gateway.config import PlatformConfig
     cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(adapter_root / "bridge")})
     a = BridgeAdapter(cfg)
     a._record_dispatched_id("talk", stamped)
-    # Simulate the crash-window retry: the same file is re-poll'ed.
+    # Pending: the crash-window retry re-dispatches (no-loss).
+    assert not a._is_duplicate("talk", json.loads(p.read_text()))
+    a._promote_dispatched_id(f"talk~{stamped}")
+    # Confirmed: the re-poll now suppresses.
     assert a._is_duplicate("talk", json.loads(p.read_text()))

@@ -49,7 +49,7 @@ class UnifiedMixin:
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Bad unified_threads.json: %s", e)
 
-    def _save_unified_threads(self) -> None:
+    def _save_unified_threads(self) -> bool:
         """Persist unified threads to ``unified_threads.json``.
 
         Atomic write (temp file + rename) so a concurrent write from another
@@ -57,11 +57,14 @@ class UnifiedMixin:
         asyncio loop, but the poll loop and command handlers interleave, and
         two bridges can dispatch near-simultaneously — a plain ``write_text``
         would risk a torn write. (Review finding 2026-08-10.)
-        """
+
+        Returns the write outcome (round-10): buffering callers MUST check
+        it — acking a buffered message whose state was not persisted would
+        consume the row while only the in-memory copy exists."""
         p = self._unified_path()
         if not p:
-            return
-        self._atomic_write_json(p, self._unified_threads)
+            return False
+        return bool(self._atomic_write_json(p, self._unified_threads))
 
     # ── Identity map (T-062) ─────────────────────────────────────────────
 

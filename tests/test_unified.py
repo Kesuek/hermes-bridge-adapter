@@ -1973,8 +1973,13 @@ def test_identity_claim_does_not_leak_code_to_claimer(tmp_path):
 def test_dedup_record_roundtrip(tmp_path):
     a = _make_adapter(tmp_path)
     a._record_dispatched_id("imsg", "msg_abc")
-    # Key is namespaced per bridge.
+    # Two-phase: the pre-stamp is PENDING; only the promotion (after a
+    # completed turn) writes the confirmed namespaced key.
+    assert "pi~imsg~msg_abc" in a._dedup_map
+    assert not a._is_duplicate("imsg", {"id": "msg_abc"})
+    a._promote_dispatched_id("imsg~msg_abc")
     assert "imsg~msg_abc" in a._dedup_map
+    assert "pi~imsg~msg_abc" not in a._dedup_map
     # Reload from disk (simulating a restart).
     a._load_dedup_map()
     assert a._is_duplicate("imsg", {"id": "msg_abc"})
@@ -2042,6 +2047,7 @@ def test_dedup_ttl_and_cap(tmp_path):
 def test_dedup_bridge_namespacing(tmp_path):
     a = _make_adapter(tmp_path)
     a._record_dispatched_id("imsg", "m1")
+    a._promote_dispatched_id("imsg~m1")
     # Same local id on a different bridge is NOT a duplicate.
     assert not a._is_duplicate("talk", {"id": "m1"})
     assert a._is_duplicate("imsg", {"id": "m1"})

@@ -345,7 +345,11 @@ write_inbox_private(BRIDGE, build_inbox_msg(raw, ...))
 
 **The wrapper owns the engine duty cycle** — the engine never ticks
 itself: run a periodic loop that drains legacy pending bundles and
-flushes due windows, otherwise nothing moves without fresh traffic:
+flushes due windows, otherwise nothing moves without fresh traffic.
+The tick loop must reuse the SAME `A2aDigest` instance your ingress
+feeds `note()` with — a second instance holds its own cached state and
+would flush someone else's view — and access must stay serialized
+(one loop, or a lock around `note`/`flush_due`/`take_legacy_pending`):
 
 ```python
 digest = A2aDigest(BRIDGE_DIR, bridge="a2a")

@@ -1144,3 +1144,111 @@ def test_recovery_progress_outlives_the_ring(tmp_path):
         if not got:
             break
     assert not (main.with_name(main.name + ".recovered")).exists() and not main.exists()
+
+
+# ── round 10: constructor strictness, deeper schema fail-closed, merge ────
+
+
+def test_engine_rejects_missing_bridge_dir():
+    """A no-dir engine acks traffic it can never recover — None/empty is a
+    constructor error, not a silent fallback."""
+    import pytest
+    with pytest.raises(ValueError):
+        A2aDigest(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        A2aDigest("")  # type: ignore[arg-type]
+
+
+def test_emissions_non_dict_record_is_fail_closed(tmp_path):
+    """A records LIST holding a non-dict entry is corrupt, not filterable:
+    guessing would drop the ledger's real entries (overwrite on append)."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    ep = d._emissions_path()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    ep.write_text('{"records": ["unknown-data"]}', encoding="utf-8")
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_text("utf-8") == '{"records": ["unknown-data"]}'
+
+
+def test_tombstone_non_dict_bundle_is_fail_safe(tmp_path):
+    """A tombstone whose bundles list holds a non-dict entry is corrupt:
+    it is kept and never retired, never silently emptied."""
+    d = A2aDigest(_bridge(tmp_path))
+    tomb = (d._bridge_dir / "a2a_pending_bundles.json").with_name(
+        "a2a_pending_bundles.json.recovered")
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    tomb.write_text('{"bundles": ["unknown-data"]}', encoding="utf-8")
+    d.take_legacy_pending()
+    assert tomb.exists()
+    assert tomb.read_text("utf-8") == '{"bundles": ["unknown-data"]}'
+
+
+def test_merge_preserves_tombstone_progress(tmp_path):
+    """Merging a fresh main file into a tombstone must carry the durable
+    recovered progress over — previously it reset to [] and re-delivered
+    already-confirmed entries (301 for the price of 1)."""
+    confirmed = [
+        {"id": f"r{i:04d}", "ts": 1700000000.0 + i, "peer": "P1",
+         "chat_type": "thread", "text": f"m{i}"}
+        for i in range(3)
+    ]
+    fresh = [{"id": "r9001", "ts": 1700000010.0, "peer": "P1",
+              "chat_type": "thread", "text": "new"}]
+    d = A2aDigest(_bridge(tmp_path))
+    main = d._bridge_dir / "a2a_pending_bundles.json"
+    tomb = main.with_name(main.name + ".recovered")
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps(
+        {"bundles": confirmed, "recovered": [b["id"] for b in confirmed]},
+        ensure_ascii=False))
+    write_private(main, json.dumps({"bundles": fresh}, ensure_ascii=False))
+    got = d.take_legacy_pending()                 # merge pass
+    ids = [str(b.get("id")) for b in got]
+    assert ids == ["r9001"], ids                  # confirmed entries stay gone
+    for b in got:
+        d.write_legacy_bundle(b)
+    assert d.take_legacy_pending() == []          # fully done
+    assert not main.exists() and not tomb.exists()
+
+
+def test_corrupt_tomb_blocks_merge_and_keeps_sources(tmp_path):
+    """Main + corrupt tombstone: take neither merges (would overwrite the
+    corrupt data), renames nor unlinks — sources stay verbatim and the
+    main entries re-offer on the next take (core dedupes)."""
+    d = A2aDigest(_bridge(tmp_path))
+    main = d._bridge_dir / "a2a_pending_bundles.json"
+    tomb = main.with_name(main.name + ".recovered")
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    tomb.write_text("{ bundles: [ { broken", encoding="utf-8")
+    fresh = [{"id": "r9002", "ts": 1700000011.0, "peer": "P1",
+              "chat_type": "thread", "text": "fresh"}]
+    write_private(main, json.dumps({"bundles": fresh}, ensure_ascii=False))
+    main_bytes = main.read_bytes()
+    tomb_bytes = tomb.read_bytes()
+    got = d.take_legacy_pending()
+    assert [str(b.get("id")) for b in got] == ["r9002"]   # main still offered
+    assert main.read_bytes() == main_bytes                # NOT renamed/unlinked
+    assert tomb.read_bytes() == tomb_bytes                # corrupt data kept
+    assert d.take_legacy_pending()[0]["id"] == "r9002"    # re-offers on retry
+
+
+def test_idless_recovery_entry_completes(tmp_path):
+    """Legacy entries WITHOUT an id get a stable synthetic identity:
+    write→stamp→retake retires the tombstone after ONE delivery instead
+    of re-offering the same entry forever."""
+    d = A2aDigest(_bridge(tmp_path))
+    main = d._bridge_dir / "a2a_pending_bundles.json"
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps({"bundles": [
+        {"ts": 1700000012.0, "peer": "P1", "chat_type": "thread",
+         "text": "no id here"}]}, ensure_ascii=False))
+    got = d.take_legacy_pending()
+    assert len(got) == 1
+    for b in got:
+        d.write_legacy_bundle(b)
+    assert d.take_legacy_pending() == []
+    tomb = main.with_name(main.name + ".recovered")
+    assert not main.exists() and not tomb.exists()

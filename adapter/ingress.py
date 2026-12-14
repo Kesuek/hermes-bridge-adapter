@@ -157,15 +157,28 @@ class IngressMixin:
             logger.warning("Bad dedup_map.json: %s", e)
 
     def _record_dispatched_id(self, bridge: str, local_id: str) -> None:
-        """Record a dispatched inbound message id, with TTL prune.
+        """Pre-stamp a dispatched inbound message id as PENDING.
 
         Mirrors the reply-map persistence pattern: prune entries older than
         ``DEDUP_TTL`` on save, hard cap as second safety net. The dedup key
         is ``bridge~local_id`` — local ids are only unique per bridge.
-        """
+
+        Two-phase ledger (round-10): the pending entry does NOT suppress
+        across a restart — only the confirmation (``_promote_dispatched_id``
+        after the pipeline completed) drops later copies. A crash between
+        the pre-stamp and the turn retries the file instead of consuming
+        it; loop-breaking still holds because the promotion happens between
+        two sequential poll files."""
         if not local_id:
             return
-        self._record_seen_key(f"{bridge}~{local_id}")
+        self._record_seen_key(self.DEDUP_ID_PENDING_PREFIX + f"{bridge}~{local_id}")
+
+    def _promote_dispatched_id(self, raw_key: str) -> None:
+        """Confirm a pending dispatched id: handled without exception."""
+        if not raw_key:
+            return
+        self._dedup_map.pop(self.DEDUP_ID_PENDING_PREFIX + raw_key, None)
+        self._record_seen_key(raw_key)
 
     def _record_seen_key(self, raw_key: str) -> None:
         """Record one seen-dedup key with TTL prune + cap + persist.
@@ -221,9 +234,12 @@ class IngressMixin:
     # the same ``dedup_map.json`` ledger as the id dedup, namespaced ``dk~``.
     DEDUP_KEY_PREFIX = "dk~"
     DEDUP_PENDING_PREFIX = "pk~"
+    DEDUP_ID_PENDING_PREFIX = "pi~"
     # per-call pre-stamp plumbing: set while an inbox file is in the
     # pipeline, consumed by the poll loop (promote or release)
     _active_pending_key: str | None = None
+    _active_pending_ids: set = set()        # pending wrapper-id keys
+    _entry_flush_context: dict | None = None  # flush-on-entry re-arm data
 
     @staticmethod
     def _mint_dedupe_key(gateway_msg_id: str) -> str:
@@ -278,6 +294,62 @@ class IngressMixin:
         p = self._dedup_map_path()
         if p:
             self._atomic_write_json(p, self._dedup_map)
+
+    def _release_dispatched_id(self, raw_key: str) -> None:
+        """Release a pending dispatched id after a pipeline exception (the
+        retry re-stamps it — no-loss mirror of the two-phase dedupe key)."""
+        if not raw_key:
+            return
+        self._dedup_map.pop(self.DEDUP_ID_PENDING_PREFIX + raw_key, None)
+        p = self._dedup_map_path()
+        if p:
+            self._atomic_write_json(p, self._dedup_map)
+
+    def _confirm_dispatched_ids(self) -> None:
+        """Confirm every pending dispatched id of the completed call."""
+        for key in list(self._active_pending_ids):
+            self._promote_dispatched_id(key)
+        self._active_pending_ids.clear()
+
+    def _release_dispatched_ids(self) -> None:
+        """Release every pending dispatched id after an exception."""
+        for key in list(self._active_pending_ids):
+            self._release_dispatched_id(key)
+        self._active_pending_ids.clear()
+
+    def _rearm_entry_flush(self) -> None:
+        """At-least-once for the flush-on-entry path: a failed dispatch on
+        the entry's own turn must not cost the flushed buffer material —
+        re-arm it as an open digesting window and persist (best effort)."""
+        ctx = self._entry_flush_context
+        self._entry_flush_context = None
+        if not ctx:
+            return
+        name = ctx.get("name") or ""
+        thread = self._unified_threads.get(name)
+        if not isinstance(thread, dict):
+            logger.warning(
+                "entry-flush re-arm: thread %r gone — entries are in the "
+                "context log", name)
+            return
+        st = self._adaptive_state(name)
+        if not float(st.get("cooldown_until", 0.0) or 0.0) and not st.get("buffer"):
+            # the render's reset survived as disk truth; restore
+            st["buffer"] = list(ctx.get("entries") or [])
+            st["state"] = "digesting"
+            st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
+            saved = self._save_unified_threads()
+            logger.warning(
+                "entry-flush re-armed %d entries for %r (persist=%s)",
+                len(st["buffer"]), name, saved)
+        else:
+            # a later note already re-opened the window: MERGE in front so
+            # both deliveries are covered (same rule as the timer re-arm)
+            st.setdefault("buffer", [])[:0] = [
+                dict(e) for e in (ctx.get("entries") or [])]
+            st["state"] = "digesting"
+            st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
+            self._save_unified_threads()
 
     # ── Polling ─────────────────────────────────────────────────────
 

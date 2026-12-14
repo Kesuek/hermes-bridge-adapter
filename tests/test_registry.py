@@ -432,15 +432,13 @@ def test_poll_all_transient_error_survives_and_reprocesses(tmp_path):
     assert healthy.await_count == 1
 
 
-def test_poll_all_retry_with_wrapper_id_drops_duplicate(tmp_path):
-    """Pin: the pre-stamped wrapper-id tradeoff is untouched.
-
-    A message WITH a stable id gets pre-stamped before dispatch; a retry
-    after a transient failure therefore lands in the dedupe gate
-    (``duplicate_id`` receipt + unlink) instead of a second agent turn.
-    That is the documented at-least-once/loss tradeoff — the guard only
-    heals the seen-tombstone, it does not weaken the pre-stamp.
-    """
+def test_poll_all_retry_with_wrapper_id_redispatches(tmp_path):
+    """Pin (revised, round-10): the wrapper-id pre-stamp is TWO-PHASE like
+    the dedupe-key ledger — a FAILED turn releases the pending id so the
+    retry reaches the handler (no-loss, at-least-once); a COMPLETED turn
+    confirms the id so wrapper retries and crash re-polls still drop as
+    duplicate. The old once-only loss tradeoff was accepted 2026-12-12 and
+    deliberately revoked when the review proved the loss window."""
     a = _make_adapter(tmp_path)
     reg = a._bridge_dir / "registry"
     reg.mkdir()
@@ -449,25 +447,110 @@ def test_poll_all_retry_with_wrapper_id_drops_duplicate(tmp_path):
 
     inbox = a._bridge_dir / "inbox" / "imsg"
     inbox.mkdir(parents=True, exist_ok=True)
-    (inbox / "msg.json").write_text(
-        '{"id":"m1","sender":"u1","text":"hi","chat":{"id":"c1","type":"direct"}}',
-        encoding="utf-8",
-    )
+    payload = ('{"id":"w1","sender":"u1","text":"hi",'
+               '"chat":{"id":"c1","type":"direct"}}')
+    (inbox / "msg.json").write_text(payload, encoding="utf-8")
 
-    a.handle_message = AsyncMock(side_effect=RuntimeError("transient"))
-    asyncio.run(a._poll_all())
-    # file retained for retry (the fix), but the id is pre-stamped:
-    assert (inbox / "msg.json").exists()
-    assert a.handle_message.await_count == 1
+    class _Transient(Exception):
+        pass
 
-    # Retry: dedupe gate drops it — no second handle_message, no file.
-    a.handle_message = AsyncMock()
+    failing = AsyncMock(side_effect=_Transient("backend hiccup"))
+    a.handle_message = failing
+    asyncio.run(a._poll_all())            # turn fails
+    assert failing.await_count == 1
+    assert (inbox / "msg.json").exists()  # file survives for the retry
+
+    healthy = AsyncMock()
+    a.handle_message = healthy
     asyncio.run(a._poll_all())
+    assert healthy.await_count == 1       # the retry REACHED the handler
     assert not (inbox / "msg.json").exists()
-    assert a.handle_message.await_count == 0  # dedupe drops BEFORE dispatch
+
+    # completed turn → id confirmed: a re-poll with the SAME id drops
+    (inbox / "replay.json").write_text(payload, encoding="utf-8")
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1
+    assert not (inbox / "replay.json").exists()
 
 
-# ── Task 3: BridgeConfig from manifest + _validate_target ────────────
+def test_entry_flush_failure_re_arms_buffered_entries(tmp_path):
+    """Flush-on-entry rides the current dispatch; when the turn THROWS the
+    flushed (already rendered, persisted empty) entries must re-arm as a
+    digesting window — old material retries instead of vanishing."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    a.handle_message = AsyncMock()
+    a._is_user_allowed = lambda bridge, uid: True
+    a._unified_threads["team"] = {
+        "name": "team", "created_at": "2026-12-14T00:00:00+01:00",
+        "created_by": "u1", "aliases": [], "mode": "participant",
+        "members": {"imsg:tc": {"handle": "u1", "addresses": []}},
+    }
+    st = a._adaptive_state("team")
+    st["state"] = "digesting"
+    st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": "OLD"}]
+    st["digest_until"] = 0.0
+    st["cooldown_until"] = 0.0
+    a._save_unified_threads()
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    data = {"id": "m77", "sender": "u1", "text": "new",
+            "chat": {"id": "tc", "type": "direct", "name": "team"}}
+    row = inbox / "m77.json"
+    row.write_text(json.dumps(data), encoding="utf-8")
+
+    called = {"texts": []}
+    class _Raiser:
+        async def __call__(self, event):
+            called["texts"].append(getattr(event, "text", ""))
+            raise RuntimeError("gateway hiccup")
+    a.handle_message = _Raiser()
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        pass
+    # the OLD entry is re-armed on disk, not lost
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert back["buffer"], "re-armed buffer must be non-empty"
+    assert any(e.get("text") == "OLD" for e in back["buffer"])
+    assert back["state"] == "digesting"
+
+
+def test_silent_buffer_persist_failure_falls_through_to_dispatch(tmp_path):
+    """A failed persist must NEVER ack a buffered message: the row stays
+    dispatched normally (turn happens, file linked, delivered receipt) and
+    the in-memory buffer rolls back to the disk truth."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    a.handle_message = AsyncMock()
+    a._is_user_allowed = lambda bridge, uid: True
+    a._unified_threads["team"] = {
+        "name": "team", "created_at": "2026-12-14T00:00:00+01:00",
+        "created_by": "u1", "aliases": [], "mode": "silent",
+        "members": {"imsg:tc": {"handle": "u1", "addresses": []}},
+    }
+    a._atomic_write_json = lambda *a, **k: False   # disk full
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    data = {"id": "m88", "sender": "u1", "text": "read along",
+            "chat": {"id": "tc", "type": "direct", "name": "team"}}
+    row = inbox / "m88.json"
+    row.write_text(json.dumps(data), encoding="utf-8")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert a.handle_message.await_count == 1      # dispatched, not swallowed
+    assert rec.get("delivered_to_agent") is True  # normal receipt
+    assert not rec.get("drop_reason")
+    st = a._unified_threads["team"].get("_adaptive") or {}
+    assert not (st.get("buffer") or [])           # rollback to disk truth
 
 
 def test_bridge_config_from_manifest():
@@ -999,3 +1082,7 @@ def test_poll_all_retry_with_dedupe_key_redispatches_after_failure(tmp_path):
     drops = [json.loads(l) for l in receipt_lines
              if json.loads(l).get("file") == "dup.json"]
     assert drops and drops[0]["drop_reason"] == "dedupe_key_seen"
+
+
+
+
