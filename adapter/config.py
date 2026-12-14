@@ -35,7 +35,7 @@ STATUS_POLL_INTERVAL = 60  # 1min
 REGISTRY_POLL_INTERVAL = 5.0  # seconds
 REGISTRY_DIR_NAME = "registry"
 MANIFEST_FIELDS = ["name", "service", "host", "target_format", "capabilities"]
-# T-183: whitelist for the manifest-declared ``inbound_rules`` echo hook.
+# whitelist for the manifest-declared ``inbound_rules`` echo hook.
 # Drop-only by design — a wrapper may narrow what reaches the core, never
 # widen what is authorized (authorization stays core-owned, no hook).
 INBOUND_RULE_KEYS = ("echo_marker", "drop_empty_from", "drop_own_sender")
@@ -45,7 +45,7 @@ INBOUND_RULE_KEYS = ("echo_marker", "drop_empty_from", "drop_own_sender")
 # gets rejected with an auto notice, whose delivery the a2a-service then
 # mirrors back — the double-echo loop).
 A2A_AGENT_SERVICE = "a2a-service"
-# T-184 caps for manifest agent_instructions (operator context, fails
+# caps for manifest agent_instructions (operator context, fails
 # soft: overflow warns once and truncates — never blocks registration).
 AGENT_INSTRUCTION_MAX_LINES = 3
 AGENT_INSTRUCTION_MAX_CHARS = 500
@@ -116,7 +116,7 @@ class BridgeManifest:
     presence in ``registry/`` means the bridge is registered, removing the
     file deregisters it. ``target_format`` declares which target shapes the
     bridge accepts (used by :meth:`accepts_target` as the basis for the
-    routing check prepared in T-050; full fallback logic lands in T-053).
+    routing check; the full fallback logic lives in ``send``).
     """
 
     def __init__(
@@ -134,10 +134,10 @@ class BridgeManifest:
         self.host = host or ""
         self.target_format = list(target_format) if target_format else []
         self.capabilities = list(capabilities) if capabilities else []
-        # T-183: manifest-declared ingest echo rules (drop-only). Defaults
+        # manifest-declared ingest echo rules (drop-only). Defaults
         # to empty — a manifest without rules behaves exactly like before.
         self.inbound_rules = dict(inbound_rules) if inbound_rules else {}
-        # T-184: optional operator instructions that ride on the NORMAL
+        # optional operator instructions that ride on the NORMAL
         # per-bridge dispatch footer only (unified threads are exempt).
         self.agent_instructions = list(agent_instructions) if agent_instructions else []
 
@@ -173,16 +173,16 @@ class BridgeManifest:
 
 
 def _safe_manifest_field(value: str, field: str) -> str:
-    """Reject path traversal / separators in a manifest string field (T-072).
+    """Reject path separators, dot components or traversal in a manifest field.
 
     Manifest fields like ``service`` are identifiers, not paths. A value
-    with ``..`` or a path separator (``/``, ``\\\\``) could be used to name
+    with ``..``, a bare ``.`` component or a path separator (``/``, ``\\\\``) could be used to name
     a bridge with a traversal string that later flows into filesystem
     construction (e.g. status/ or media/ paths built from the bridge name,
     or downstream tools that treat ``service`` as a path). Reject such
     values by raising ValueError so ``scan_registry`` skips the manifest.
 
-    ``host`` is exempt (T-092): it is a network endpoint (``https://…``),
+    ``host`` is exempt: it is a network endpoint (``https://…``),
     never flows into filesystem path construction, and URL-legal values
     like ``https://cloud.example`` must not be rejected.
     """
@@ -195,27 +195,48 @@ def _safe_manifest_field(value: str, field: str) -> str:
                 f"Manifest field {field!r} must not contain traversal (got {value!r})"
             )
         return value
-    # Reject any path separator or traversal component.
-    if "/" in value or "\\" in value or ".." in value:
+    # Reject path separators, traversal components and bare dot
+    # components: the value lands in filesystem paths (status/ and
+    # media/<name> subtrees, delivery_receipts/<name>.jsonl) — '.' would
+    # resolve a <name> subtree onto the shared root and an unregister
+    # would rmtree that root (every bridge's data with it).
+    if ("/" in value or "\\" in value or ".." in value
+            or value.strip() == "."):
         raise ValueError(
-            f"Manifest field {field!r} must not contain path separators or "
-            f"traversal (got {value!r})"
+            f"Manifest field {field!r} must not contain path separators, "
+            f"dot components or traversal (got {value!r})"
         )
     return value
 
 
 def _mkdir_private(path: Path) -> None:
-    """Create ``path`` with guaranteed owner-only permissions (review S-F3).
+    """Create ``path`` with guaranteed owner-only permissions.
 
     ``path.mkdir()`` without a mode derives permissions from the process
     umask: an adapter launched under a permissive umask would create the
-    per-bridge data directories group/world-accessible. ``chmod`` AFTER
-    mkdir is umask-independent (unlike ``mkdir(mode=...)``, whose mode is
-    AND-ed with the umask) and re-tightens pre-existing directories on
-    every call, so dirs created by older adapter versions are closed the
-    next time they are used.
+    per-bridge data directories group/world-accessible. Every directory
+    this helper CREATES — the leaf and each missing intermediate — is
+    chmod'ed 0700 right away (a writable parent would let a local user
+    rename or replace the private leaf); pre-existing directories are
+    left untouched (shared roots stay shared). ``chmod`` AFTER mkdir is
+    umask-independent (unlike ``mkdir(mode=...)``, whose mode is AND-ed
+    with the umask) and the leaf is re-tightened on every call, so dirs
+    created by older adapter versions are closed the next time they are
+    used.
     """
-    path.mkdir(parents=True, exist_ok=True)
+    missing: list[Path] = []
+    cur = path
+    while True:
+        if cur.exists():
+            break
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        d.mkdir(exist_ok=True)
+        os.chmod(d, 0o700)
     os.chmod(path, 0o700)
 
 
@@ -230,7 +251,7 @@ def load_manifest(data: dict) -> BridgeManifest:
     name = str(data.get("name", "")).strip()
     if not name:
         raise ValueError("Manifest missing 'name'")
-    # S-F1: the name is a filesystem component — the reconcile loop builds
+    # the name is a filesystem component — the reconcile loop builds
     # inbox/outbox/status/media/<name> subtrees (and rmtree's status/media on
     # unregister), delivery writes delivery_receipts/<name>.jsonl, and the
     # name comes from the YAML *content*, not the file's own registry/
@@ -255,7 +276,7 @@ def load_manifest(data: dict) -> BridgeManifest:
         return [str(val)]
 
     def _as_inbound_rules(raw) -> dict:
-        """Parse + validate manifest ``inbound_rules`` (T-183).
+        """Parse + validate manifest ``inbound_rules``.
 
         Drop-only whitelist: unknown/misdirected keys are ignored with a
         warning (fail-permissive for shaping, never for authorization —
@@ -301,7 +322,7 @@ def load_manifest(data: dict) -> BridgeManifest:
         return rules
 
     def _as_agent_instructions(raw) -> list:
-        """Parse + cap manifest ``agent_instructions`` (T-184).
+        """Parse + cap manifest ``agent_instructions``.
 
         Accepts a single string (newlines split into lines) or a list of
         strings. Capped at ``AGENT_INSTRUCTION_MAX_LINES`` lines and
@@ -361,9 +382,9 @@ def read_manifest(path: Path) -> BridgeManifest:
 
 
 def _qualified_user_id(bridge: str, user_id: str) -> str:
-    """Return the bridge-qualified sender id (``<bridge>~<id>``), T-180.
+    """Return the bridge-qualified sender id (``<bridge>~<id>``).
 
-    Mirrors the routable chat_id convention (T-056): a sender on the mail
+    Mirrors the routable chat_id convention: a sender on the mail
     bridge becomes ``mail~sender@example.com``, an iMessage handle
     ``imsg~user@example.com``. This is what the gateway allowlist
     matches against, so operators can authorize per bridge. Already-qualified
@@ -420,7 +441,7 @@ class BridgeConfig:
     def is_user_allowed(self, user_id: str) -> bool:
         """Check if a user is allowed on this bridge.
 
-        T-182 (teknium review on PR #165859, 2026-12-08): match semantics
+        Catalog review on PR #165859 (2026-12-08): match semantics
         aligned with the core gateway gate (``authz_mixin._principal_matches_allowlist``)
         — a **qualified** entry (``<bridge>~<sender>``) authorizes only the
         identical qualified id on that bridge; a **bare** entry keeps the

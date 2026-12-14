@@ -1,11 +1,11 @@
-"""Tests for the imsg-wrapper (T-075: SCP StrictHostKeyChecking).
+"""Tests for the imsg-wrapper (SCP StrictHostKeyChecking).
 
 The wrapper file ``wrappers/imsg-wrapper.py`` uses a hyphen in its filename
 (the repo convention for wrappers — they're scripts, not importable modules),
 so we load it via ``importlib`` against the absolute file path.
 
 These tests focus on ``build_inbox_msg``'s SCP attachment pull: the SCP command
-must NOT disable SSH host-key checking (T-075). The bug pre-fix was
+must NOT disable SSH host-key checking. The bug pre-fix was
 ``StrictHostKeyChecking=no`` at the single SCP call site in the wrapper.
 """
 import importlib.util
@@ -33,11 +33,11 @@ def _load_wrapper_module():
     return mod
 
 
-# ── T-075: SCP must enforce StrictHostKeyChecking=yes ────────────────
+# ── SCP must enforce StrictHostKeyChecking=yes ────────────────
 
 
 def test_scp_pull_uses_strict_host_key_checking(monkeypatch, tmp_path):
-    """T-075 fail-beweis: the SCP attachment pull must NOT use
+    """Evidence: the SCP attachment pull must NOT use
     ``StrictHostKeyChecking=no`` and MUST use ``StrictHostKeyChecking=yes``.
 
     Pre-fix the wrapper builds the scp command with ``-o StrictHostKeyChecking=no``
@@ -88,15 +88,15 @@ def test_scp_pull_uses_strict_host_key_checking(monkeypatch, tmp_path):
     joined = " ".join(scp_calls[0])
 
     assert "StrictHostKeyChecking=no" not in joined, (
-        "SCP attachment pull must not disable host key checking (T-075); "
+        "SCP attachment pull must not disable host key checking; "
         f"got: {joined}"
     )
     assert "StrictHostKeyChecking=yes" in joined, (
-        "SCP attachment pull must enforce StrictHostKeyChecking=yes (T-075); "
+        "SCP attachment pull must enforce StrictHostKeyChecking=yes; "
         f"got: {joined}"
     )
 
-# ── T-091: watch loop must bump last_seen (history race) ────────────
+# ── watch loop must bump last_seen (history race) ────────────
 
 
 def _patch_no_subprocess(monkeypatch):
@@ -121,7 +121,7 @@ def _load_w():
 
 
 def test_bump_last_seen_updates_state(monkeypatch, tmp_path):
-    """T-091: _bump_last_seen must write the message id into last_seen.json
+    """_bump_last_seen must write the message id into last_seen.json
     so the history safety net skips already-delivered messages."""
     w = _load_w()
     monkeypatch.setattr(w, "STATE_FILE", tmp_path / "state" / "last_seen.json")
@@ -134,7 +134,7 @@ def test_bump_last_seen_updates_state(monkeypatch, tmp_path):
 
 
 def test_bump_last_seen_monotonic(monkeypatch, tmp_path):
-    """T-091: an older message id must never move last_seen backwards."""
+    """An older message id must never move last_seen backwards."""
     w = _load_w()
     monkeypatch.setattr(w, "STATE_FILE", tmp_path / "state" / "last_seen.json")
     _patch_no_subprocess(monkeypatch)
@@ -147,7 +147,7 @@ def test_bump_last_seen_monotonic(monkeypatch, tmp_path):
 
 
 def test_history_poll_skips_watch_seen_messages(monkeypatch, tmp_path):
-    """T-091 fail-beweis: after the watch loop bumps last_seen, the history
+    """Evidence: after the watch loop bumps last_seen, the history
     safety net must NOT re-write the same message to the inbox (the race
     that produced duplicate dispatches + reply_map entries).
 
@@ -186,12 +186,12 @@ def test_history_poll_skips_watch_seen_messages(monkeypatch, tmp_path):
 
     assert not written, (
         "history poll must not re-deliver a message the watch loop "
-        f"already delivered (T-091); wrote: {written}"
+        f"already delivered; wrote: {written}"
     )
 
 
 def test_history_loop_rereads_state_each_poll(monkeypatch, tmp_path):
-    """T-091 (follow-up): history_loop must reload the state file before
+    """Follow-up: history_loop must reload the state file before
     every poll — the watch loop bumps last_seen concurrently, and saving a
     stale local dict rolls the bump back (read-modify-write race that
     re-delivered msg 3481 in production)."""
@@ -214,7 +214,7 @@ def test_history_loop_rereads_state_each_poll(monkeypatch, tmp_path):
     # exception must not escape the bare thread target — Python would
     # report PytestUnhandledThreadException on every run. And the join
     # deadline fails the test LOUD instead of leaking a live history thread
-    # into later tests (full-suite flake t_11e33ee4: a leaked thread's
+    # into later tests (full-suite flake: a leaked thread's
     # sleeps landed in the node_cli backoff recorder).
     orig_save = w.save_last_seen
 
@@ -243,7 +243,7 @@ def test_history_loop_rereads_state_each_poll(monkeypatch, tmp_path):
     )
 
 
-# ── T-100: talk-wrapper saves last_seen after every inbox write ──────
+# ── talk-wrapper saves last_seen after every inbox write ──────
 
 
 def test_talk_poll_once_persists_frontier_per_write(monkeypatch, tmp_path):
@@ -284,3 +284,37 @@ def _load_wrapper_module_by_path(path, name):
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def test_send_reports_missing_attachment_as_failure(monkeypatch, tmp_path):
+    """An attachment row whose file is missing must be reported as a
+    delivery failure — the SDK drain deletes the row otherwise and the
+    attachment silently never arrives."""
+    mod = _load_wrapper_module()
+    monkeypatch.setattr(mod, "BRIDGE_DIR", tmp_path)
+    monkeypatch.setattr(mod, "resolve_chat_identifier", lambda t: "+123456")
+    sent = []
+
+    def _ok(cmd):
+        sent.append(cmd)
+        return type("R", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(mod, "ssh_run", _ok)
+    missing = {"type": "image", "path": "media/outgoing/nope.png"}
+    assert mod.send_imessage("chat@example.com", "the text", [missing]) is False
+    # the text still went out — but the row counts as failed (no silent loss)
+    assert any("--text" in c for c in sent)
+
+
+def test_send_succeeds_when_attachments_present(monkeypatch, tmp_path):
+    """Sanity: an existing attachment path keeps the success contract."""
+    mod = _load_wrapper_module()
+    bdir = tmp_path / "bridge"
+    (bdir / "media" / "outgoing").mkdir(parents=True)
+    (bdir / "media" / "outgoing" / "pic.png").write_bytes(b"x")
+    monkeypatch.setattr(mod, "BRIDGE_DIR", bdir)
+    monkeypatch.setattr(mod, "resolve_chat_identifier", lambda t: "+123456")
+    monkeypatch.setattr(mod, "ssh_run",
+                        lambda cmd: type("R", (), {"returncode": 0, "stderr": ""})())
+    att = {"type": "image", "path": "media/outgoing/pic.png"}
+    assert mod.send_imessage("chat@example.com", "the text", [att]) is True

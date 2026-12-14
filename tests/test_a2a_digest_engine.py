@@ -1,12 +1,12 @@
-"""Tests for the wrapper-side a2a digest engine (T-183 P3).
+"""Tests for the wrapper-side a2a digest engine.
 
 The engine (``wrappers/hermes_bridge_sdk/a2a_digest.py``) coalesces a2a
 requests BEFORE the inbox write: the core receives only single-message or
 bundle files and no longer holds any a2a digest code paths of its own.
 These tests pin the v2.0.1 semantics (defaults 20/25/8, cooldown 10, the
-T-080 divergence — cooldown gates flushes, never interactive singles), the
+cooldown gates flushes, never interactive singles), the
 SDK state-file pattern (atomic write + tolerant load + legacy migration)
-and the deterministic bundle id (crash-race idempotency, T-100).
+and the deterministic bundle id (crash-race idempotency).
 """
 import json
 import os
@@ -130,7 +130,7 @@ def test_burst_cap_flushes_regardless(tmp_path):
 
 
 def test_cooldown_defers_flush_but_never_the_single(tmp_path):
-    """T-080 divergence: the post-flush cooldown gates only flushes — an
+    """Cooldown divergence: the post-flush cooldown gates only flushes — an
     isolated message during cooldown still dispatches immediately."""
     d = A2aDigest(_bridge(tmp_path))
     d.note("P1", "P1", "m1")
@@ -162,7 +162,7 @@ def test_bundle_file_is_one_ordinary_inbox_json(tmp_path):
     assert msg["reply_to"] is None
     assert msg["metadata"]["a2a_digest"] is True
     assert msg["metadata"]["a2a_digest_count"] == 2  # the buffered series (m2+m3)
-    # T-274: the bundle id doubles as the ingest-ledger key
+    # the bundle id doubles as the ingest-ledger key
     assert msg["metadata"]["dedupe_key"] == msg["id"]
     assert msg["id"].startswith("a2a_digest_")
     # 0600 + no temp litter (SDK state/file contract)
@@ -229,7 +229,7 @@ def test_recent_ids_ring_is_bounded(tmp_path):
     assert data["_recent_ids"][-1] == "id299"
 
 
-# ── idempotency (T-100: ack-retry must not double-count) ─────────────
+# ── idempotency (ack-retry must not double-count) ────────────────────
 
 
 def test_retry_of_dispatched_request_is_idempotent(tmp_path):
@@ -258,7 +258,7 @@ def test_retry_of_buffered_request_is_idempotent(tmp_path):
 def test_bundle_id_stable_and_deterministic(tmp_path):
     """The bundle id is a pure function of (peer, rendered text): two
     flushes of a byte-identical buffered series produce the same file name,
-    so a crash-race rewrite overwrites in place and the core's T-100 id
+    so a crash-race rewrite overwrites in place and the core's id
     dedupe collapses any already-consumed redelivery (at-least-once)."""
     from hermes_bridge_sdk.a2a_digest import _bundle_id, _render_bundle_text
 
@@ -433,10 +433,16 @@ def test_legacy_pending_bundles_recovered(tmp_path):
     assert len(bundles) == 1
     assert bundles[0]["peer"] == "P9"
     assert bundles[0]["text"] == "recovered bundle"
-    # file handed over (renamed) — a second take finds nothing
+    # file handed over (renamed) — the tombstone keeps the entries until
+    # their re-write is confirmed: a second take RESUMES from it …
     assert (d / "a2a_pending_bundles.json.recovered").exists()
     assert not (d / "a2a_pending_bundles.json").exists()
+    assert [b["id"] for b in e.take_legacy_pending()] == ["a2ab_deadbeef"]
+    # … and once the wrapper rewrote the entry, the take returns nothing
+    # and retires the tombstone
+    assert e.write_legacy_bundle(bundles[0]) is not None
     assert e.take_legacy_pending() == []
+    assert not (d / "a2a_pending_bundles.json.recovered").exists()
 
 
 def test_legacy_pending_bare_list_shape_accepted(tmp_path):
@@ -476,3 +482,111 @@ def test_no_legacy_files_no_problem(tmp_path):
     e = A2aDigest(_bridge(tmp_path))
     assert e.take_legacy_pending() == []
     assert e.state("P1")["state"] == "active"
+
+
+# ── release findings: disposition, save failure, recovery, ids ────────
+
+
+def test_save_failure_dispatches_instead_of_acking(tmp_path, monkeypatch):
+    """A failed state persist must not produce an ack: the wrapper would
+    acknowledge a request that never persisted — a restart loses it.
+    Instead the entry is delivered standalone (at-least-once wins over
+    coalescing) and the in-memory entry is dropped."""
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1")
+    monkeypatch.setattr(d, "_save", lambda: False)
+    assert d.note("P1", "P1", "m2") == "dispatch"
+    st = d.state("P1")
+    assert [e["text"] for e in st["buffer"]] == []  # entry not left behind
+
+
+def test_bundle_flush_suppresses_standalone_retry(tmp_path):
+    """Ack retries after a bundle flush: the request id rode the bundle —
+    a retry must never re-dispatch the same content standalone (the core
+    would deliver it twice: once in the bundle, once as a single)."""
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="req1")
+    assert d.note("P1", "P1", "m2", msg_id="req2") == "buffer"
+    d.state("P1")["digest_until"] = time.time() - 1
+    assert d.note("P1", "P1", "m3", msg_id="req3") == "flush"
+    # the ack of req2 was lost — the wrapper retries it after the flush
+    assert d.note("P1", "P1", "m2", msg_id="req2") == "buffer"
+    # nothing new written: the bundle is the only inbox file so far
+    assert len(_inbox_files(tmp_path / "bridge")) == 1
+
+
+def test_burst_cap_one_flushes_on_window_open(tmp_path, monkeypatch):
+    """A2A_BURST_CAP=1: the window-opening entry already meets the cap —
+    flush immediately instead of waiting for the next request or timer."""
+    monkeypatch.setenv("A2A_BURST_CAP", "1")
+    d = A2aDigest(_bridge(tmp_path))
+    assert d.note("P1", "P1", "m1") == "dispatch"
+    assert d.note("P1", "P1", "m2") == "flush"
+    st = d.state("P1")
+    assert st["state"] == "active" and st["buffer"] == []
+
+
+def test_bundle_id_differs_across_identical_text_series(tmp_path):
+    """Two flushes whose rendered text is byte-identical but whose request
+    ids/full timestamps differ get different bundle ids — the displayed
+    HH:MM resolution alone could collide a later legitimate series into
+    the core's dedupe ledger (dropped as dedupe_key_seen)."""
+    d = A2aDigest(_bridge(tmp_path))
+    base = {
+        "state": "digesting",
+        "last_msg_ts": 0.0, "last_inbound_ts": 0.0,
+        "digest_until": 0.0, "cooldown_until": 0.0,
+    }
+    sf = tmp_path / "bridge" / "state" / "a2a_digest_states.json"
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    ts = [1700000000.0, 1700000001.0]  # same displayed HH:MM
+    buf = [
+        {"ts": ts[0], "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": ts[1], "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    sf.write_text(json.dumps({"P1": {**base, "buffer": buf}}), encoding="utf-8")
+    e1 = A2aDigest(_bridge(tmp_path))
+    e1.flush_due()
+    first = json.loads(_inbox_files(tmp_path / "bridge")[0].read_text("utf-8"))
+    buf2 = [
+        {"ts": ts[0] + 0.5, "sender": "P1", "text": "m2", "id": "r9"},
+        {"ts": ts[1] + 0.5, "sender": "P1", "text": "m3", "id": "r10"},
+    ]
+    sf.write_text(json.dumps({"P1": {**base, "buffer": buf2}}), encoding="utf-8")
+    e2 = A2aDigest(_bridge(tmp_path))
+    e2.flush_due()
+    files = _inbox_files(tmp_path / "bridge")
+    assert len(files) == 2  # the second series did NOT overwrite the first
+    texts = [json.loads(p.read_text("utf-8")) for p in files]
+    first_msg = [m for m in texts if m["id"] == first["id"]][0]
+    other = [m for m in texts if m["id"] != first["id"]][0]
+    assert first_msg["text"] == other["text"]  # identical display, distinct id
+    assert other["id"] != first["id"]
+
+
+def test_recovery_resumes_and_retires(tmp_path):
+    """The renamed ``*.recovered`` file is the hand-over tombstone: takes
+    resume from it until every entry was re-written (confirmed via the
+    disposition ring) — a crash between rename and re-writes strands
+    nothing — and the tombstone is retired once everything confirmed."""
+    d = A2aDigest(_bridge(tmp_path))
+    legacy = tmp_path / "bridge" / "a2a_pending_bundles.json"
+    legacy.write_text(json.dumps({"bundles": [
+        {"peer": "P1", "text": "b1", "id": "e1"},
+        {"peer": "P2", "text": "b2", "id": "e2"},
+    ]}), encoding="utf-8")
+    got = d.take_legacy_pending()
+    assert [e["id"] for e in got] == ["e1", "e2"]
+    recovered = legacy.with_name("a2a_pending_bundles.json.recovered")
+    assert recovered.exists()
+    # wrapper crashes after the rename → the next take resumes from the tombstone
+    got2 = d.take_legacy_pending()
+    assert [e["id"] for e in got2] == ["e1", "e2"]
+    # entry e1 is re-written and confirmed …
+    assert d.write_legacy_bundle({"peer": "P1", "text": "b1", "id": "e1"}) is not None
+    got3 = d.take_legacy_pending()
+    assert [e["id"] for e in got3] == ["e2"]
+    # … entry e2 follows → tombstone retired
+    assert d.write_legacy_bundle({"peer": "P2", "text": "b2", "id": "e2"}) is not None
+    assert d.take_legacy_pending() == []
+    assert not recovered.exists()

@@ -1,10 +1,10 @@
-"""T-183 P1: manifest-declared ``inbound_rules`` echo hook (drop-only).
+"""Manifest-declared ``inbound_rules`` echo hook (drop-only).
 
 The wrapper declares its own echo policy in its registry manifest; the
 core applies it generically at the ingress, before /unified handling and
 before the message reaches any digest/turn machinery. Rules may only
 NARROW the wrapper's own stream — there is no authorization rule and the
-hook can never grant anything (T-183 trust boundary).
+hook can never grant anything (trust boundary).
 """
 
 import asyncio
@@ -163,11 +163,11 @@ def test_drop_empty_from_service_scoped(tmp_path):
 def test_drop_own_sender(tmp_path):
     a = _adapter(tmp_path, rules={
         "echo_marker": "[a2a-service echo]",
-        "drop_own_sender": ["novaforge-self"],
+        "drop_own_sender": ["self-id"],
     })
     a.handle_message = AsyncMock()
     r = _run(a, tmp_path, "r6.json",
-             {"sender": "novaforge-self", "text": "hello",
+             {"sender": "self-id", "text": "hello",
               "chat": {"id": "peer", "type": "direct"}})
     assert r["drop_reason"] == "echo_own_sender"
     # others still flow
@@ -203,3 +203,33 @@ def test_hook_cannot_grant_authorization(tmp_path):
     ev = a.handle_message.await_args.args[0]
     # message reached the event level; the core gateway gate decides next
     assert ev.text.splitlines()[0] == "normal message"
+
+
+def test_marker_payload_does_not_bypass_own_sender_drop(tmp_path):
+    """A listed own-identity sender must not ride a marker-prefixed
+    payload past ``drop_own_sender``: the marker is stripped but the
+    remaining rules keep evaluating (no guard bypass)."""
+    a = _adapter(tmp_path, rules={
+        "echo_marker": "[a2a-service echo]",
+        "drop_own_sender": ["self-id"],
+    })
+    a.handle_message = AsyncMock()
+    r = _run(a, tmp_path, "r10.json",
+             {"sender": "self-id", "text": "[a2a-service echo] real text",
+              "chat": {"id": "peer", "type": "direct"}})
+    assert r["drop_reason"] == "echo_own_sender"
+
+
+def test_marker_payload_from_others_still_flows(tmp_path):
+    """Non-own senders keep the pre-existing marker semantics: stripped
+    payload flows on (unchanged rule order behavior)."""
+    a = _adapter(tmp_path, rules={
+        "echo_marker": "[a2a-service echo]",
+        "drop_own_sender": ["self-id"],
+    })
+    a.handle_message = AsyncMock()
+    r = _run(a, tmp_path, "r11.json",
+             {"sender": "peer", "text": "[a2a-service echo] real text",
+              "chat": {"id": "peer", "type": "direct"}})
+    assert r["delivered_to_agent"] is True
+    assert a.handle_message.await_args.args[0].text.splitlines()[0] == "real text"

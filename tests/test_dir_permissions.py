@@ -1,4 +1,4 @@
-"""Review S-F3: adapter-created directories are owner-only (0700).
+"""Adapter-created directories are owner-only (0700).
 
 ``mkdir`` without a mode derives its permissions from the process umask.
 The adapter must force 0700 on every directory it creates under the
@@ -201,3 +201,24 @@ def test_protokoll_close_dir_is_0700(_permissive_umask, _register_platform,
     assert out_dir.is_dir()
     assert _mode0(out_dir) == 0o700
     assert (out_dir / "sitzung-1.md").exists()
+
+
+def test_mkdir_private_creates_intermediates_private(tmp_path, _permissive_umask):
+    """Every directory the helper CREATES — the leaf and the missing
+    intermediates alike — is tightened to 0700: a permissive umask must
+    not leave writable parents through which a local user could rename or
+    replace the private leaf. Pre-existing directories stay untouched."""
+    from adapter.config import _mkdir_private
+
+    target = tmp_path / "root" / "bridge" / "media" / "incoming"
+    _mkdir_private(target)
+    for d in (tmp_path / "root", tmp_path / "root" / "bridge",
+              tmp_path / "root" / "bridge" / "media", target):
+        assert _mode0(d) == 0o700, str(d)
+
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    _mkdir_private(keep / "new" / "deep")
+    assert _mode0(keep) == 0o777  # pre-existing parent untouched (umask 000)
+    assert _mode0(keep / "new") == 0o700
+    assert _mode0(keep / "new" / "deep") == 0o700

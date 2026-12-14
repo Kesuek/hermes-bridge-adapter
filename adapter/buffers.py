@@ -244,6 +244,14 @@ class BuffersMixin:
                 st["state"] = "digesting"
                 buffer.append(entry)
                 st["digest_until"] = now + float(p["digest_window"])
+                # Immediate flush at the burst cap: the window-opening
+                # entry counts too ('flush at N'), deferred only by the
+                # post-flush cooldown — same rule as the digesting path.
+                burst = int(p.get("burst_cap") or 0)
+                pending_open = sum(1 for m in buffer if not m.get("dispatched"))
+                if (burst and pending_open >= burst
+                        and now >= float(st.get("cooldown_until", 0.0) or 0.0)):
+                    return "flush", self._buffer_render(st, p, peer=peer)[0]
                 return "buffer", "flip"
             st["state"] = "active"
             if p["trigger"] != "series":
@@ -259,7 +267,10 @@ class BuffersMixin:
         cooldown_ok = now >= float(st.get("cooldown_until", 0.0) or 0.0)
         window_due = now >= float(st.get("digest_until", 0.0) or 0.0)
         burst = int(p.get("burst_cap") or 0)
-        burst_due = bool(burst) and len(buffer) >= burst
+        # Ledger copies (already delivered as singles) do not advance the
+        # burst counter — the cap bounds the actual bundle size.
+        pending = sum(1 for m in buffer if not m.get("dispatched"))
+        burst_due = bool(burst) and pending >= burst
         if cooldown_ok and (window_due or burst_due):
             return "flush", self._buffer_render(st, p, peer=peer)[0]
         if p["sliding"]:
@@ -371,7 +382,10 @@ class BuffersMixin:
                 logger.warning(
                     "Silent digest dispatch failed for %r — re-arming %d entries",
                     name, len(due[1]), exc_info=True)
-                st["buffer"] = list(due[1])
+                # Merge instead of replace: entries buffered while the
+                # dispatch was in flight carry the same at-least-once
+                # right (their inbox rows are already consumed/stamped).
+                st["buffer"] = list(due[1]) + list(st.get("buffer") or [])
                 st["state"] = "digesting"
                 st["digest_until"] = time.time() + float(p_always["digest_window"])
                 self._save_unified_threads()
