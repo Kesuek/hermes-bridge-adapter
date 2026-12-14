@@ -84,6 +84,8 @@ LEGACY_CORE_STATE_FILE_NAME = "a2a_digest_states.json"
 LEGACY_CORE_PENDING_FILE_NAME = "a2a_pending_bundles.json"
 
 RECENT_IDS_LIMIT = 256  # bounded idempotency/disposition rings
+EMISSIONS_FILE_NAME = "a2a_digest_emissions.json"
+EMISSIONS_LIMIT = 50  # bounded ledger: the last N emitted bundle records
 
 _HEADER = "[a2a digest: {n} messages from {peer}]"
 
@@ -134,6 +136,12 @@ def _bundle_id(peer: str, text: str, basis: str = "") -> str:
     resolution alone is not enough)."""
     digest = hashlib.sha256(f"{peer}|{text}|{basis}".encode("utf-8")).hexdigest()
     return f"a2a_digest_{digest[:12]}"
+
+
+def _entry_sig(e: dict) -> tuple:
+    """Comparable signature of one buffer entry (id, full ts, sender, text)."""
+    return (str(e.get("id") or ""), repr(float(e.get("ts") or 0.0)),
+            str(e.get("sender") or ""), str(e.get("text") or ""))
 
 
 def _bundle_id_basis(buffer: list) -> str:
@@ -217,8 +225,11 @@ class A2aDigest:
             if not isinstance(data, dict) or not data:
                 legacy_adopted = True  # no own state yet → try the legacy file
         if legacy_adopted and self._bridge != "a2a":
-            # the legacy core state file belongs to the default digest
-            # bridge — a namespaced engine must not adopt foreign entries
+            # Adoption stance: the legacy core state is PEER-keyed without
+            # bridge attribution (deployed format: buffer/window fields
+            # only) — a namespaced engine cannot pick its own peers out of
+            # it and must not adopt another bridge's session. Multi-digest
+            # legacy migrations stay manual (operator decision per bridge).
             legacy_adopted = False
         if legacy_adopted and self._bridge_dir is not None:
             legacy = load_last_seen(
@@ -312,6 +323,9 @@ class A2aDigest:
         Idempotent per ``msg_id``: an ack-retry of an already dispatched
         or buffered request re-evaluates WITHOUT appending.
         """
+        # Crash-safety first: fold any still-ledgered emission into the
+        # state so fresh requests never join a stale reloaded buffer.
+        self._reconcile_emissions()
         # Strict mode: peers outside the optional allowlist are never
         # coalesced — their messages pass through one-by-one and the core
         # gate decides per file ("unauthorized is never buffered", v2.0.1).
@@ -439,14 +453,26 @@ class A2aDigest:
         return False
 
     def _flush_peer(self, peer: str, st: dict, now: float, n: int) -> str:
-        """Render the buffer, write the bundle inbox file FIRST (crash-safe:
-        the state reset is persisted only after the file exists), then
-        reset state + cooldown and persist each bundled request id so an
-        ack retry can never re-dispatch it standalone. Returns the bundle
-        text."""
+        """Render the buffer and emit it crash-safe in THIS order:
+        1. persist the emission record (peer, deterministic bundle id,
+           entries, chat type) in the ledger,
+        2. write the bundle inbox file (deterministic id — an identical
+           replay collapses in the core's dedupe ledger),
+        3. persist the bundled request ids + the state reset.
+        A crash in steps 2 or 3 leaves a stale digesting state whose
+        reloaded buffer must never get re-embedded under a NEW id — the
+        emissions reconciliation (on the next note/flush) re-writes the
+        bundle from the ledger entry and clears exactly those entries.
+        A crash in step 1 (before the record) is the pre-ledger world: the
+        identical-buffer replay path still dedupes by the unchanged id.
+        Returns the bundle text."""
         buffer = st.get("buffer") or []
         text = _render_bundle_text(buffer, peer)
-        self._write_bundle_file(peer, text, n, basis=_bundle_id_basis(buffer))
+        basis = _bundle_id_basis(buffer)
+        bundle_id = _bundle_id(peer, text, basis)
+        chat_type = str(st.get("chat_type") or "direct")
+        self._record_emission(peer, buffer, bundle_id, chat_type)
+        self._write_bundle_file(peer, text, n, msg_id=bundle_id, chat_type=chat_type)
         self._remember_bundled(buffer)
         st["buffer"] = []
         st["state"] = "active"
@@ -522,6 +548,100 @@ class A2aDigest:
             self._remember_bundled([{"id": entry_id}])
         return path
 
+    # ── emissions ledger (crash recovery for the emit/flush window) ──
+
+    def _emissions_path(self) -> Path:
+        """Ledger path, namespaced under the same bridge rules as the
+        state file."""
+        base = (self._bridge_dir or Path()) / STATE_DIR_NAME
+        if self._bridge == "a2a":
+            return base / EMISSIONS_FILE_NAME
+        return base / f"{self._bridge}_{EMISSIONS_FILE_NAME}"
+
+    @staticmethod
+    def _read_emission_records(path: Path) -> list:
+        try:
+            raw = path.read_text("utf-8")
+        except OSError:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError) as e:
+            logger.warning("a2a digest: emissions ledger unreadable (%s) — starting fresh", e)
+            return []
+        records = parsed.get("records") if isinstance(parsed, dict) else parsed
+        return records if isinstance(records, list) else []
+
+    def _read_emissions(self) -> list:
+        if self._bridge_dir is None:
+            return []
+        return self._read_emission_records(self._emissions_path())
+
+    def _write_emissions(self, records: list) -> None:
+        try:
+            self._emissions_path().parent.mkdir(parents=True, exist_ok=True)
+            write_private(
+                self._emissions_path(),
+                json.dumps({"records": records[-EMISSIONS_LIMIT:]}, ensure_ascii=False))
+        except OSError as e:
+            logger.warning("a2a digest: emissions ledger write failed: %s", e)
+
+    def _record_emission(self, peer: str, entries: list, bundle_id: str, chat_type: str) -> None:
+        """Persist a record BEFORE the bundle file exists: a crash later
+        leaves a recoverable trace (deterministic re-write on reconcile)."""
+        records = self._read_emissions()
+        records.append({
+            "peer": peer, "bundle_id": bundle_id, "chat_type": chat_type,
+            "ts": time.time(), "entries": [dict(e) for e in entries],
+        })
+        self._write_emissions(records)
+
+    def _reconcile_emissions(self) -> None:
+        """Fold emitted-but-not-yet-accounted bundles back into the state.
+
+        Per record: the bundle is re-written from the ledger entries with
+        its deterministic id (at-least-once — a replay of an already
+        consumed copy collapses in the core's dedupe ledger), the stale
+        buffer prefix is cleared, and the record retires. A record whose
+        entries never match the reloaded buffer is obsolete (a later reset
+        survived) and retires as well."""
+        if self._bridge_dir is None:
+            return
+        records = self._read_emissions()
+        if not records:
+            return
+        states = self._all_states()
+        remaining: list = []
+        changed = False
+        for rec in sorted(records, key=lambda r: float(r.get("ts") or 0.0)):
+            peer = str(rec.get("peer") or "")
+            entries = [e for e in (rec.get("entries") or []) if isinstance(e, dict)]
+            st = states.get(peer)
+            buffer = (st.get("buffer") or []) if isinstance(st, dict) else []
+            if not entries or len(buffer) < len(entries) or any(
+                    _entry_sig(a) != _entry_sig(b)
+                    for a, b in zip(buffer[:len(entries)], entries)):
+                continue  # obsolete → retire: the state moved past the emitted set
+            try:
+                self._write_bundle_file(
+                    peer, _render_bundle_text(entries, peer), len(entries),
+                    msg_id=str(rec.get("bundle_id") or ""),
+                    chat_type=str(rec.get("chat_type") or "direct"),
+                )
+            except OSError as e:
+                remaining.append(rec)  # retried on the next pass
+                logger.warning(
+                    "a2a digest: recovery re-write failed (%s) — record kept", e)
+                continue
+            del buffer[:len(entries)]
+            changed = True
+            logger.info(
+                "a2a digest: reconciled emitted bundle %s for peer %s (%d entries)",
+                rec.get("bundle_id"), peer, len(entries))
+        self._write_emissions(remaining)
+        if changed:
+            self._save()
+
     # ── timer side ────────────────────────────────────────────────────
 
     def flush_due(self) -> dict:
@@ -529,6 +649,7 @@ class A2aDigest:
         Returns ``{peer: bundle_text}`` for the bundles written this pass."""
         written: dict = {}
         now = time.time()
+        self._reconcile_emissions()
         states = self._all_states()
         for peer, st in list(states.items()):
             if peer.startswith("_") or not isinstance(st, dict):
