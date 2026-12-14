@@ -48,6 +48,7 @@ class UnifiedMixin:
                 self._unified_threads = data
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Bad unified_threads.json: %s", e)
+        self._replay_flush_journal()  # restart replay (crash-safe pending batch)
 
     def _save_unified_threads(self) -> bool:
         """Persist unified threads to ``unified_threads.json``.

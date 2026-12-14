@@ -8,6 +8,7 @@ Pure mixin — state stays in ``BridgeAdapter.__init__``.
 
 
 import asyncio
+import json
 import logging
 import math
 import time
@@ -352,6 +353,94 @@ class BuffersMixin:
             except Exception as e:
                 logger.warning("Adaptive buffer flush error: %s", e)
 
+    # ── durable flush journal (crash-safe pending batch) ───────────────
+    #
+    # A rendered batch is removed from the buffer state BEFORE the agent
+    # turn completes. In-process failures re-arm (funnel/timer), but a hard
+    # crash during the dispatch leaves neither RAM nor disk. The journal
+    # persists the pending batch the moment the buffer is consumed and is
+    # cleared only after the confirmed delivery (success path) or the
+    # re-arm's own persist (failure path) — the restart replays it.
+
+    def _flush_journal_path(self):
+        p = self._unified_path()
+        return p.with_name("unified_flush_journal.json") if p else None
+
+    def _flush_journal(self) -> dict:
+        p = self._flush_journal_path()
+        if not p or not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("Bad unified_flush_journal.json: %s", e)
+            return {}
+
+    def _journal_flush(self, name: str, entries: list, window: float, bridge: str) -> None:
+        """Durably record the batch rendered for the current dispatch."""
+        p = self._flush_journal_path()
+        if not p:
+            return
+        journal = self._flush_journal()
+        journal[name] = {
+            "entries": [dict(e) for e in entries],
+            "window": float(window),
+            "bridge": bridge,
+            "ts": time.time(),
+        }
+        self._atomic_write_json(p, journal)
+
+    def _journal_pop(self, name: str) -> None:
+        """Drop a consumed/confirmed journal entry (best effort)."""
+        p = self._flush_journal_path()
+        if not p:
+            return
+        journal = self._flush_journal()
+        if name not in journal:
+            return
+        journal.pop(name, None)
+        if journal:
+            self._atomic_write_json(p, journal)
+        elif p.exists():
+            try:
+                p.unlink()  # empty journal — remove the file outright
+            except OSError as e:
+                logger.warning("flush journal unlink failed: %s", e)
+
+    def _replay_flush_journal(self) -> None:
+        """Restart replay (round-11): merge each pending batch back into its
+        thread state (signature-deduped — replaying onto a buffer that still
+        carries the same material is a no-op, onto a cleared one restores
+        it), re-arm the window and clear the journal."""
+        journal = self._flush_journal()
+        if not journal:
+            return
+        for name, item in journal.items():
+            if not isinstance(item, dict) or not isinstance(item.get("entries"), list):
+                continue
+            entries = [e for e in item["entries"] if isinstance(e, dict)]
+            if not entries:
+                continue
+            st = self._adaptive_state(name)
+            existing = {(str(m.get("sender") or ""), str(m.get("text") or ""))
+                        for m in (st.get("buffer") or [])}
+            merged = [dict(e) for e in entries
+                      if (str(e.get("sender") or ""), str(e.get("text") or ""))
+                      not in existing]
+            st.setdefault("buffer", [])[:0] = merged
+            st["state"] = "digesting"
+            st["digest_until"] = time.time() + float(item.get("window") or 25.0)
+            logger.info(
+                "flush journal replay: %d entries restaged for %r",
+                len(merged), name)
+        jp = self._flush_journal_path()
+        if jp and jp.exists():
+            try:
+                jp.unlink()  # replay consumed the journal — remove the file
+            except OSError as e:
+                logger.warning("flush journal replay unlink failed: %s", e)
+
     async def _flush_due_silent_digests(self) -> None:
         """Flush any silent-mode thread whose digest window has elapsed."""
         for name, thread in list(self._unified_threads.items()):
@@ -370,6 +459,11 @@ class BuffersMixin:
             due = self._buffer_flush(st, p_always)
             if due is None:
                 continue
+            # Journal BEFORE the (emptying) state persist: a crash after the
+            # journal leaves disk-truth old buffer + pending batch — the
+            # restart replay merges both signatures (no duplication).
+            if due[0]:
+                self._journal_flush(name, due[1], p_always["digest_window"], member_bridge)
             self._save_unified_threads()
             if not due[0]:
                 continue
@@ -377,21 +471,31 @@ class BuffersMixin:
             # along. Build a MessageEvent from the thread's first member.
             try:
                 await self._dispatch_silent_digest(name, due[0])
+            except asyncio.CancelledError:
+                # Cancellation is BaseException — the generic re-arm below
+                # misses it; without this the shutdown window loses the
+                # batch (round-8 review). Re-arm, persist, THEN propagate.
+                self._silent_rearm(st, name, due[1], p_always)
+                raise
             except Exception:
                 # At-least-once: put the bundle entries back into the
                 # state, re-arm the window and persist — the next timer
                 # pass retries after the new deadline instead of losing
                 # the bundle to a failed dispatch.
-                logger.warning(
-                    "Silent digest dispatch failed for %r — re-arming %d entries",
-                    name, len(due[1]), exc_info=True)
-                # Merge instead of replace: entries buffered while the
-                # dispatch was in flight carry the same at-least-once
-                # right (their inbox rows are already consumed/stamped).
-                st["buffer"] = list(due[1]) + list(st.get("buffer") or [])
-                st["state"] = "digesting"
-                st["digest_until"] = time.time() + float(p_always["digest_window"])
-                self._save_unified_threads()
+                self._silent_rearm(st, name, due[1], p_always)
+
+    def _silent_rearm(self, st: dict, name: str, entries: list, p: dict) -> None:
+        """At-least-once for a rendered silent batch: entries back into the
+        state (merge, in-flight buffering carries the same right), window
+        re-armed and persisted; journal entry cleared."""
+        logger.warning(
+            "Silent digest dispatch failed for %r — re-arming %d entries",
+            name, len(entries), exc_info=True)
+        st["buffer"] = list(entries) + list(st.get("buffer") or [])
+        st["state"] = "digesting"
+        st["digest_until"] = time.time() + float(p["digest_window"])
+        self._save_unified_threads()
+        self._journal_pop(name)
 
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> None:
         """Dispatch a silent digest as a MessageEvent on the shared session."""

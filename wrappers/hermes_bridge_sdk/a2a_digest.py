@@ -665,6 +665,15 @@ class A2aDigest:
             # scalar entries…) is corrupt, not filterable — filtering would
             # silently shrink the ledger and the next append overwrites it.
             raise OSError("emissions ledger schema mismatch — refuse to overwrite")
+        for r in records:
+            entries = r.get("entries")
+            if not isinstance(entries, list) or any(
+                    not isinstance(e, dict) for e in entries):
+                # Nested corruption too (e.g. entries: [17]): the reconcile
+                # would silently strip it and retire the record as obsolete —
+                # fail closed instead, bytes stay untouched.
+                raise OSError(
+                    "emissions record entries schema mismatch — refuse to overwrite")
         return records
 
     def _read_emissions(self) -> list:

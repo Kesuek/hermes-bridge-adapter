@@ -1252,3 +1252,19 @@ def test_idless_recovery_entry_completes(tmp_path):
     assert d.take_legacy_pending() == []
     tomb = main.with_name(main.name + ".recovered")
     assert not main.exists() and not tomb.exists()
+
+
+def test_emissions_nested_schema_fail_closed(tmp_path):
+    """A record whose ENTRIES list holds a non-dict is corrupt end-to-end:
+    reconcile must not filter it into an 'obsolete' retire — fail closed,
+    bytes preserved, publish blocked."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    ep = d._emissions_path()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    raw = '{"records": [{"peer": "P1", "ts": 1, "entries": [17]}]}'
+    ep.write_text(raw, encoding="utf-8")
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_text("utf-8") == raw

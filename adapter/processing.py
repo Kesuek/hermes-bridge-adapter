@@ -345,6 +345,16 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         self._promote_dedupe_key(self._active_pending_key)
         self._active_pending_key = None
         self._confirm_dispatched_ids()
+        ctx = self._entry_flush_context
+        if ctx and isinstance(receipt, dict) and not receipt.get(
+                "delivered_to_agent", True):
+            # a deterministic drop consumed the assembled bundle AFTER the
+            # flush emptied the buffer — re-arm instead of losing it
+            self._rearm_entry_flush()
+            return receipt
+        if ctx:
+            # the flush delivered: the durable pending batch is confirmed
+            self._journal_pop(ctx.get("name") or "")
         self._entry_flush_context = None
         return receipt
 
@@ -806,20 +816,33 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     st, sender, text, self._buffer_profile_always(bridge),
                     peer=unified_name,
                 )
+                if act == "flush":
+                    # Journal BEFORE the persist (round-8 review): a crash
+                    # leaves either disk-old-buffer (save not happened) or
+                    # an empty state + journal entry — the restart replay
+                    # merges both without duplication.
+                    self._journal_flush(
+                        unified_name,
+                        [dict(e) for e in (pre.get("buffer") or [])],
+                        float(self._buffer_profile_always(bridge)["digest_window"]),
+                        bridge,
+                    )
                 if not self._save_unified_threads():
                     # Persist failed: acking a buffered message whose only
-                    # copy lives in RAM would consume the row. Roll the
-                    # state back to the disk truth and dispatch the row
-                    # normally (at-least-once, review round-7).
+                    # copy lives in RAM would consume the row — and falling
+                    # through would dispatch the RAW text, breaking the
+                    # silent read-only contract. Roll the state back to the
+                    # disk truth and RAISE: the poll loop un-sees the row
+                    # and retries once the disk heals (round-8 review).
                     _adaptive_restore(st, pre)
+                    self._journal_pop(unified_name)
                     logger.warning(
-                        "unified state persist failed — %r falls through "
-                        "to a normal dispatch instead of silent buffering",
-                        unified_name,
+                        "unified state persist failed — %r stays un-buffered "
+                        "(row saved for retry)", unified_name,
                     )
-                    # the rendered bundle (if any) is void after the
-                    # rollback — the ORIGINAL row dispatches instead
-                    return source, routing_ctx, receipt_key, text, None
+                    raise RuntimeError(
+                        f"unified state persist failed ({unified_name}) — "
+                        "row stays for retry")
                 if act == "buffer":
                     # Crash-safety: the stable id must be recorded
                     # BEFORE the row is unlinked. The save + unlink
@@ -828,12 +851,13 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # after restart and buffer it a second time.
                     # Recording the id first turns that re-poll into
                     # a duplicate drop instead of a double turn.
-                    self._record_dispatched_id(
-                        bridge, data.get("id") or data.get("message_id") or ""
-                    )
                     _mid = str(data.get("id") or data.get("message_id") or "")
+                    self._record_dispatched_id(bridge, _mid)
+                    # the buffered copy is DURABLE once this save succeeded
+                    # — confirm immediately so a crash between the save and
+                    # the unlink reads as a duplicate, not a double-buffer
                     if _mid:
-                        self._active_pending_ids.add(f"{bridge}~{_mid}")
+                        self._promote_dispatched_id(f"{bridge}~{_mid}")
                     self._unlink_inbox_file(filepath)
                     # Silence-guard: buffered, no turn yet.
                     terminal = self._write_delivery_receipt(
@@ -844,6 +868,14 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 # Flush-on-entry: the bundle (including THIS message
                 # and the read-only marker) rides the current
                 # message's dispatch = ONE turn.
+                # Re-arm context: the PREVIOUS buffer content only — the
+                # current row's own retry re-delivers its text (no double
+                # counting, round-8 review); the journal carries it.
+                self._entry_flush_context = {
+                    "name": unified_name,
+                    "entries": [dict(e) for e in (pre.get("buffer") or [])],
+                    "window": float(self._buffer_profile_always(bridge)["digest_window"]),
+                }
                 text = detail
             # Fall through to dispatch (the agent reads the digest but
             # is instructed not to reply).
@@ -861,14 +893,18 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     "sender_name": data.get("sender_name") or sender,
                     "text": text,
                 })
-                self._save_unified_threads()
-                # Not dispatched — protocol logs, doesn't reply. Same
-                # crash-safety as the buffer paths: record the stable
-                # id BEFORE the unlink, or a crash between save and
-                # unlink re-polls the row into the protocol log twice.
-                self._record_dispatched_id(
-                    bridge, data.get("id") or data.get("message_id") or ""
-                )
+                if not self._save_unified_threads():
+                    # a collect whose persist failed is NOT collected: raise
+                    # so the poll loop un-sees the row for a retry (never
+                    # ack a message the agent will only see after restart)
+                    raise RuntimeError(
+                        f"protokoll state persist failed ({unified_name}) — "
+                        "row stays for retry")
+                _mid = str(data.get("id") or data.get("message_id") or "")
+                self._record_dispatched_id(bridge, _mid)
+                # the collected entry is durable — confirm immediately
+                if _mid:
+                    self._promote_dispatched_id(f"{bridge}~{_mid}")
                 self._unlink_inbox_file(filepath)
                 terminal = self._write_delivery_receipt(
                     bridge, data, filepath, delivered=False,
@@ -906,6 +942,15 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     st, sender, text, self._buffer_profile_frequency(bridge),
                     peer=unified_name,
                 )
+                if act == "flush":
+                    # durable pending batch BEFORE the (emptying) persist:
+                    # crash windows resolve through the replay/merge rules
+                    self._journal_flush(
+                        unified_name,
+                        [dict(e) for e in (pre.get("buffer") or [])],
+                        float(self._buffer_profile_frequency(bridge)["digest_window"]),
+                        bridge,
+                    )
                 saved_ok = self._save_unified_threads()
                 if not saved_ok:
                     # Persist failed: acking here would consume the row
@@ -923,18 +968,13 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # message) rides the current dispatch = ONE turn.
                     # Swap the message text for the bundle and let the
                     # normal dispatch path build the event + routing ctx.
-                    # Failure re-arm: the flushed entries (pre-note buffer
-                    # + this message) go into the funnel's recovery context
-                    # — a throwaway render must never cost the buffered
-                    # material (round-7 review). Reconstruct from the
-                    # snapshot; the machine already emptied the buffer.
-                    import time as _t
-                    flushed = [dict(e) for e in (pre.get("buffer") or [])]
-                    flushed.append({"ts": _t.time(), "sender": sender,
-                                    "text": text})
+                    # Failure re-arm: the flushed OLD buffer goes into the
+                    # funnel's recovery context AND the journal — the
+                    # current row's own retry re-delivers its text (no
+                    # double counting, round-8 review).
                     self._entry_flush_context = {
                         "name": unified_name,
-                        "entries": flushed,
+                        "entries": [dict(e) for e in (pre.get("buffer") or [])],
                         "window": float(self._buffer_profile_frequency(bridge)["digest_window"]),
                     }
                     text = detail
@@ -951,12 +991,13 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # record the stable id BEFORE the unlink so a crash
                     # between the save and the unlink turns the restart
                     # re-poll into a duplicate drop, not a double buffer.
-                    self._record_dispatched_id(
-                        bridge, data.get("id") or data.get("message_id") or ""
-                    )
                     _mid = str(data.get("id") or data.get("message_id") or "")
+                    self._record_dispatched_id(bridge, _mid)
+                    # the buffered state is durable (save checked above) —
+                    # confirm now so a crash before the unlink drops the
+                    # re-poll instead of double-buffering
                     if _mid:
-                        self._active_pending_ids.add(f"{bridge}~{_mid}")
+                        self._promote_dispatched_id(f"{bridge}~{_mid}")
                     self._unlink_inbox_file(filepath)
                     terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,

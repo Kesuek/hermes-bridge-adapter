@@ -318,38 +318,36 @@ class IngressMixin:
         self._active_pending_ids.clear()
 
     def _rearm_entry_flush(self) -> None:
-        """At-least-once for the flush-on-entry path: a failed dispatch on
-        the entry's own turn must not cost the flushed buffer material —
-        re-arm it as an open digesting window and persist (best effort)."""
+        """At-least-once for the flush-on-entry path: a consumed bundle that
+        never reached the agent re-arms its ORIGINAL buffer content as an
+        open digesting window (merge, signature-deduped — the current row's
+        own retry re-delivers its text separately) and persists; the durable
+        journal entry is cleared once this persist succeeds."""
         ctx = self._entry_flush_context
         self._entry_flush_context = None
         if not ctx:
             return
         name = ctx.get("name") or ""
-        thread = self._unified_threads.get(name)
-        if not isinstance(thread, dict):
+        if name not in self._unified_threads:
             logger.warning(
-                "entry-flush re-arm: thread %r gone — entries are in the "
-                "context log", name)
+                "entry-flush re-arm: thread %r gone — entries stay in the "
+                "flush journal for the restart replay", name)
             return
         st = self._adaptive_state(name)
-        if not float(st.get("cooldown_until", 0.0) or 0.0) and not st.get("buffer"):
-            # the render's reset survived as disk truth; restore
-            st["buffer"] = list(ctx.get("entries") or [])
-            st["state"] = "digesting"
-            st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
-            saved = self._save_unified_threads()
-            logger.warning(
-                "entry-flush re-armed %d entries for %r (persist=%s)",
-                len(st["buffer"]), name, saved)
-        else:
-            # a later note already re-opened the window: MERGE in front so
-            # both deliveries are covered (same rule as the timer re-arm)
-            st.setdefault("buffer", [])[:0] = [
-                dict(e) for e in (ctx.get("entries") or [])]
-            st["state"] = "digesting"
-            st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
-            self._save_unified_threads()
+        existing = {(str(m.get("sender") or ""), str(m.get("text") or ""))
+                    for m in (st.get("buffer") or [])}
+        merged = [dict(e) for e in (ctx.get("entries") or [])
+                  if (str(e.get("sender") or ""), str(e.get("text") or ""))
+                  not in existing]
+        st.setdefault("buffer", [])[:0] = merged
+        st["state"] = "digesting"
+        st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
+        saved = self._save_unified_threads()
+        if saved:
+            self._journal_pop(name)
+        logger.warning(
+            "entry-flush re-armed %d entries for %r (persist=%s)",
+            len(merged), name, saved)
 
     # ── Polling ─────────────────────────────────────────────────────
 
