@@ -133,49 +133,49 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         self._buffer_flush_task: asyncio.Task | None = None
         self._running = False
         self._seen_files: set[str] = set()
-        self._parse_failures: dict[str, int] = {}  # T-098 quarantine counter
+        self._parse_failures: dict[str, int] = {}  # quarantine counter
         self._reaction_handler: Optional[callable] = None
 
-        # Unified threads (T-058): {name → thread dict} loaded from disk.
+        # Unified threads : {name → thread dict} loaded from disk.
         self._unified_threads: dict[str, dict] = {}
 
-        # Reply map (T-060): gateway_msg_id → {bridge, local_msg_id}.
+        # Reply map : gateway_msg_id → {bridge, local_msg_id}.
         # Lets reply chains resolve across bridges (the gateway msg id is
         # bridge-agnostic, the local id is bridge-specific).
         self._reply_map: dict[str, dict] = {}
 
-        # Inbound dedup (T-100): {bridge~local_id → {ts}} of dispatched ids.
+        # Inbound dedup : {bridge~local_id → {ts}} of dispatched ids.
         self._dedup_map: dict[str, dict] = {}
 
-        # Identity map (T-062): canonical person → [alias, ...]. Maps a
+        # Identity map : canonical person → [alias, ...]. Maps a
         # bridge-local user_id to a canonical identity so the same person
         # appearing on two bridges is treated as one member.
         self._identity_map: dict[str, list] = {}
 
-        # Active thread per canonical person (T-064): {person → thread_name}.
+        # Active thread per canonical person : {person → thread_name}.
         # Set by ``/unified switch <name>``; the inbound mapper falls back
         # to it so a user's messages route to their active thread even when
         # ``_find_unified_for_member`` finds no membership match.
         self._active_threads: dict[str, str] = {}
 
-        # Paused unified threads (T-068): {person → {thread_name}}. Set by
+        # Paused unified threads : {person → {thread_name}}. Set by
         # ``/unified exit`` to stop routing a member chat into its unified
         # thread (the user stays a member but writes a normal DM with the
         # agent). Cleared by ``/unified switch`` / ``join``.
         self._paused_threads: dict[str, set[str]] = {}
 
-        # Pending identity claims (T-065): {claim_id → {code, source, target,
+        # Pending identity claims : {claim_id → {code, source, target,
         # expires}}. A ``/unified identity claim <bridge>~<target>`` creates an
         # entry and sends a code to the target bridge; ``/unified identity
         # confirm <code>`` from the target merges the two identities.
         self._pending_claims: dict[str, dict] = {}
 
-        # Display names per canonical person (T-065): {person → display_name}.
+        # Display names per canonical person : {person → display_name}.
         # Set by ``/unified set username <name>``; the status command shows it
         # alongside the person's addresses.
         self._usernames: dict[str, str] = {}
 
-        # Agent handle (T-066): the handle the agent uses in unified threads.
+        # Agent handle : the handle the agent uses in unified threads.
         # Defaults to "hermes"; configurable via config.extra["agent_handle"]
         # or BRIDGE_AGENT_HANDLE. Shown in relay messages and the routing
         # context so the agent has one consistent identity across bridges.
@@ -207,36 +207,36 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # Registry-based discovery (replaces the old one-shot inbox scan).
         self._reconcile_registry_sync()
 
-        # Load persisted unified threads (T-058) so the inbound mapper and
+        # Load persisted unified threads  so the inbound mapper and
         # multicast sender see the same view across restarts.
         self._load_unified_threads()
 
-        # Load the reply map (T-060) so cross-bridge reply chains resolve
+        # Load the reply map  so cross-bridge reply chains resolve
         # across restarts.
         self._load_reply_map()
 
-        # Load the inbound dedup map (T-100) so a crash between dispatch
+        # Load the inbound dedup map  so a crash between dispatch
         # and unlink can't re-dispatch a wrapper-id-carrying message
         # across a restart.
         self._load_dedup_map()
 
-        # Load the identity map (T-062) so member dedup works across
+        # Load the identity map  so member dedup works across
         # restarts.
         self._load_identity_map()
 
-        # Load the active_thread map (T-064) so /unified switch persists
+        # Load the active_thread map  so /unified switch persists
         # across restarts.
         self._load_active_threads()
 
-        # Load paused threads (T-068) so /unified exit persists across
+        # Load paused threads  so /unified exit persists across
         # restarts.
         self._load_paused_threads()
 
-        # Load pending identity claims (T-065) so an in-flight challenge-
+        # Load pending identity claims  so an in-flight challenge-
         # response survives an adapter restart.
         self._load_pending_claims()
 
-        # Load usernames (T-065) so /unified set username persists across
+        # Load usernames  so /unified set username persists across
         # restarts.
         self._load_usernames()
 
@@ -249,8 +249,8 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         self._poll_task = asyncio.create_task(self._poll_loop())
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         self._status_task = asyncio.create_task(self._status_loop())
-        # T-183 P2: ONE flush task for all adaptive buffers (merged from
-        # the silent flush loop and the a2a flush loop; since T-183 P3 it
+        # ONE flush task for all adaptive buffers (merged from
+        # the silent flush loop and the a2a flush loop; since it
         # sweeps the silent-mode threads only — the a2a digest runs in
         # the wrapper's own engine).
         self._buffer_flush_task = asyncio.create_task(self._buffer_flush_loop())
@@ -299,7 +299,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
     ) -> dict | None:
         """Parse an inbox JSON file and dispatch as MessageEvent or reaction.
 
-        Returns the deliver receipt (T-274 P5) for message paths —
+        Returns the deliver receipt for message paths —
         ``{"delivered_to_agent": bool, "drop_reason": str | None}`` — or
         ``None`` for reactions and ``/unified`` commands (their own ack
         semantics, no receipt).
@@ -350,7 +350,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         if await self._pi_unified_command_gate(bridge, data, filepath, text):
             return None
 
-        # ── Stable gateway message_id (T-073) ───────────────────────────
+        # ── Stable gateway message_id ───────────────────────────
         # The framework does not auto-assign a message_id for plugin-emitted
         # events (only in the text-debounce path), so ``event.message_id``
         # would stay ``None`` and the reply map would be keyed by a throwaway
@@ -358,20 +358,20 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # per-inbound-message id and set it on the event below (so
         # ``_reply_anchor_for_event(event)`` returns it) and register the
         # reply map under that same value.
-        # Minted BEFORE the unified mapping so the T-063 relay can stamp a
-        # dedupe_key derived from it into every mirror copy (T-274 P2).
+        # Minted BEFORE the unified mapping so the relay can stamp a
+        # dedupe_key derived from it into every mirror copy .
         gateway_msg_id = str(uuid.uuid4())
         # Receipt identity: set by the unified branch when a mirror key is
         # minted/propagated; plain non-thread messages carry no key.
         receipt_key = ""
 
         # Build session source. The session chat_id MUST be the routable
-        # address (<bridge>~<target>, T-056) so the gateway can route a
+        # address (<bridge>~<target>,) so the gateway can route a
         # session reply back to the bridge. The raw identity stays as the
         # chat_name for display.
         thread_id = data.get("thread_id") or data.get("thread_root")
 
-        # Unified thread mapping (T-058): if {bridge}:{chat_id} is a member of
+        # Unified thread mapping : if {bridge}:{chat_id} is a member of
         # a unified thread, map the session onto the shared virtual thread so
         # all members share one agent session (chat_type="thread",
         # chat_id="unified~<name>", thread_id=<name>). Replies go to
@@ -402,7 +402,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
 
         effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
 
-        # T-184: manifest agent_instructions ride ONLY on the normal
+        # manifest agent_instructions ride ONLY on the normal
         # per-bridge path — unified threads are exempt (Ronny 2026-12-08):
         # in a unified thread the agent speaks as one member, and a
         # per-message operation-mode banner would skew member behavior.
@@ -476,7 +476,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         first-sighting key is recorded here so a later loop-back hop is
         dropped by the ledger.
         """
-        # T-274 P2: drop a mirrored copy whose dedupe_key is already in the
+        # drop a mirrored copy whose dedupe_key is already in the
         # persisted ledger BEFORE any turn, relay or command parsing (the
         # loop-breaking gate; transport ids are fresh per hop and cannot
         # catch re-id-ing wrapper chains). A first-sighting key is recorded
@@ -486,7 +486,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         inbound_dedupe_key = self._inbound_dedupe_key(data)
         if self._is_seen_dedupe_key(inbound_dedupe_key):
             logger.info(
-                "Mirror copy suppressed (T-274): dedupe_key=%s bridge=%s",
+                "Mirror copy suppressed: dedupe_key=%s bridge=%s",
                 inbound_dedupe_key, bridge,
             )
             self._unlink_inbox_file(filepath)
@@ -498,13 +498,13 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         if inbound_dedupe_key:
             self._record_dedupe_key(inbound_dedupe_key)
 
-        # T-100: drop wrapper-id duplicates before any dispatch (a crash
+        # drop wrapper-id duplicates before any dispatch (a crash
         # between dispatch and unlink, or a wrapper retry, must not send
         # the same message to the agent twice). Id-less messages stay
         # at-least-once as documented.
         if self._is_duplicate(bridge, data):
             logger.info(
-                "Duplicate inbound message suppressed (T-100): %s %s",
+                "Duplicate inbound message suppressed: %s %s",
                 bridge, data.get("id") or data.get("message_id"),
             )
             self._unlink_inbox_file(filepath)
@@ -519,8 +519,8 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         self, bridge: str, data: dict, filepath: Path, text: str
     ) -> tuple:
         """Manifest echo rules (drop-only). Returns ``(terminal, text)``."""
-        # ── inbound_rules echo hook (T-183): manifest-declared, drop-only ──
-        # The echo copy mechanism (T-061G, observed on NovaForge 2026-11-01)
+        # ── inbound_rules echo hook : manifest-declared, drop-only ──
+        # The echo copy mechanism (, observed on live relay traffic 2026-11-01)
         # is generic now: the wrapper declares its own echo policy in the
         # manifest. The rules can only NARROW what reaches the core (drop
         # echo copies / ack turns / the wrapper's own echoes). There is no
@@ -551,9 +551,9 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         was a command (handled here — the caller returns ``None`` with
         no receipt), ``None`` to continue the normal pipeline.
         """
-        # /unified commands (T-058): treat as adapter command, not a normal
+        # /unified commands : treat as adapter command, not a normal
         # message. Parsed and dispatched here so they never reach the agent.
-        # Alias: /u <sub> is shorthand for /unified <sub> (T-067).
+        # Alias: /u <sub> is shorthand for /unified <sub> .
         stripped = text.strip()
         if stripped.startswith("/unified") or stripped.startswith("/u "):
             # the handler parses from ``data["text"]`` — feed it the
@@ -563,7 +563,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             if stripped.startswith("/u "):
                 # normalize /u c Team1 → /unified create Team1
                 # (subcommand aliases: c→create, j→join, l→leave, x→exit,
-                #  m→mode, s→switch, st→status, me→members, d→send)
+                # m→mode, s→switch, st→status, me→members, d→send)
                 alias_text = stripped[3:].strip()
                 parts2 = alias_text.split()
                 sub = parts2[0] if parts2 else "help"
@@ -577,14 +577,14 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 text = f"/unified {mapped} {rest}".strip()
                 data = dict(data)
                 data["text"] = text
-            # T-074: /unified commands have OUTBOUND side effects
+            # /unified commands have OUTBOUND side effects
             # (identity claim sends a code to an arbitrary target; protokoll
             # writes artifacts). Unlike plain messages (the DM pairing flow
             # must reach the gateway before any authz decision — see the
             # comment below), these commands must NEVER run for an
             # unauthorized sender: they would let an unapproved user push
             # outbound traffic to any target. Gate here, before dispatch.
-            # T-182: the gate compares the QUALIFIED sender id (same-exact
+            # the gate compares the QUALIFIED sender id (same-exact
             # semantics as the core gateway gate) so ``<bridge>~<sender>``
             # entries only authorize their own bridge.
             sender_id = data.get("sender", "")
@@ -604,7 +604,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
     ) -> str | None:
         """Unified-thread name for ``{bridge}:{chat_id}`` (pause/switch-aware)."""
         unified_name = self._find_unified_for_member(bridge, chat_id)
-        # T-068: if the user exited (paused) this thread, do NOT route the
+        # if the user exited (paused) this thread, do NOT route the
         # message into the unified thread — they stay a member but write a
         # normal DM with the agent (own session, not the shared one). The
         # membership lookup above would still match, so we skip it here.
@@ -614,7 +614,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                unified_name in self._paused_threads[person_for_pause]:
                 unified_name = None
         if not unified_name:
-            # T-064: if the user has an active thread, map onto it. This
+            # if the user has an active thread, map onto it. This
             # covers the case where the user is a member via a different
             # bridge/address (or joined then switched) — the membership
             # lookup above misses, but the user's explicit "switch" tells
@@ -640,13 +640,13 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         """
         thread = self._unified_threads[unified_name]
         n_members = len(thread.get("members", {}))
-        # The thread's mode dispatches every member message (T-059) — read
+        # The thread's mode dispatches every member message  — read
         # it once here; the deterministic branches below AND the
-        # adaptive-digest participant branch depend on it (Q-F4).
+        # adaptive-digest participant branch depend on it.
         mode = thread.get("mode", "participant")
         unified_chat_id = f"unified~{unified_name}"
-        # The user's unified handle (T-066) is used for BOTH the session
-        # user_name (the [Kesuek] prefix the gateway shows) AND the
+        # The user's unified handle  is used for BOTH the session
+        # user_name (the [display-name] prefix the gateway shows) AND the
         # routing context. The thread is decoupled from raw bridge
         # identities — the sender's display name is the unified handle,
         # not the talk/imsg sender_name.
@@ -663,27 +663,27 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         )
         # Routing context for the AGENT (what it sees on an inbound
         # message). Names the unified handle AND the source bridge so the
-        # agent knows where the message came from: "Message from Kesuek
+        # agent knows where the message came from: "Message from <display name>
         # over talk~, unified thread 'Team1', reply to unified~Team1".
         routing_ctx = (
             f"Message from {display_handle} over {bridge}~, "
             f"unified thread '{unified_name}', "
             f"reply to unified~{unified_name}"
         )
-        # Message relay (T-063): mirror the message to the other member
+        # Message relay : mirror the message to the other member
         # bridges so all participants see the full conversation. Runs in
         # ALL modes — the mode controls how the AGENT reacts, not whether
         # the humans see the message. Placed BEFORE the adaptive buffer
         # check so the humans see the message immediately even while the
         # agent is digesting. The agent still gets the original below.
-        # Use the user's unified handle (T-066) so the relay shows "Kesuek"
+        # Use the user's unified handle  so the relay shows the display name
         # not the raw bridge identity. Strip the "unified~" prefix for
         # display — in a unified thread everything is unified, so
-        # "[Kesuek]" reads cleaner than "[unified~Kesuek]".
+        # "[display name]" reads cleaner than "[unified~<display name>]".
         relay_name = self._resolve_unified_handle(bridge, sender)
         if relay_name.startswith("unified~"):
             relay_name = relay_name[len("unified~"):]
-        # T-274 P2: the logical message identity for this dispatch. A
+        # the logical message identity for this dispatch. A
         # first-sighting copy that already carries a dedupe_key (a hop
         # of a mirrored message) propagates ITS key so every further
         # hop stays the same logical message; a fresh inbound mints one
@@ -694,13 +694,13 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         await self._relay_to_other_members(
             unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
         )
-        # Unified thread modes (T-059): the thread's ``mode`` field controls
+        # Unified thread modes : the thread's ``mode`` field controls
         # the dispatch behavior of all member messages. ``participant`` (the
         # default) falls through to the normal dispatch path below — the
         # agent decides whether to reply. The other three modes are
         # deterministic, enforced here BEFORE the gateway sees the message.
         # (The call site only enters this phase with a truthy unified_name,
-        # so no per-branch presence guard is needed here — Q-F4.)
+        # so no per-branch presence guard is needed.)
         if mode == "reactive" and not self._is_mentioned(text, bridge):
             # Mention-gating like a group chat: drop the message and the
             # inbox file so it isn't re-seen.
@@ -730,7 +730,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             # under high frequency), silent always buffers — it's a mute
             # switch, not a load-shedder. (Distinct from `off`, which
             # drops messages entirely.)
-            # T-183 P2: silent mode runs on the ONE generic buffer
+            # silent mode runs on the ONE generic buffer
             # machine (trigger="always", marker marks each flushed
             # bundle read-only). Unauthorized traffic is never
             # buffered (machine-wide rule, v2.0.1): it falls through
@@ -801,7 +801,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 )
                 return source, routing_ctx, receipt_key, text, terminal
 
-        # Adaptive digest (T-061): if the thread is in ``digesting`` state,
+        # Adaptive digest : if the thread is in ``digesting`` state,
         # buffer the message instead of dispatching. Only applies in
         # participant mode — the agent decides whether to reply. The other
         # modes (reactive/silent/protokoll) are deterministic and handled
@@ -813,7 +813,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # The current message joins the bundle so the flush isn't a
         # separate turn.
         #
-        # T-183 P2: this runs on the ONE generic buffer machine
+        # this runs on the ONE generic buffer machine
         # (trigger="frequency"). Unauthorized traffic is never buffered
         # (machine-wide rule, v2.0.1): it falls through to the normal
         # path where the gateway gate decides.
@@ -882,7 +882,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # which bridge this message came from and where to reply. This is
         # stable for the duration of the message (no prompt-cache invalidation),
         # and lets the agent address replies as <bridge>~<target> without
-        # digging into raw_message. (Bridge-target separator is ``~`` — T-056.)
+        # digging into raw_message. (Bridge-target separator is ``~`` —.)
         routing_ctx = f"Message from {sender}, bridge {bridge}, reply to {routable_chat_id}"
         if data.get("reply_to"):
             routing_ctx += f" (reply_to {data.get('reply_to')})"
@@ -925,14 +925,14 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                         "Attachment not found: %s (resolved: %s)", raw_path, abs_path
                     )
 
-        # ── Stable gateway message_id (T-073) ───────────────────────────
+        # ── Stable gateway message_id ───────────────────────────
         # ``gateway_msg_id`` was minted above (before the unified mapping)
         # so the relay below could stamp ``metadata.dedupe_key`` — a hash of
-        # it — into every mirror copy (T-274 P2). The event carries the SAME
+        # it — into every mirror copy . The event carries the SAME
         # id, so ``_reply_anchor_for_event(event)`` returns it and the reply
         # map is registered under that same value.
 
-        # T-061G retained: agent-to-agent transports (service match, not the
+        # retained: agent-to-agent transports (service match, not the
         # echo rules — shaping and transport semantics are separate concerns)
         # keep reply_expected=False so intentional silence stays legitimate.
         manifest_t = self._manifests.get(bridge)
@@ -949,7 +949,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             media_types=media_types,
             reply_to_message_id=data.get("reply_to"),
             message_id=gateway_msg_id,
-            # T-061G: agent-to-agent transports — intentional silence
+            # agent-to-agent transports — intentional silence
             # (NO_REPLY) is legitimate; the peer's loop guard handles absent
             # replies. Without this the gateway rejects the silence marker
             # and sends an auto notice, which the a2a-service echoes back
@@ -958,12 +958,12 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         )
 
         # Register the gateway_msg_id → {bridge, local_msg_id} mapping so
-        # cross-bridge reply chains resolve (T-060). The key is the SAME
+        # cross-bridge reply chains resolve . The key is the SAME
         # gateway_msg_id set on the event above, so a downstream
         # ``reply_to=event.message_id`` resolves to the bridge-local id.
         local_id = data.get("id") or data.get("message_id") or ""
         if local_id:
-            # T-078: stamp the entry with ``ts`` so _save_reply_map can
+            # stamp the entry with ``ts`` so _save_reply_map can
             # prune entries older than REPLY_MAP_TTL (the map would otherwise
             # grow unbounded — each inbound appends, each save rewrites all).
             self._reply_map[gateway_msg_id] = {
@@ -1035,15 +1035,15 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
     if bridge_dir is None:
         return {"error": "bridge standalone send: BRIDGE_DIR not configured"}
 
-    # Parse <bridge>~<target> (T-056 separator).
+    # Parse <bridge>~<target> ( separator).
     if "~" in chat_id:
         bridge, _, target = chat_id.partition("~")
     else:
         bridge, target = chat_id, chat_id
 
-    # S-F5: the bridge half constructs filesystem paths below (the
+    # The bridge half constructs filesystem paths below (the
     # manifest lookup and the outbox dir) — validate it with the same
-    # validator family the manifest loader uses for manifest names (S-F1)
+    # validator family the manifest loader uses for manifest names
     # so a crafted chat_id cannot traverse outside the bridge dir.
     try:
         bridge = _safe_manifest_field(bridge, "name")
@@ -1070,7 +1070,7 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
     # Write the outbox JSON (same shape as _write_outbox).
     outbox_dir = bridge_dir / "outbox" / bridge
     try:
-        _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
+        _mkdir_private(outbox_dir)  # owner-only, umask-independent
     except OSError as e:
         return {"error": f"bridge standalone send: cannot create outbox dir: {e}"}
 
@@ -1123,7 +1123,7 @@ def register(ctx):
         cron_deliver_env_var="BRIDGE_HOME_CHANNEL",
         # Out-of-process cron delivery. Without this hook, deliver=bridge-adapter
         # cron jobs fail with "No live adapter" when cron runs separately from
-        # the gateway (T-057).
+        # the gateway .
         standalone_sender_fn=_standalone_send,
         max_message_length=MAX_MESSAGE_LENGTH,
         emoji="🔌",
