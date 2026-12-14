@@ -235,7 +235,10 @@ def _mkdir_private(path: Path) -> None:
             break
         cur = parent
     for d in reversed(missing):
-        d.mkdir(exist_ok=True)
+        # mode is AND-ed with the umask — under umask 000 the directory is
+        # created owner-only directly (no briefly-permissive window);
+        # the explicit chmod keeps the guarantee umask-independent.
+        d.mkdir(mode=0o700, exist_ok=True)
         os.chmod(d, 0o700)
     os.chmod(path, 0o700)
 

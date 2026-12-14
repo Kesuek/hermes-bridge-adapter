@@ -191,7 +191,16 @@ class A2aDigest:
     # ── state file (SDK pattern: atomic write, tolerant load) ────────
 
     def _state_file(self) -> Path:
-        return (self._bridge_dir or Path()) / STATE_DIR_NAME / STATE_FILE_NAME
+        """Per-bridge state path: digest engines of different bridges must
+        never share one state file (shared buffers/rings would overwrite
+        each other and a restart could flush a foreign bridge's buffers
+        into the wrong inbox). The deployed DEFAULT digest bridge (``a2a``)
+        keeps the canonical path — its live state survives the sweep
+        unchanged; every other bridge gets its own namespaced file."""
+        base = (self._bridge_dir or Path()) / STATE_DIR_NAME
+        if self._bridge == "a2a":
+            return base / STATE_FILE_NAME
+        return base / f"{self._bridge}_{STATE_FILE_NAME}"
 
     def _load(self) -> dict:
         """Load the digest state; recover per the SDK state pattern.
@@ -207,6 +216,10 @@ class A2aDigest:
             data = load_last_seen(self._state_path)
             if not isinstance(data, dict) or not data:
                 legacy_adopted = True  # no own state yet → try the legacy file
+        if legacy_adopted and self._bridge != "a2a":
+            # the legacy core state file belongs to the default digest
+            # bridge — a namespaced engine must not adopt foreign entries
+            legacy_adopted = False
         if legacy_adopted and self._bridge_dir is not None:
             legacy = load_last_seen(
                 self._bridge_dir / LEGACY_CORE_STATE_FILE_NAME
@@ -322,9 +335,15 @@ class A2aDigest:
             return "buffer"
         # A stable request id seen before must never double-count.
         if msg_id and (msg_id in recent or any(e.get("id") == msg_id for e in buffer)):
-            if st.get("state") == "digesting":
+            if st.get("state") == "digesting" and any(
+                    e.get("id") == msg_id for e in buffer):
+                # the request still rides the open window — evaluate the
+                # flush and coalesce the retry alongside it
                 self._maybe_flush_entry(peer, st, now)
                 return "buffer"
+            # Known but NOT buffered: its original single/bundle write may
+            # have failed — re-dispatch instead of acknowledging into
+            # nothing (at-least-once wins over dedupe politeness).
             return "dispatch"
 
         st["last_msg_ts"] = now
@@ -335,7 +354,6 @@ class A2aDigest:
                 st["state"] = "digesting"
                 buffer.append(entry)
                 st["digest_until"] = now + self.digest_window
-                self._remember(msg_id, recent)
                 if not self._save():
                     # The window never persisted — do not acknowledge a
                     # state a restart will lose: deliver this request as
@@ -347,6 +365,10 @@ class A2aDigest:
                         "a2a digest: state save failed — dispatching %r standalone",
                         msg_id or "<no id>")
                     return "dispatch"
+                # Persisted — the idempotency ring rides the same payload,
+                # so remembering only after a SUCCESSFUL save keeps memory
+                # and disk consistent on the failure path.
+                self._remember(msg_id, recent)
                 # Immediate flush at the burst cap: the window-opening
                 # entry counts too (the cap means flush at N); the
                 # post-flush cooldown defers it, as on the digesting path.
@@ -358,11 +380,15 @@ class A2aDigest:
                 return "buffer"
             st["state"] = "active"
             self._remember(msg_id, recent)
-            self._save()
+            if not self._save():
+                # Delivery is unaffected (the wrapper writes the row
+                # regardless) — flag the divergence: id ring and timestamps
+                # stay in memory until the next successful save.
+                logger.warning(
+                    "a2a digest: state save failed on dispatch — state may diverge from disk")
             return "dispatch"
         # digesting: window/burst decide the flush; cooldown defers it.
         buffer.append(entry)
-        self._remember(msg_id, recent)
         if not self._save():
             # Same fail-safe as on the open path: never acknowledge an
             # entry whose persistence failed.
@@ -371,6 +397,7 @@ class A2aDigest:
                 "a2a digest: state save failed — dispatching %r standalone",
                 msg_id or "<no id>")
             return "dispatch"
+        self._remember(msg_id, recent)
         flushed = self._maybe_flush_entry(peer, st, now)
         return "flush" if flushed else "buffer"
 
@@ -430,7 +457,7 @@ class A2aDigest:
     def _write_bundle_file(
         self, peer: str, text: str, n: int,
         *, msg_id: Optional[str] = None, extra_meta: Optional[dict] = None,
-        basis: str = "",
+        basis: str = "", chat_type: str = "direct",
     ) -> Path:
         """Write the bundle as ONE ordinary inbox JSON (the core receives it
         on the generic path; the a2a-service manifest shaping keeps
@@ -447,7 +474,7 @@ class A2aDigest:
             "type": "message",
             "sender": peer,
             "text": text,
-            "chat": {"id": peer, "type": "direct", "name": peer},
+            "chat": {"id": peer, "type": chat_type, "name": peer},
             "attachments": [],
             "reply_to": None,
             "metadata": {
@@ -474,11 +501,19 @@ class A2aDigest:
         text = str(entry.get("text") or "").strip()
         if not (peer and text):
             return None
+        entry_bridge = str(entry.get("bridge") or "").strip()
+        if entry_bridge and entry_bridge != self._bridge:
+            logger.warning(
+                "a2a digest: recovered pending bundle for foreign bridge %r — skipped "
+                "(rewriting it here would change its session and qualified sender; "
+                "the owning engine handles it)", entry_bridge)
+            return None
         entry_id = str(entry.get("id") or "").strip()
         msg_id = f"a2a_digest_recovered_{entry_id}" if entry_id else _bundle_id(peer, text)
+        chat_type = str(entry.get("chat_type") or "").strip() or "direct"
         lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
         path = self._write_bundle_file(
-            peer, text, lines or 1, msg_id=msg_id,
+            peer, text, lines or 1, msg_id=msg_id, chat_type=chat_type,
             extra_meta={"a2a_digest_recovered": True},
         )
         if path is not None and entry_id:
@@ -530,37 +565,58 @@ class A2aDigest:
             return []
         main = self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME
         tomb = main.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
-        source: Optional[Path] = None
-        if main.exists():
-            source = main
-        elif tomb.exists():
-            source = tomb
-        if source is not None and tomb.exists() and source is not tomb:
-            pass  # nothing to do — tomb content is re-read below anyway
-        if source is None:
+        if not main.exists() and not tomb.exists():
             return []
-        bundles = self._parse_pending_file(source)
-        if source is main and tomb.exists():
-            # a partial prior hand-over: keep both contents for re-write
-            bundles = bundles + self._parse_pending_file(tomb)
+        bundles: list = []
+        if main.exists():
+            bundles.extend(self._parse_pending_file(main))
+        if tomb.exists():
+            bundles.extend(self._parse_pending_file(tomb))
+        # a partial prior hand-over can duplicate an entry across both files
+        seen: set = set()
+        merged: list = []
+        for b in bundles:
+            bid = str(b.get("id") or "").strip()
+            if bid and bid in seen:
+                continue
+            if bid:
+                seen.add(bid)
+            merged.append(b)
         # confirmed re-writes never come back (disposition ring decides)
         unconfirmed = [
-            b for b in bundles
+            b for b in merged
             if not (str(b.get("id") or "").strip()
                     and str(b.get("id")).strip() in self._bundled())
         ]
-        try:
-            main.rename(tomb)
-        except OSError as e:
-            # a missing main after a previous hand-over is the resume path
-            if source is not tomb:
-                logger.warning("a2a digest: legacy pending rename failed: %s", e)
+        if main.exists():
+            if tomb.exists():
+                # Persist the MERGED set under the tombstone BEFORE retiring
+                # the main file — a rename over the tombstone would destroy
+                # entries that only exist there (a crash between the merge
+                # and the re-writes would permanently lose them). Sources
+                # stay untouched on failure; the next take retries.
+                try:
+                    tomb.parent.mkdir(parents=True, exist_ok=True)
+                    write_private(
+                        tomb, json.dumps({"bundles": merged}, ensure_ascii=False))
+                    main.unlink()
+                except OSError as e:
+                    logger.warning(
+                        "a2a digest: tombstone merge failed (%s) — sources "
+                        "kept, take retries on the next pass", e)
+                    return unconfirmed
+            else:
+                try:
+                    main.rename(tomb)
+                except OSError as e:
+                    logger.warning("a2a digest: legacy pending rename failed: %s", e)
+                    return []
         if bundles:
             logger.info(
                 "a2a digest: pending-bundle recovery: %d entries (%d unconfirmed)",
-                len(bundles), len(unconfirmed),
+                len(merged), len(unconfirmed),
             )
-        if not unconfirmed and source is tomb:
+        if not unconfirmed and not main.exists() and tomb.exists():
             # every recovered entry was re-written and confirmed → retire
             try:
                 tomb.unlink()

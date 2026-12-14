@@ -73,7 +73,7 @@ class IngressMixin:
                 logger.info("Bridge '%s' registered (registry)", name)
                 continue
             cached = self._manifests.get(name)
-            if cached is not m and vars(cached) != vars(m):
+            if cached is not m and (cached is None or vars(cached) != vars(m)):
                 # Manifest edited on disk — restart-free updates are the
                 # documented contract (e.g. edited inbound_rules or
                 # agent_instructions take effect on the next reconcile).

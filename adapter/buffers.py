@@ -360,10 +360,13 @@ class BuffersMixin:
             st = thread.get("_adaptive")
             if not st or st.get("state") != "digesting":
                 continue
-            # Machine timer pass: flush-on-idle with the
-            # read-only marker; the silent profile resolves bridge-agnostic
-            # knobs here ("" — no manifest context on the timer side).
-            p_always = self._buffer_profile_always("")
+            # Machine timer pass: flush-on-idle with the read-only marker.
+            # The profile resolves against the thread's BRIDGE (its first
+            # member) so per-bridge knobs — the cooldown in particular —
+            # govern timer flushes exactly like entry flushes.
+            first_member = next(iter(thread.get("members", {}).values()), {}) or {}
+            member_bridge = str(first_member.get("bridge") or "")
+            p_always = self._buffer_profile_always(member_bridge)
             due = self._buffer_flush(st, p_always)
             if due is None:
                 continue

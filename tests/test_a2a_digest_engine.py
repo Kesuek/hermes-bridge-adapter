@@ -590,3 +590,72 @@ def test_recovery_resumes_and_retires(tmp_path):
     assert d.write_legacy_bundle({"peer": "P2", "text": "b2", "id": "e2"}) is not None
     assert d.take_legacy_pending() == []
     assert not recovered.exists()
+
+
+# ── release findings round 3: provenance, tomb safety, namespace ─────
+
+
+def test_recovery_skips_foreign_bridge_entries(tmp_path):
+    """A recovered pending entry whose recorded bridge belongs to ANOTHER
+    digest engine must not be rewritten by this one (wrong session and
+    qualified sender). The owning engine handles it."""
+    d = A2aDigest(_bridge(tmp_path), bridge="a2a")
+    assert d.write_legacy_bundle(
+        {"id": "e9", "peer": "P9", "text": "b", "bridge": "relay2"}) is None
+    assert _inbox_files(tmp_path / "bridge") == []
+
+
+def test_recovery_preserves_chat_type(tmp_path):
+    d = A2aDigest(_bridge(tmp_path), bridge="a2a")
+    p = d.write_legacy_bundle(
+        {"id": "e8", "peer": "P8", "text": "b", "chat_type": "thread"})
+    msg = json.loads(p.read_text("utf-8"))
+    assert msg["chat"]["type"] == "thread"
+
+
+def test_recovery_merges_tomb_and_main_before_retire(tmp_path):
+    """A partial prior hand-over (main AND tombstone exist): the take must
+    return the union — and the union must survive a crash BEFORE the
+    re-writes, i.e. be persisted under the tombstone, not destroyed by a
+    rename over it."""
+    d = A2aDigest(_bridge(tmp_path))
+    main_file = tmp_path / "bridge" / "a2a_pending_bundles.json"
+    tomb = main_file.with_name("a2a_pending_bundles.json.recovered")
+    main_file.write_text(json.dumps({"bundles": [
+        {"id": "m1", "peer": "P1", "text": "b1"}]}), encoding="utf-8")
+    tomb.write_text(json.dumps({"bundles": [
+        {"id": "t1", "peer": "P2", "text": "b2"}]}), encoding="utf-8")
+    got = d.take_legacy_pending()
+    assert sorted(e["id"] for e in got) == ["m1", "t1"]
+    assert not main_file.exists()           # hand-over complete
+    assert tomb.exists()
+    contents = json.loads(tomb.read_text("utf-8"))
+    assert sorted(e["id"] for e in (contents["bundles"] if isinstance(contents, dict) else contents)) == ["m1", "t1"]
+    # crash before the re-writes → next take still sees the union
+    got2 = d.take_legacy_pending()
+    assert sorted(e["id"] for e in got2) == ["m1", "t1"]
+
+
+def test_state_file_namespaced_per_bridge(tmp_path):
+    """Digest engines of DIFFERENT bridges never share one state file.
+    The deployed default bridge keeps the canonical path (its live state
+    must survive the sweep unchanged)."""
+    e1 = A2aDigest(_bridge(tmp_path), bridge="a2a")
+    assert e1._state_file().name == "a2a_digest_states.json"
+    e2 = A2aDigest(_bridge(tmp_path), bridge="relay2")
+    assert e2._state_file().name == "relay2_a2a_digest_states.json"
+    assert e1._state_file() != e2._state_file()
+    # isolation proof: a note on relay2 does not leak into the a2a file
+    e2.note("P", "P", "x")
+    assert e1._load() == {}
+
+
+def test_retry_of_lost_buffered_request_redispatches(tmp_path):
+    """A known id that is NO LONGER in the buffer must re-dispatch, not
+    acknowledge-as-coalesced: its original inbox write may have failed,
+    and an ack would lose it."""
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="r1")
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    d.state("P1")["buffer"].clear()  # buffered entry vanished (write failure)
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "dispatch"

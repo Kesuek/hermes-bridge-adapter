@@ -422,13 +422,13 @@ def send_imessage(target: str, text: str, attachments: list = None) -> bool:
                 logger.warning("Attachment missing on disk — reporting failure: %s", att_path)
                 failed = True
                 continue
-                logger.info("Sending attachment to %s: %s", phone, att_path)
-                result = ssh_run(
-                    f"imsg send --chat-identifier {_shq(phone)} --file {_shq(str(att_path))}"
-                )
-                if result.returncode != 0:
-                    logger.warning("Failed to send attachment: %s", result.stderr.strip())
-                    failed = True
+            logger.info("Sending attachment to %s: %s", phone, att_path)
+            result = ssh_run(
+                f"imsg send --chat-identifier {_shq(phone)} --file {_shq(str(att_path))}"
+            )
+            if result.returncode != 0:
+                logger.warning("Failed to send attachment: %s", result.stderr.strip())
+                failed = True
 
     if text:
         logger.info("Sending message to %s: %.80s", phone, text)
