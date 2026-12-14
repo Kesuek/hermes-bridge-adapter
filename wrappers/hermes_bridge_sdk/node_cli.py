@@ -2,9 +2,8 @@
 
 Repo-side counterpart of the deployed a2a-wrapper's relay transport (the
 wrapper itself is node-specific and lives outside this repo). Historically
-the wrapper hardcoded ``NODE_CLI`` to the pre-rename venv binary
-(``~/projects/iowap-node/.venv/bin/node-cli``); when the venv was rebuilt
-(2026-12-02) the binary became ``iowap-cli`` and every relay task submit
+the wrapper hardcoded ``NODE_CLI`` to a personal venv binary; when that
+binary was renamed, every relay task submit
 died as FileNotFoundError — logged "(retryable)" but never retried, while
 the sent.log row already claimed delivery (live finding 2026-12-08).
 This module owns the three reusable pieces:
@@ -52,7 +51,10 @@ NODE_YAML_KEY = "node_cli_path"
 DEFAULT_NODE_YAML = Path.home() / ".relay" / "node.yaml"
 
 #: the pre-rename hardcoded default — last resort only (stale-binary trap)
-LEGACY_NODE_CLI = str(Path.home() / "projects" / "iowap-node" / ".venv" / "bin" / "node-cli")
+# The pre-rename fallback binary (a personal venv path) never belonged in
+# a public tree — the chain ends at node.yaml; without env or node.yaml
+# the resolution returns an EMPTY path and submit fails loud.
+LEGACY_NODE_CLI = ""
 
 DEFAULT_SUBMIT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
@@ -102,6 +104,13 @@ def _parse_node_yaml_cli(text: str) -> str:
         return ""  # unterminated quote -> unusable
     # unquoted: everything up to ' #' is the value
     value = value.split(" #", 1)[0].strip()
+    if not value:
+        return ""
+    # A binary PATH is a single token starting with '/' (or '~'). Anything
+    # else (e.g. leftover broken-YAML brackets with whitespace) is corrupt
+    # content, not a path — fall through loudly instead of guessing.
+    if any(ch.isspace() for ch in value) or value[0] not in "/~":
+        return ""
     return value
 
 
@@ -114,13 +123,13 @@ def resolve_node_cli(
     Source chain (first non-empty wins):
       1. ``A2A_NODE_CLI`` env (ops lever, systemd unit)             -> "env"
       2. ``~/.relay/node.yaml`` ``node_cli_path`` (relay-written)   -> "node_yaml"
-      3. the legacy pre-rename default (stale-binary trap!)         -> "legacy"
+      3. nothing (no env, no node.yaml, legacy default removed)     -> "none"
 
     Tolerant by design: a missing node.yaml, a corrupt document or a key
     without a usable value all fall through to the next source — the
     resolution must never break wrapper startup. Callers log the returned
-    provenance at startup and should flag ``source == "legacy"`` loudly
-    (that chain member is the known-dead stale-binary case).
+    provenance at startup; an empty path means unresolved and the next
+    submit fails loud (set ``A2A_NODE_CLI`` or write ``node.yaml``).
 
     ``node_yaml=None`` uses :data:`DEFAULT_NODE_YAML`; tests pass an
     explicit path.
@@ -140,7 +149,7 @@ def resolve_node_cli(
     if cli:
         return cli, "node_yaml"
 
-    return LEGACY_NODE_CLI, "legacy"
+    return LEGACY_NODE_CLI, "none"
 
 
 def submit_stage(

@@ -302,8 +302,9 @@ def test_send_reports_missing_attachment_as_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "ssh_run", _ok)
     missing = {"type": "image", "path": "media/outgoing/nope.png"}
     assert mod.send_imessage("chat@example.com", "the text", [missing]) is False
-    # the text still went out — but the row counts as failed (no silent loss)
-    assert any("--text" in c for c in sent)
+    # NOTHING went out: the retry would re-send already-delivered parts
+    # otherwise — delivery of one row is all-or-nothing at the gate
+    assert sent == []
 
 
 def test_send_succeeds_when_attachments_present(monkeypatch, tmp_path):

@@ -1,7 +1,7 @@
 """Tests for the relay node-cli shim (wrappers/hermes_bridge_sdk/node_cli.py).
 
 Pins the repo-side counterpart of the deployed a2a-wrapper's transport
-defaults: the 2026-08 stale-binary finding (node-cli → iowap-cli rename,
+defaults: the 2026-08 stale-binary finding (a binary rename,
 live 2026-12-08) must not be repeatable —
 
 - the CLI path resolves env A2A_NODE_CLI → ~/.relay/node.yaml
@@ -86,9 +86,9 @@ def test_env_empty_string_falls_through(tmp_path, monkeypatch):
 
 def test_node_yaml_quoted_wins_when_no_env(tmp_path):
     ny = tmp_path / "node.yaml"
-    ny.write_text('node_cli_path: "/home/felix/projects/iowap-node/.venv/bin/iowap-cli"\n', "utf-8")
+    ny.write_text('node_cli_path: "/opt/relaytools/bin/relay-cli"\n', "utf-8")
     assert resolve_node_cli(node_yaml=ny) == (
-        "/home/felix/projects/iowap-node/.venv/bin/iowap-cli",
+        "/opt/relaytools/bin/relay-cli",
         "node_yaml",
     )
 
@@ -98,7 +98,7 @@ def test_node_yaml_live_shape(tmp_path):
     document — only the exact flat key counts."""
     ny = tmp_path / "node.yaml"
     ny.write_text(
-        'node_cli_path: "/home/felix/projects/iowap-node/.venv/bin/iowap-cli"\n'
+        'node_cli_path: "/opt/relaytools/bin/relay-cli"\n'
         "capabilities:\n"
         "- name: chat.ai\n"
         "  description: 'General chat — takes prompt, returns text.'\n"
@@ -110,7 +110,7 @@ def test_node_yaml_live_shape(tmp_path):
     )
     path, source = resolve_node_cli(node_yaml=ny)
     assert source == "node_yaml"
-    assert path.endswith("iowap-cli")
+    assert path.endswith("relay-cli")
 
 
 def test_node_yaml_unquoted_value(tmp_path):
@@ -119,33 +119,37 @@ def test_node_yaml_unquoted_value(tmp_path):
     assert resolve_node_cli(node_yaml=ny) == ("/some/plain/path", "node_yaml")
 
 
-def test_corrupt_node_yaml_falls_to_legacy(tmp_path):
-    ny = tmp_path / "node.yaml"
-    ny.write_bytes(b"\x00\xff\xfe-not-decodable-garbage")  # invalid utf-8 on disk
-    path, source = resolve_node_cli(node_yaml=ny)
-    assert source == "legacy"
-    assert path.endswith("node-cli")
+def test_corrupt_node_yaml_falls_to_none(tmp_path):
+    """A corrupt node.yaml falls through to the EMPTY resolution ("none")
+    — the public tree carries no legacy fallback binary; the next submit
+    fails loud instead of guessing at a stale path."""
+    from hermes_bridge_sdk import node_cli as m
+    bad = tmp_path / "node.yaml"
+    bad.write_text("node_cli_path: [ broken yaml", encoding="utf-8")
+    assert resolve_node_cli(node_yaml=bad) == ("", "none")
+    assert m.LEGACY_NODE_CLI == ""
 
+def test_node_yaml_without_key_falls_to_none(tmp_path):
+    """node.yaml without a usable node_cli_path resolves empty ("none")."""
+    nokey = tmp_path / "node.yaml"
+    nokey.write_text("capabilities:\n- name: chat.ai\n", encoding="utf-8")
+    assert resolve_node_cli(node_yaml=nokey) == ("", "none")
 
-def test_node_yaml_without_key_falls_to_legacy(tmp_path):
-    ny = tmp_path / "node.yaml"
-    ny.write_text("other_key: value\n", "utf-8")
-    assert resolve_node_cli(node_yaml=ny)[1] == "legacy"
-
-
-def test_legacy_fallback_is_the_stale_binary_name(tmp_path):
-    """Regression pin: the legacy default is exactly the documented stale
-    path (source "legacy" is the loud flag for it)."""
-    path, source = resolve_node_cli(node_yaml=tmp_path / "absent.yaml")
-    assert source == "legacy"
-    assert path.endswith("iowap-node/.venv/bin/node-cli")
-
+def test_no_personal_fallback_binary_in_public_tree(tmp_path, monkeypatch):
+    """Pin: the legacy fallback is EMPTY — no personal-venv path rides in
+    the public module again; an empty resolution fails loud in submit."""
+    from hermes_bridge_sdk import node_cli as m
+    assert m.LEGACY_NODE_CLI == ""
+    ok, detail = submit_stage("chat.ai", {"x": 1}, "owner",
+                              resolver=lambda env: ("", "none"),
+                              attempts=1)
+    assert ok is False and "no node_cli available" in detail
 
 # ── node.yaml field parse (stdlib-only helper) ───────────────────────
 
 
 def test_parse_node_yaml_variants():
-    assert _parse_node_yaml_cli('node_cli_path: "/a/b iowap-cli"') == "/a/b iowap-cli"
+    assert _parse_node_yaml_cli('node_cli_path: "/a/b relay-cli"') == "/a/b relay-cli"
     assert _parse_node_yaml_cli("node_cli_path: '/a/b'  # relay-managed") == "/a/b"
     assert _parse_node_yaml_cli("node_cli_path: /unquoted/x # cmt") == "/unquoted/x"
     assert _parse_node_yaml_cli("node_cli_path:\n-other") == ""          # unusable
@@ -318,25 +322,9 @@ def test_vocabulary_is_stable_strings():
     assert DELIVERED_SKIPPED == "skipped"
 
 
-def test_missing_node_yaml_falls_to_legacy_constant(tmp_path):
-    """The legacy fallback is the module's own LEGACY_NODE_CLI constant —
-    the test must not pin an authoring-machine absolute path (portable
-    across users/CI)."""
+def test_missing_node_yaml_returns_empty_none(tmp_path):
+    """No env, no node.yaml → empty path with provenance "none"."""
     from hermes_bridge_sdk import node_cli as m
-    path, source = resolve_node_cli(node_yaml=tmp_path / "absent.yaml")
-    assert (path, source) == (m.LEGACY_NODE_CLI, "legacy")
+    assert resolve_node_cli(node_yaml=tmp_path / "absent.yaml") == ("", "none")
+    assert m.LEGACY_NODE_CLI == ""
 
-
-def test_legacy_default_is_home_derived(monkeypatch):
-    """The legacy fallback derives from the CURRENT user's home — never an
-    absolute path baked at authoring time."""
-    import importlib
-    from hermes_bridge_sdk import node_cli as m
-    fake = Path("/opt/fake-home")
-    monkeypatch.setattr(m.Path, "home", classmethod(lambda cls: fake))
-    importlib.reload(m)
-    try:
-        assert m.LEGACY_NODE_CLI == str(
-            fake / "projects" / "iowap-node" / ".venv" / "bin" / "node-cli")
-    finally:
-        importlib.reload(m)

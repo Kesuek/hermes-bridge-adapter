@@ -952,3 +952,50 @@ def test_reconcile_survives_bridge_without_cached_manifest(tmp_path):
     a._bridges.append("imsg")  # externally seeded, manifest cache empty
     a._reconcile_registry_sync()
     assert a._manifests["imsg"].service == "imessage"
+
+
+def test_poll_all_retry_with_dedupe_key_redispatches_after_failure(tmp_path):
+    """A dedupe_key-carrying message whose turn threw is retried on the
+    next poll instead of being dropped as ``dedupe_key_seen`` (two-phase
+    ledger: the pre-stamp only persists as pending, the confirm happens
+    when the pipeline completed without exception). Within a run the
+    once-only semantics still hold — a completed message's key promotes
+    to confirmed and later copies suppress."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    payload = ('{"sender":"u1","text":"hi",'
+               '"chat":{"id":"c1","type":"direct"},'
+               '"metadata":{"dedupe_key":"bdk1-test"}}')
+    (inbox / "msg.json").write_text(payload, encoding="utf-8")
+
+    class _Transient(Exception):
+        pass
+
+    failing = AsyncMock(side_effect=_Transient("backend hiccup"))
+    a.handle_message = failing
+    asyncio.run(a._poll_all())            # must NOT raise
+    assert failing.await_count == 1
+    assert (inbox / "msg.json").exists()  # file stays for retry
+
+    healthy = AsyncMock()
+    a.handle_message = healthy
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1       # the retry REACHED the turn (two-phase)
+    assert not (inbox / "msg.json").exists()
+
+    # once-only within/after success: a later copy with the same key is
+    # suppressed by the now-confirmed key
+    (inbox / "dup.json").write_text(payload, encoding="utf-8")
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1
+    assert not (inbox / "dup.json").exists()
+    receipt_lines = (a._bridge_dir / "delivery_receipts" / "imsg.jsonl").read_text("utf-8").splitlines()
+    drops = [json.loads(l) for l in receipt_lines
+             if json.loads(l).get("file") == "dup.json"]
+    assert drops and drops[0]["drop_reason"] == "dedupe_key_seen"

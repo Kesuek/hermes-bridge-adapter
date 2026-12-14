@@ -413,6 +413,14 @@ core gates (exact match against `BRIDGE_ALLOWED_USERS` on the
 `<bridge>~<sender>` qualified id). A manifest without `inbound_rules`
 behaves exactly as before.
 
+**Trust boundary for coalesced bundles:** the security principal is the
+RELAY-VERIFIED PEER — a bundle carries the peer's qualified id as its
+sender and the core gates that id; the per-line `sender` claims inside
+the bundle text are wrapper-attributed display metadata and are NOT
+re-authorized per message. Deployments that need per-sender isolation
+must run separate bridges (one principal per bridge) instead of
+parsing the bundle internals.
+
 ### Outbox JSON format (adapter → wrapper)
 
 ```json

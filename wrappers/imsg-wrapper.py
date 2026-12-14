@@ -416,12 +416,20 @@ def send_imessage(target: str, text: str, attachments: list = None) -> bool:
 
     failed = False
     if attachments:
+        # Validate the whole row BEFORE sending anything: a retry of a
+        # partially delivered row would re-send parts the platform cannot
+        # dedupe (duplicated text/attachments). A missing file means
+        # NOTHING goes out — the row stays and cleanup bounds it.
+        att_paths = []
         for att in attachments:
             att_path = BRIDGE_DIR / att.get("path", "")
             if not att_path.exists():
-                logger.warning("Attachment missing on disk — reporting failure: %s", att_path)
-                failed = True
-                continue
+                logger.warning(
+                    "Attachment missing on disk — nothing sent (row retries "
+                    "until cleanup bounds it): %s", att_path)
+                return False
+            att_paths.append(att_path)
+        for att_path in att_paths:
             logger.info("Sending attachment to %s: %s", phone, att_path)
             result = ssh_run(
                 f"imsg send --chat-identifier {_shq(phone)} --file {_shq(str(att_path))}"

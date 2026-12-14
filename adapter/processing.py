@@ -297,6 +297,30 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
     async def _process_incoming(
         self, bridge: str, data: dict, filepath: Path
     ) -> dict | None:
+        """Funnel wrapper: two-phase dedupe ledger completion.
+
+        On any non-exception completion the pending pre-stamped key
+        promotes to confirmed (handled: turn, deliberate drop or internal
+        command); an exception releases the pending key so the retry
+        re-stamps it (at-least-once across the crash).
+        """
+        try:
+            receipt = await self._process_incoming_impl(bridge, data, filepath)
+        except asyncio.CancelledError:
+            self._release_pending_dedupe_key(self._active_pending_key)
+            self._active_pending_key = None
+            raise
+        except Exception:
+            self._release_pending_dedupe_key(self._active_pending_key)
+            self._active_pending_key = None
+            raise
+        self._promote_dedupe_key(self._active_pending_key)
+        self._active_pending_key = None
+        return receipt
+
+    async def _process_incoming_impl(
+        self, bridge: str, data: dict, filepath: Path
+    ) -> dict | None:
         """Parse an inbox JSON file and dispatch as MessageEvent or reaction.
 
         Returns the deliver receipt for message paths —
@@ -473,17 +497,19 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         """Keyed mirror-copy gate, then wrapper-id duplicate gate.
 
         Returns ``(terminal_receipt_or_None, inbound_dedupe_key)``; the
-        first-sighting key is recorded here so a later loop-back hop is
-        dropped by the ledger.
+        first-sighting key is recorded as PENDING here — the poll loop
+        promotes it to confirmed when the pipeline completed, so a crash
+        between pre-stamp and turn retries the file (two-phase ledger).
         """
         # drop a mirrored copy whose dedupe_key is already in the
         # persisted ledger BEFORE any turn, relay or command parsing (the
         # loop-breaking gate; transport ids are fresh per hop and cannot
         # catch re-id-ing wrapper chains). A first-sighting key is recorded
-        # immediately — crash-safe: a keyed message is effectively
-        # once-only, which is exactly right for traffic that was already
-        # mirrored once.
+        # as pending immediately; the poll loop promotes it once the file
+        # finished without an exception — crash-safety now falls on the
+        # two-phase ledger instead of silently consuming the message.
         inbound_dedupe_key = self._inbound_dedupe_key(data)
+        self._active_pending_key = inbound_dedupe_key or None
         if self._is_seen_dedupe_key(inbound_dedupe_key):
             logger.info(
                 "Mirror copy suppressed: dedupe_key=%s bridge=%s",

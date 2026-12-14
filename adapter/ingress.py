@@ -220,6 +220,10 @@ class IngressMixin:
     # back with a seen key is dropped before any turn or relay. Keys live in
     # the same ``dedup_map.json`` ledger as the id dedup, namespaced ``dk~``.
     DEDUP_KEY_PREFIX = "dk~"
+    DEDUP_PENDING_PREFIX = "pk~"
+    # per-call pre-stamp plumbing: set while an inbox file is in the
+    # pipeline, consumed by the poll loop (promote or release)
+    _active_pending_key: str | None = None
 
     @staticmethod
     def _mint_dedupe_key(gateway_msg_id: str) -> str:
@@ -238,14 +242,42 @@ class IngressMixin:
         return ""
 
     def _is_seen_dedupe_key(self, key: str) -> bool:
-        """True if this dedupe_key was already dispatched."""
+        """True if this dedupe_key was already CONFIRMED handled.
+
+        Pending keys (recorded but the turn never completed) do NOT count:
+        a crash between the pre-stamp and the turn must retry the message
+        instead of silently consuming it (two-phase ledger).
+        """
         return bool(key) and (self.DEDUP_KEY_PREFIX + key) in self._dedup_map
 
     def _record_dedupe_key(self, key: str) -> None:
-        """Record a dedupe_key in the persisted ledger."""
+        """Pre-stamp a dedupe_key as PENDING (handled-never-yet).
+
+        The pending entry suppresses nothing across a restart: only the
+        confirmed ``dk~`` entry (written by :meth:`_promote_dedupe_key`
+        when the pipeline completed) drops later copies. Loop-breaking
+        still holds, because the promotion happens between two sequential
+        poll files — a same-run loop-back copy sees the confirmed key."""
         if not key:
             return
+        self._record_seen_key(self.DEDUP_PENDING_PREFIX + key)
+
+    def _promote_dedupe_key(self, key: str) -> None:
+        """Confirm a pending key: handled without exception."""
+        if not key:
+            return
+        self._dedup_map.pop(self.DEDUP_PENDING_PREFIX + key, None)
         self._record_seen_key(self.DEDUP_KEY_PREFIX + key)
+
+    def _release_pending_dedupe_key(self, key: str) -> None:
+        """Drop a pending key after a pipeline exception: the retry
+        re-stamps it (at-least-once across the crash)."""
+        if not key:
+            return
+        self._dedup_map.pop(self.DEDUP_PENDING_PREFIX + key, None)
+        p = self._dedup_map_path()
+        if p:
+            self._atomic_write_json(p, self._dedup_map)
 
     # ── Polling ─────────────────────────────────────────────────────
 
