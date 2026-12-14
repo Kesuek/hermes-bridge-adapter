@@ -334,17 +334,20 @@ class IngressMixin:
                 "flush journal for the restart replay", name)
             return
         st = self._adaptive_state(name)
-        existing = {(str(m.get("sender") or ""), str(m.get("text") or ""))
-                    for m in (st.get("buffer") or [])}
+        existing = {
+            (str(m.get("sender") or ""), str(m.get("text") or ""),
+             repr(float(m.get("ts") or 0.0)))
+            for m in (st.get("buffer") or [])
+        }
         merged = [dict(e) for e in (ctx.get("entries") or [])
-                  if (str(e.get("sender") or ""), str(e.get("text") or ""))
-                  not in existing]
+                  if (str(e.get("sender") or ""), str(e.get("text") or ""),
+                      repr(float(e.get("ts") or 0.0))) not in existing]
         st.setdefault("buffer", [])[:0] = merged
         st["state"] = "digesting"
         st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
         saved = self._save_unified_threads()
         if saved:
-            self._journal_pop(name)
+            self._journal_pop(ctx.get("bid"))
         logger.warning(
             "entry-flush re-armed %d entries for %r (persist=%s)",
             len(merged), name, saved)

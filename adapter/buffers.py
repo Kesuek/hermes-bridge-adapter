@@ -188,6 +188,7 @@ class BuffersMixin:
 
     def _buffer_note(
         self, st: dict, sender: str, text: str, p: dict, peer: str = "",
+        mid: str = "",
     ) -> tuple:
         """THE decision machine behind every adaptive buffer.
 
@@ -220,6 +221,8 @@ class BuffersMixin:
         st["last_msg_ts"] = now
         st["last_inbound_ts"] = now
         entry = {"ts": now, "sender": sender, "text": text}
+        if mid:
+            entry["mid"] = mid  # state-carried id (crash-window dedupe)
         buffer = st.setdefault("buffer", [])
         if st.get("state") != "digesting":
             open_window = False
@@ -377,69 +380,97 @@ class BuffersMixin:
             logger.warning("Bad unified_flush_journal.json: %s", e)
             return {}
 
-    def _journal_flush(self, name: str, entries: list, window: float, bridge: str) -> None:
-        """Durably record the batch rendered for the current dispatch."""
+    def _journal_flush(self, name: str, entries: list, window: float, bridge: str):
+        """Durably record ONE rendered batch (round-9 review). Parallel
+        flushes of the same thread append SEPARATE id-stamped batches — an
+        overwrite would strand the in-flight one on a crash. Returns the
+        batch id, or ``None`` when the durable write FAILED (the caller
+        must not then commit the emptied state)."""
         p = self._flush_journal_path()
         if not p:
-            return
+            return None
+        import uuid as _uuid
         journal = self._flush_journal()
-        journal[name] = {
+        batches = journal.get("batches") if isinstance(journal.get("batches"), list) else []
+        bid = _uuid.uuid4().hex
+        batches.append({
+            "bid": bid,
+            "name": name,
             "entries": [dict(e) for e in entries],
             "window": float(window),
             "bridge": bridge,
             "ts": time.time(),
-        }
-        self._atomic_write_json(p, journal)
+        })
+        if not self._atomic_write_json(p, {"batches": batches}):
+            return None          # caller decides: rollback, no commit
+        return bid
 
-    def _journal_pop(self, name: str) -> None:
-        """Drop a consumed/confirmed journal entry (best effort)."""
+    def _journal_pop(self, bid: str) -> None:
+        """Drop ONE consumed/confirmed batch by id (best effort)."""
+        if not bid:
+            return
         p = self._flush_journal_path()
-        if not p:
+        if not p or not p.exists():
             return
         journal = self._flush_journal()
-        if name not in journal:
+        batches = [bt for bt in journal.get("batches", []) if bt.get("bid") != bid]
+        if len(batches) == len(journal.get("batches", [])):
             return
-        journal.pop(name, None)
-        if journal:
-            self._atomic_write_json(p, journal)
-        elif p.exists():
+        if batches:
+            self._atomic_write_json(p, {"batches": batches})
+        else:
             try:
-                p.unlink()  # empty journal — remove the file outright
+                p.unlink()   # empty journal — remove the file outright
             except OSError as e:
                 logger.warning("flush journal unlink failed: %s", e)
 
     def _replay_flush_journal(self) -> None:
-        """Restart replay (round-11): merge each pending batch back into its
-        thread state (signature-deduped — replaying onto a buffer that still
-        carries the same material is a no-op, onto a cleared one restores
-        it), re-arm the window and clear the journal."""
+        """Restart replay (round-11/12): merge each pending batch back into
+        its thread state (FULL-identity dedupe — sender/text/timestamp; the
+        same text with a different timestamp is a legitimate new message),
+        re-arm the window, PERSIST the state and only then clear the
+        journal — a failed save keeps the journal for the next replay."""
         journal = self._flush_journal()
-        if not journal:
+        batches = journal.get("batches") if isinstance(journal.get("batches"), list) else []
+        if not batches:
             return
-        for name, item in journal.items():
+        touched = False
+        for item in batches:
             if not isinstance(item, dict) or not isinstance(item.get("entries"), list):
                 continue
             entries = [e for e in item["entries"] if isinstance(e, dict)]
             if not entries:
                 continue
+            name = str(item.get("name") or "")
             st = self._adaptive_state(name)
-            existing = {(str(m.get("sender") or ""), str(m.get("text") or ""))
-                        for m in (st.get("buffer") or [])}
+            existing = {
+                (str(m.get("sender") or ""), str(m.get("text") or ""),
+                 repr(float(m.get("ts") or 0.0)))
+                for m in (st.get("buffer") or [])
+            }
             merged = [dict(e) for e in entries
-                      if (str(e.get("sender") or ""), str(e.get("text") or ""))
-                      not in existing]
+                      if (str(e.get("sender") or ""), str(e.get("text") or ""),
+                          repr(float(e.get("ts") or 0.0))) not in existing]
             st.setdefault("buffer", [])[:0] = merged
             st["state"] = "digesting"
             st["digest_until"] = time.time() + float(item.get("window") or 25.0)
+            touched = True
             logger.info(
                 "flush journal replay: %d entries restaged for %r",
                 len(merged), name)
-        jp = self._flush_journal_path()
-        if jp and jp.exists():
-            try:
-                jp.unlink()  # replay consumed the journal — remove the file
-            except OSError as e:
-                logger.warning("flush journal replay unlink failed: %s", e)
+        if not touched:
+            return
+        if self._save_unified_threads():
+            jp = self._flush_journal_path()
+            if jp and jp.exists():
+                try:
+                    jp.unlink()  # state carried the batches — clear journal
+                except OSError as e:
+                    logger.warning("flush journal replay unlink failed: %s", e)
+        else:
+            logger.warning(
+                "flush journal replay persist failed — journal kept for the "
+                "next replay")
 
     async def _flush_due_silent_digests(self) -> None:
         """Flush any silent-mode thread whose digest window has elapsed."""
@@ -461,9 +492,16 @@ class BuffersMixin:
                 continue
             # Journal BEFORE the (emptying) state persist: a crash after the
             # journal leaves disk-truth old buffer + pending batch — the
-            # restart replay merges both signatures (no duplication).
+            # restart replay merges both signatures (no duplication). A
+            # failed journal write blocks the commit: restore the buffer in
+            # RAM (disk never changed) and SKIP this pass.
+            bid = None
             if due[0]:
-                self._journal_flush(name, due[1], p_always["digest_window"], member_bridge)
+                bid = self._journal_flush(name, due[1], p_always["digest_window"], member_bridge)
+                if bid is None:
+                    st["buffer"] = list(due[1]) + list(st.get("buffer") or [])
+                    st["state"] = "digesting"
+                    continue
             self._save_unified_threads()
             if not due[0]:
                 continue
@@ -475,27 +513,32 @@ class BuffersMixin:
                 # Cancellation is BaseException — the generic re-arm below
                 # misses it; without this the shutdown window loses the
                 # batch (round-8 review). Re-arm, persist, THEN propagate.
-                self._silent_rearm(st, name, due[1], p_always)
+                self._silent_rearm(st, name, due[1], p_always, bid)
                 raise
             except Exception:
                 # At-least-once: put the bundle entries back into the
                 # state, re-arm the window and persist — the next timer
                 # pass retries after the new deadline instead of losing
                 # the bundle to a failed dispatch.
-                self._silent_rearm(st, name, due[1], p_always)
+                self._silent_rearm(st, name, due[1], p_always, bid)
+                return
+            # confirmed delivery: the durable pending batch is consumed
+            self._journal_pop(bid)
 
-    def _silent_rearm(self, st: dict, name: str, entries: list, p: dict) -> None:
+    def _silent_rearm(self, st: dict, name: str, entries: list, p: dict,
+                      bid: str = "") -> None:
         """At-least-once for a rendered silent batch: entries back into the
         state (merge, in-flight buffering carries the same right), window
-        re-armed and persisted; journal entry cleared."""
+        re-armed and persisted; the journal batch clears ONLY after a
+        confirmed persist — a failed save keeps it for the restart replay."""
         logger.warning(
             "Silent digest dispatch failed for %r — re-arming %d entries",
             name, len(entries), exc_info=True)
         st["buffer"] = list(entries) + list(st.get("buffer") or [])
         st["state"] = "digesting"
         st["digest_until"] = time.time() + float(p["digest_window"])
-        self._save_unified_threads()
-        self._journal_pop(name)
+        if self._save_unified_threads():
+            self._journal_pop(bid)
 
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> None:
         """Dispatch a silent digest as a MessageEvent on the shared session."""

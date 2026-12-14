@@ -354,7 +354,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             return receipt
         if ctx:
             # the flush delivered: the durable pending batch is confirmed
-            self._journal_pop(ctx.get("name") or "")
+            self._journal_pop(ctx.get("bid"))
         self._entry_flush_context = None
         return receipt
 
@@ -811,22 +811,40 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 )
             else:
                 st = self._adaptive_state(unified_name)
+                _mid_probe = str(data.get("id") or data.get("message_id") or "")
+                if _mid_probe and any(
+                        e.get("mid") == _mid_probe for e in (st.get("buffer") or [])):
+                    self._record_dispatched_id(bridge, _mid_probe)
+                    self._promote_dispatched_id(f"{bridge}~{_mid_probe}")
+                    self._unlink_inbox_file(filepath)
+                    terminal = self._write_delivery_receipt(
+                        bridge, data, filepath, delivered=False,
+                        reason="already_buffered",
+                    )
+                    return source, routing_ctx, receipt_key, text, terminal
                 pre = _adaptive_snapshot(st)
                 act, detail = self._buffer_note(
                     st, sender, text, self._buffer_profile_always(bridge),
-                    peer=unified_name,
+                    peer=unified_name, mid=_mid_probe,
                 )
+                bid = None
                 if act == "flush":
                     # Journal BEFORE the persist (round-8 review): a crash
                     # leaves either disk-old-buffer (save not happened) or
                     # an empty state + journal entry — the restart replay
-                    # merges both without duplication.
-                    self._journal_flush(
+                    # merges both without duplication. A failed write blocks
+                    # the commit (rollback + raise, round-9 review).
+                    bid = self._journal_flush(
                         unified_name,
                         [dict(e) for e in (pre.get("buffer") or [])],
                         float(self._buffer_profile_always(bridge)["digest_window"]),
                         bridge,
                     )
+                    if bid is None:
+                        _adaptive_restore(st, pre)
+                        raise RuntimeError(
+                            "flush journal write failed — buffered batch "
+                            "stays in state for retry")
                 if not self._save_unified_threads():
                     # Persist failed: acking a buffered message whose only
                     # copy lives in RAM would consume the row — and falling
@@ -835,7 +853,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # disk truth and RAISE: the poll loop un-sees the row
                     # and retries once the disk heals (round-8 review).
                     _adaptive_restore(st, pre)
-                    self._journal_pop(unified_name)
+                    self._journal_pop(bid)
                     logger.warning(
                         "unified state persist failed — %r stays un-buffered "
                         "(row saved for retry)", unified_name,
@@ -873,6 +891,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 # counting, round-8 review); the journal carries it.
                 self._entry_flush_context = {
                     "name": unified_name,
+                    "bid": bid,
                     "entries": [dict(e) for e in (pre.get("buffer") or [])],
                     "window": float(self._buffer_profile_always(bridge)["digest_window"]),
                 }
@@ -887,20 +906,35 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             # silently swallow messages.
             prot = self._unified_threads[unified_name].get("protokoll")
             if prot is not None:
+                _mid = str(data.get("id") or data.get("message_id") or "")
+                if _mid and any(
+                        m.get("mid") == _mid for m in prot.get("messages") or []):
+                    # already collected (crash between save and unlink) —
+                    # confirm + drop, never double-log
+                    self._record_dispatched_id(bridge, _mid)
+                    self._promote_dispatched_id(f"{bridge}~{_mid}")
+                    self._unlink_inbox_file(filepath)
+                    terminal = self._write_delivery_receipt(
+                        bridge, data, filepath, delivered=False,
+                        reason="protokoll_collected",
+                    )
+                    return source, routing_ctx, receipt_key, text, terminal
+                pre_messages = list(prot.get("messages") or [])
                 prot["messages"].append({
                     "ts": _now_iso(),
                     "sender": sender,
                     "sender_name": data.get("sender_name") or sender,
                     "text": text,
+                    "mid": _mid,
                 })
                 if not self._save_unified_threads():
-                    # a collect whose persist failed is NOT collected: raise
-                    # so the poll loop un-sees the row for a retry (never
-                    # ack a message the agent will only see after restart)
+                    # failed persist rolls the in-RAM append back + raise
+                    # so the poll loop un-sees the row for a retry — the
+                    # state stays clean for the retry (round-9 review)
+                    prot["messages"] = pre_messages
                     raise RuntimeError(
                         f"protokoll state persist failed ({unified_name}) — "
                         "row stays for retry")
-                _mid = str(data.get("id") or data.get("message_id") or "")
                 self._record_dispatched_id(bridge, _mid)
                 # the collected entry is durable — confirm immediately
                 if _mid:
@@ -937,20 +971,40 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 )
             else:
                 st = self._adaptive_state(unified_name)
+                _mid_probe = str(data.get("id") or data.get("message_id") or "")
+                if _mid_probe and any(
+                        e.get("mid") == _mid_probe for e in (st.get("buffer") or [])):
+                    self._record_dispatched_id(bridge, _mid_probe)
+                    self._promote_dispatched_id(f"{bridge}~{_mid_probe}")
+                    self._unlink_inbox_file(filepath)
+                    terminal = self._write_delivery_receipt(
+                        bridge, data, filepath, delivered=False,
+                        reason="already_buffered",
+                    )
+                    return source, routing_ctx, receipt_key, text, terminal
                 pre = _adaptive_snapshot(st)
                 act, detail = self._buffer_note(
                     st, sender, text, self._buffer_profile_frequency(bridge),
-                    peer=unified_name,
+                    peer=unified_name, mid=_mid_probe,
                 )
+                bid = None
                 if act == "flush":
                     # durable pending batch BEFORE the (emptying) persist:
-                    # crash windows resolve through the replay/merge rules
-                    self._journal_flush(
+                    # crash windows resolve through the replay/merge rules.
+                    # A FAILED journal write blocks the commit (rollback +
+                    # raise) — saving the emptied state without its journal
+                    # would strand the batch on a crash (round-9 review).
+                    bid = self._journal_flush(
                         unified_name,
                         [dict(e) for e in (pre.get("buffer") or [])],
                         float(self._buffer_profile_frequency(bridge)["digest_window"]),
                         bridge,
                     )
+                    if bid is None:
+                        _adaptive_restore(st, pre)
+                        raise RuntimeError(
+                            "flush journal write failed — buffered batch "
+                            "stays in state for retry")
                 saved_ok = self._save_unified_threads()
                 if not saved_ok:
                     # Persist failed: acking here would consume the row
@@ -974,6 +1028,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # double counting, round-8 review).
                     self._entry_flush_context = {
                         "name": unified_name,
+                        "bid": bid,
                         "entries": [dict(e) for e in (pre.get("buffer") or [])],
                         "window": float(self._buffer_profile_frequency(bridge)["digest_window"]),
                     }

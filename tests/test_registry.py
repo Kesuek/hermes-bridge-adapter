@@ -1284,3 +1284,180 @@ def test_protokoll_collect_persist_gate(tmp_path):
     assert rec.get("drop_reason") == "protokoll_collected"
     assert a._is_duplicate("imsg", data)            # confirmed → re-poll drop
 
+
+
+# ── round 12: journal transaction discipline, state-carried ids ────────
+
+
+class _WriteGate:
+    """Selectively fail `_atomic_write_json` by target filename."""
+    def __init__(self, fail_names):
+        self.fail_names = set(fail_names)
+
+    def __call__(self, path, data):
+        if any(path.name.startswith(n) for n in self.fail_names):
+            return False
+        import json as _json
+        from hermes_bridge_sdk.files import write_private
+        write_private(path, _json.dumps(data, ensure_ascii=False))
+        return True
+
+
+def test_journal_write_failure_blocks_flush(tmp_path):
+    """If the durable journal write fails, the flush must NOT commit the
+    emptied state: rollback + raise — the buffer keeps its entries."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="participant")
+    a._atomic_write_json = _WriteGate(["unified_flush_journal"])
+    data, row = _row(a, "m110")
+    raised = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
+    assert raised and row.exists()
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert any(e.get("text") == "OLD" for e in back.get("buffer") or [])
+    assert not (a._bridge_dir / "unified_flush_journal.json").exists()
+
+
+def test_replay_persists_state_before_journal_removal(tmp_path):
+    """The restart replay must persist the merged state FIRST and only
+    remove the journal after that persist succeeded — a failed save keeps
+    the journal for the next replay."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    b = _restart_adapter(tmp_path)
+    # fabricate a pending batch the way a crash would leave it
+    b._journal_flush("team", [{"ts": 1.0, "sender": "u1", "text": "J"}], 25.0, "imsg")
+    assert (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+    b._atomic_write_json = _WriteGate(["unified_threads"])
+    b._load_unified_threads()            # replay with a failing state save
+    assert (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+    # healthy replay clears it and restores the state
+    b.__dict__.pop("_atomic_write_json", None)
+    b._load_unified_threads()
+    back = b._unified_threads["team"]["_adaptive"]
+    assert any(e.get("text") == "J" for e in back.get("buffer") or [])
+    assert not (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+
+
+def _restart_adapter(tmp_path):
+    from gateway.config import PlatformConfig
+    from adapter import BridgeAdapter
+    cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(tmp_path / "bridge")})
+    b = BridgeAdapter(cfg)
+    b._load_unified_threads()
+    return b
+
+
+def test_silent_rearm_save_failure_keeps_journal(tmp_path):
+    """A failed RE-ARM persist leaves the journal intact (the restart
+    replay then covers the batch)."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="silent")
+    st = a._unified_threads["team"]["_adaptive"]
+    p_always = a._buffer_profile_always("imsg")
+    a._journal_flush("team", [{"ts": 1.0, "sender": "u1", "text": "B"}],
+                     p_always["digest_window"], "imsg")
+    a._atomic_write_json = _WriteGate(["unified_threads"])   # re-arm save fails
+    a._silent_rearm(st, "team", [{"ts": 1.0, "sender": "u1", "text": "B"}], p_always)
+    # the journal must SURVIVE a failed re-arm persist (restart replay)
+    assert (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+    a.__dict__.pop("_atomic_write_json", None)
+    # and the healthy replay covers the batch:
+    a._load_unified_threads()
+    back = a._unified_threads["team"]["_adaptive"]
+    assert any(e.get("text") == "B" for e in back.get("buffer") or [])
+
+
+def test_parallel_flushes_keep_separate_batches(tmp_path):
+    """Two concurrent flushes of the same thread journal as SEPARATE
+    batches — a crash replays both, one batch never overwrites another."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    bid1 = a._journal_flush("team", [{"ts": 1.0, "sender": "u1", "text": "FIRST"}], 25.0, "imsg")
+    bid2 = a._journal_flush("team", [{"ts": 2.0, "sender": "u1", "text": "SECOND"}], 25.0, "imsg")
+    assert bid1 and bid2 and bid1 != bid2
+    b = _restart_adapter(tmp_path)
+    back = b._unified_threads["team"]["_adaptive"]
+    texts = [e.get("text") for e in back.get("buffer") or []]
+    assert "FIRST" in texts and "SECOND" in texts   # both survive
+    assert not (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+
+
+def test_replay_uses_full_identity_not_content(tmp_path):
+    """Replay/re-arm dedupe compares FULL identity (ts included): the same
+    sender+text with a different timestamp is a legitimate NEW message."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    st = a._unified_threads["team"]["_adaptive"]
+    st["buffer"] = [{"ts": 1000000000.0, "sender": "u1", "text": "same"}]
+    a._save_unified_threads()
+    a._journal_flush("team", [
+        {"ts": 1000000000.0, "sender": "u1", "text": "same"},
+        {"ts": 1000000001.0, "sender": "u1", "text": "same"},
+    ], 25.0, "imsg")
+    a._load_unified_threads()
+    back = a._unified_threads["team"]["_adaptive"]
+    texts_ts = [(e.get("text"), e.get("ts")) for e in back.get("buffer") or []]
+    assert sum(1 for t, ts in texts_ts if t == "same" and ts == 1000000001.0) == 1
+    assert sum(1 for t, ts in texts_ts if t == "same" and ts == 1000000000.0) == 1
+
+
+def test_timer_dispatch_success_confirms_journal(tmp_path):
+    """A successful silent timer dispatch clears its journal batch."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="silent")
+    a.handle_message = AsyncMock()
+    asyncio.run(a._flush_due_silent_digests())
+    jp = a._bridge_dir / "unified_flush_journal.json"
+    assert not jp.exists()
+
+
+def test_buffered_mid_in_state_prevents_double_buffer(tmp_path):
+    """The message id rides the buffer entry (one atomic state write): a
+    crash-window retry of the SAME row is recognized as already-buffered
+    (unlinked + confirmed), never buffered twice."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="silent")
+    st = a._adaptive_state("team")
+    st["digest_until"] = 9e12  # far future — machine buffers, no flush
+    st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": "new",
+                     "mid": "m120"}]
+    a._save_unified_threads()
+    data, row = _row(a, "m120")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec.get("drop_reason") == "already_buffered"
+    assert not row.exists()
+    assert a._is_duplicate("imsg", data)
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert [e.get("text") for e in back.get("buffer") or []].count("new") == 1
+
+
+def test_protokoll_persist_failure_rolls_back_append(tmp_path):
+    """A failed protokoll persist rolls the in-RAM append back — the retry
+    does not duplicate the collected line."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="protokoll")
+    a._unified_threads["team"]["protokoll"] = {"open": True, "messages": []}
+    a._atomic_write_json = _WriteGate(["unified_threads"])
+    data, row = _row(a, "m121")
+    raised = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
+    assert raised and row.exists()
+    assert a._unified_threads["team"]["protokoll"]["messages"] == []

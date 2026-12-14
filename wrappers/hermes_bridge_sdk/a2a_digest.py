@@ -666,14 +666,26 @@ class A2aDigest:
             # silently shrink the ledger and the next append overwrites it.
             raise OSError("emissions ledger schema mismatch — refuse to overwrite")
         for r in records:
+            # Full required-field validation (round-9 review): the recovery
+            # needs peer/ts/entries (+ typed entries) — a record missing
+            # them never matches a state and would be silently retired as
+            # obsolete at reconcile, losing its content.
+            peer = r.get("peer")
+            ts = r.get("ts")
             entries = r.get("entries")
-            if not isinstance(entries, list) or any(
-                    not isinstance(e, dict) for e in entries):
-                # Nested corruption too (e.g. entries: [17]): the reconcile
-                # would silently strip it and retire the record as obsolete —
-                # fail closed instead, bytes stay untouched.
+            if (not isinstance(peer, str) or not peer.strip()
+                    or not isinstance(ts, (int, float))
+                    or not isinstance(entries, list)):
                 raise OSError(
-                    "emissions record entries schema mismatch — refuse to overwrite")
+                    "emissions record schema mismatch — refuse to overwrite")
+            for e in entries:
+                if (not isinstance(e, dict)
+                        or not isinstance(e.get("text"), str)
+                        or not e.get("text")
+                        or not isinstance(e.get("sender"), str)
+                        or not isinstance(e.get("ts"), (int, float))):
+                    raise OSError(
+                        "emissions entry schema mismatch — refuse to overwrite")
         return records
 
     def _read_emissions(self) -> list:

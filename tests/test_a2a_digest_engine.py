@@ -1268,3 +1268,18 @@ def test_emissions_nested_schema_fail_closed(tmp_path):
     assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
     assert _inbox_files(tmp_path / "bridge") == []
     assert ep.read_text("utf-8") == raw
+
+
+def test_emissions_record_field_validation_fail_closed(tmp_path):
+    """A record without the fields recovery needs (peer) is corrupt, not
+    'obsolete' — fail closed, bytes preserved, publish blocked."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    ep = d._emissions_path()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    raw = '{"records": [{"ts": 1, "entries": [{"id": "x", "sender": "P1", "text": "m2", "ts": 1.0}]}]}'
+    ep.write_text(raw, encoding="utf-8")
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_text("utf-8") == raw
