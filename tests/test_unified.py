@@ -1,4 +1,4 @@
-"""Tests for Unified Threads (T-058).
+"""Tests for Unified Threads (virtual threads, commands, multicast).
 
 Virtual thread mapping, ``/unified`` commands, and multicast broadcast.
 Runs against the ``adapter`` module directly, mirroring ``test_registry.py``.
@@ -208,7 +208,7 @@ def test_unified_inbound_maps_to_virtual_thread(tmp_path):
 
 
 def test_unified_unknown_mode_falls_through_to_dispatch(tmp_path):
-    """Q-F4 pin: an unknown thread mode must not be consumed by any of the
+    """Pin: an unknown thread mode must not be consumed by any of the
     deterministic gates, and the participant branch must key on
     ``mode == "participant"`` (not an else-branch) so unknown modes fall
     through to the normal dispatch path like participant mode."""
@@ -304,7 +304,7 @@ def test_send_unified_multicast_content(tmp_path):
     assert imsg_data["target"] == "imsg~u1"
     assert talk_data["target"] == "talk~t1"
     # Agent replies into a unified thread are prefixed with the agent's
-    # handle (T-066) so recipients see "[hermes] ...".
+    # handle  so recipients see "[hermes] ...".
     assert imsg_data["text"] == "[hermes] Hallo alle"
     assert talk_data["text"] == "[hermes] Hallo alle"
 
@@ -416,11 +416,11 @@ def test_unified_mode_rejects_invalid_value(tmp_path):
     assert a._unified_threads["projekt"]["mode"] == "participant"
 
 
-# ── T-059 Task 1: leader marking in routing context ───────────────────
+# ── Leader marking in routing context in routing context ───────────────────
 
 
 def test_unified_routing_uses_unified_handle(tmp_path):
-    """The routing context uses the unified handle (T-066), not the raw
+    """The routing context uses the unified handle, not the raw
     bridge identity — "[Message from Kesuek ...]" not "[... from ronny ...]".
     Leader marking is dropped in favor of the unified handle."""
     a = _make_adapter(tmp_path)
@@ -479,7 +479,7 @@ def test_unified_routing_no_leader_marker_for_non_leader(tmp_path):
     assert "Leader]" not in event.text
 
 
-# ── T-059 Task 2: reactive mode (mention gating) ──────────────────────
+# ── Phase 2: reactive mode (mention gating) ──────────────────────
 
 
 def test_unified_reactive_drops_unmentioned(tmp_path):
@@ -532,7 +532,7 @@ def test_unified_reactive_passes_mentioned(tmp_path):
     a.handle_message.assert_awaited_once()
 
 
-# ── T-059 Task 3: off mode (drop) + silent mode (mute/digest) ─────────
+# ── Phase 3: off mode (drop) + silent mode (mute/digest) ─────────
 
 
 def test_unified_off_drops_all(tmp_path):
@@ -647,7 +647,7 @@ def test_unified_silent_buffers_even_when_mentioned(tmp_path):
     assert any("du musst antworten" in m["text"] for m in st["buffer"])
 
 
-# ── T-059 Task 4: participant mode NO_REPLY teaching ─────────────────
+# ── Phase 4: participant mode NO_REPLY teaching ─────────────────
 
 
 def test_platform_hint_teaches_participant_no_reply():
@@ -664,7 +664,7 @@ def test_platform_hint_teaches_participant_no_reply():
     assert "participant" in hints["hint"]
 
 
-# ── T-059 Task 5: protokoll mode lifecycle (open/close) ──────────────
+# ── Phase 5: protokoll mode lifecycle (open/close) ──────────────
 
 
 def test_protokoll_open_leader_only(tmp_path):
@@ -761,7 +761,7 @@ def test_protokoll_command_open_via_process_incoming(tmp_path):
     assert a._unified_threads["projekt"]["protokoll"]["name"] == "sitzung"
 
 
-# ── T-059 Task 6: protokoll mode collects messages ───────────────────
+# ── Phase 6: protokoll mode collects messages ───────────────────
 
 
 def test_protokoll_collects_messages(tmp_path):
@@ -898,7 +898,7 @@ def test_protokoll_command_help_lists_lifecycle(tmp_path):
     assert "close" in text
 
 
-# ── T-060: Reply-To-Ketten über Bridges ────────────────────────────────
+# ── Reply-to chains over bridges ────────────────────────────────
 
 
 def test_reply_map_persist_roundtrip(tmp_path):
@@ -929,7 +929,7 @@ def test_reply_map_registers_inbound(tmp_path):
 
 
 def test_reply_map_key_is_stable_and_resolvable(tmp_path):
-    """T-073: The reply-map key must be a stable, resolvable gateway id.
+    """: The reply-map key must be a stable, resolvable gateway id.
 
     Previously the adapter let ``event.message_id`` stay ``None`` and fell
     back to a throwaway ``uuid4()`` per registration — so the key was a
@@ -988,7 +988,7 @@ def test_reply_to_resolves_across_bridges(tmp_path):
     assert data["reply_to"] == "msg_abc"
 
 
-# ── T-061: Adaptive Zustandsmaschine ───────────────────────────────────
+# ── Adaptive state machine ───────────────────────────────────
 
 
 def test_adaptive_state_transitions(tmp_path):
@@ -1044,7 +1044,7 @@ def test_adaptive_flush_dispatches_bundle(tmp_path):
     assert "[System:" in event.text  # bundle header
 
 
-# ── T-062: Member-Deduplizierung ──────────────────────────────────────
+# ── Member deduplication ──────────────────────────────────────
 
 
 def test_identity_map_resolves_alias(tmp_path):
@@ -1075,11 +1075,11 @@ def test_join_dedup_same_person_two_bridges(tmp_path):
     assert "imsg:u1" in members or "talk:t1" in members
 
 
-# ── T-063: Message-Relay ──────────────────────────────────────────────
+# ── Message relay ──────────────────────────────────────────────
 
 
 def test_identity_map_with_wrapper(tmp_path):
-    """T-063 Task 1: (wrapper, user_id) mapping prevents cross-bridge merges."""
+    """Phase 1: (wrapper, user_id) mapping prevents cross-bridge merges."""
     a = _make_adapter(tmp_path)
     a._identity_map = {
         "ronny": {
@@ -1099,7 +1099,7 @@ def test_identity_map_with_wrapper(tmp_path):
 
 
 def test_relay_to_other_members(tmp_path):
-    """T-063 Task 2: relay writes to the outbox of the other member bridges."""
+    """Phase 2: relay writes to the outbox of the other member bridges."""
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
     a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
@@ -1118,7 +1118,7 @@ def test_relay_to_other_members(tmp_path):
 
 
 def test_inbound_relays_to_other_members(tmp_path):
-    """T-063 Task 3: _process_incoming mirrors to other members AND dispatches."""
+    """Phase 3: _process_incoming mirrors to other members AND dispatches."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
@@ -1140,7 +1140,7 @@ def test_inbound_relays_to_other_members(tmp_path):
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert talk_files, "relay should write to talk outbox"
     data = json.loads(talk_files[0].read_text("utf-8"))
-    # T-066: the relay uses the unified handle, not the wrapper-supplied
+    # the relay uses the unified handle, not the wrapper-supplied
     # sender_name. With no username set the fallback is the raw user_id,
     # so the relay reads "[ronny]" (the unified identity), not "[Ronny]"
     # (the raw bridge identity the wrapper happened to supply).
@@ -1148,7 +1148,7 @@ def test_inbound_relays_to_other_members(tmp_path):
 
 
 def test_relay_dedup_same_person_two_bridges(tmp_path):
-    """T-063 Task 4: relay dedups per (bridge, chat_id), not per person.
+    """Phase 4: relay dedups per (bridge, chat_id), not per person.
 
     A person who joined from two bridges still receives the message on each
     of their addresses (multicast); the dedup guarantees the SAME address
@@ -1162,7 +1162,7 @@ def test_relay_dedup_same_person_two_bridges(tmp_path):
         {"sender": "user@example.com", "chat": {"id": "u1"}},
         "projekt",
     )
-    # same person joins from talk → merges into the one member (T-062)
+    # same person joins from talk → merges into the one member 
     a._cmd_unified_join("talk", {"sender": "ronny", "chat": {"id": "t1"}}, "projekt")
     asyncio.run(a._relay_to_other_members("projekt", "imsg", "Ronny", "Hallo"))
     # ronny is on talk (1 address) → exactly 1 talk outbox file
@@ -1180,13 +1180,13 @@ def test_unified_exit_pauses_thread_routing(tmp_path):
     assert a._active_threads["ronny"] == "projekt"
     result = a._cmd_unified_exit("imsg", {"sender": "ronny"})
     assert "exited" in result.lower()
-    # T-068: exit pauses the thread; the user stays a member but the
+    # exit pauses the thread; the user stays a member but the
     # paused_threads map records the exit.
     assert "projekt" in a._paused_threads["ronny"]
 
 
 def test_paused_thread_does_not_route_to_unified(tmp_path):
-    """T-068: a member who exited (paused) a thread writes a normal DM,
+    """: a member who exited (paused) a thread writes a normal DM,
     not into the shared unified session."""
     from unittest.mock import AsyncMock
     a = _make_adapter(tmp_path)
@@ -1306,11 +1306,11 @@ def test_silent_flush_timer_dispatches_due_digest(tmp_path):
     assert a._unified_threads["projekt"]["_adaptive"]["buffer"] == []
 
 
-# ── T-064: active_thread persistence + switch + send ─────────────────
+# ──: active_thread persistence + switch + send ─────────────────
 
 
 def test_active_thread_persist_roundtrip(tmp_path):
-    """T-064 Task 1: active_thread map survives save→load roundtrip."""
+    """Phase 1: active_thread map survives save→load roundtrip."""
     a = _make_adapter(tmp_path)
     a._active_threads = {"ronny": "projekt"}
     a._save_active_threads()
@@ -1320,7 +1320,7 @@ def test_active_thread_persist_roundtrip(tmp_path):
 
 
 def test_unified_switch_sets_active_thread(tmp_path):
-    """T-064 Task 2: /unified switch sets the user's active thread.
+    """Phase 2: /unified switch sets the user's active thread.
 
     Switch is only allowed on threads the user is already a member of —
     the creator is a member by default, so this switches without join.
@@ -1334,7 +1334,7 @@ def test_unified_switch_sets_active_thread(tmp_path):
 
 
 def test_inbound_maps_to_active_thread(tmp_path):
-    """T-064 Task 3: a user with an active thread routes to it even when
+    """Phase 3: a user with an active thread routes to it even when
     ``_find_unified_for_member`` finds no membership match for the source
     chat_id (the user is a member via a different bridge/address)."""
     a = _make_adapter(tmp_path)
@@ -1349,7 +1349,7 @@ def test_inbound_maps_to_active_thread(tmp_path):
 
     # Now ronny sends from talk:t1 — NOT a member of projekt via that
     # address, so _find_unified_for_member returns None. The active_thread
-    # fallback (T-064) must still route the message to unified~projekt.
+    # fallback must still route the message to unified~projekt.
     async def run():
         await a._process_incoming("talk", {
             "sender": "ronny", "text": "Hallo",
@@ -1363,7 +1363,7 @@ def test_inbound_maps_to_active_thread(tmp_path):
 
 
 def test_unified_send_to_thread(tmp_path):
-    """T-064 Task 4: /unified send <name> <message> multicasts to every
+    """Phase 4: /unified send <name> <message> multicasts to every
     member's outbox without switching the active thread."""
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
@@ -1376,11 +1376,11 @@ def test_unified_send_to_thread(tmp_path):
     assert (a._bridge_dir / "outbox" / "talk").exists()
 
 
-# ── T-065: Identity-Claim (Challenge-Response) ───────────────────────
+# ── Identity claim (challenge-response) ───────────────────────
 
 
 def test_pending_claims_persist_roundtrip(tmp_path):
-    """T-065 Task 1: pending_claims survives save→load roundtrip."""
+    """Phase 1: pending_claims survives save→load roundtrip."""
     a = _make_adapter(tmp_path)
     a._pending_claims = {"abc123": {"code": "123456", "source": "imsg:user@example.com",
                                      "target": "talk:ronny", "expires": 1786368000.0}}
@@ -1391,7 +1391,7 @@ def test_pending_claims_persist_roundtrip(tmp_path):
 
 
 def test_identity_claim_sends_code(tmp_path):
-    """T-065 Task 2: /unified identity claim sends a code to the target bridge."""
+    """Phase 2: /unified identity claim sends a code to the target bridge."""
     a = _make_adapter(tmp_path)
     a._bridges = ["imsg", "talk"]
     a._load_unified_threads()
@@ -1408,7 +1408,7 @@ def test_identity_claim_sends_code(tmp_path):
 
 
 def test_identity_confirm_merges(tmp_path):
-    """T-065 Task 3: /unified identity confirm merges the two identities.
+    """Phase 3: /unified identity confirm merges the two identities.
 
     A claim from imsg:user@example.com targets talk~ronny. The
     confirm must come from talk:ronny; afterwards both addresses resolve
@@ -1505,7 +1505,7 @@ def test_identity_confirm_attempts_isolated_per_bridge(tmp_path):
 
 
 def test_confirm_wrong_code_does_not_burn_other_claims(tmp_path):
-    """Review finding (2026-09-13, T-086): a wrong confirm code must not burn
+    """A wrong confirm code must not burn
     attempts on unrelated claims of the same bridge.
 
     Two claims target the same bridge (talk~anja and talk~ronny). The
@@ -1554,7 +1554,7 @@ def test_confirm_wrong_code_does_not_burn_other_claims(tmp_path):
 
 
 def test_confirm_attempt_brute_force_still_invalidates_own_claim(tmp_path):
-    """T-086 keeps the brute-force guard: with a single open claim on the
+    """The brute-force guard stays: with a single open claim on the
     bridge, 5 wrong codes must still invalidate that claim (existing
     behavior from review finding 2026-08-10 is preserved).
     """
@@ -1583,7 +1583,7 @@ def test_confirm_attempt_brute_force_still_invalidates_own_claim(tmp_path):
 
 
 def test_set_username(tmp_path):
-    """T-065 Task 4: /unified set username <name> sets the display name."""
+    """Phase 4: /unified set username <name> sets the display name."""
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
     a._load_identity_map()
@@ -1593,7 +1593,7 @@ def test_set_username(tmp_path):
 
 
 def test_username_persist_roundtrip(tmp_path):
-    """T-065 Task 4: usernames survive save→load roundtrip."""
+    """Phase 4: usernames survive save→load roundtrip."""
     a = _make_adapter(tmp_path)
     a._usernames = {"ronny": "Ronny P."}
     a._save_usernames()
@@ -1603,7 +1603,7 @@ def test_username_persist_roundtrip(tmp_path):
 
 
 def test_status_lists_merged_addresses_and_username(tmp_path):
-    """T-065 Task 4: /unified status shows merged addresses + username."""
+    """Phase 4: /unified status shows merged addresses + username."""
     a = _make_adapter(tmp_path)
     a._bridges = ["imsg", "talk"]
     a._load_unified_threads()
@@ -1620,11 +1620,11 @@ def test_status_lists_merged_addresses_and_username(tmp_path):
     assert "ronny" in status
 
 
-# ── T-066: Unified Handles ───────────────────────────────────────────
+# ── Unified handles ───────────────────────────────────────────
 
 
 def test_resolve_unified_handle(tmp_path):
-    """T-066 Task 1: _resolve_unified_handle returns unified~<username>
+    """Phase 1: _resolve_unified_handle returns unified~<username>
     when a display name is set, else falls back to unified~<user_id>."""
     a = _make_adapter(tmp_path)
     a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
@@ -1637,13 +1637,13 @@ def test_resolve_unified_handle(tmp_path):
 
 
 def test_agent_handle_default(tmp_path):
-    """T-066 Task 2: agent handle defaults to 'hermes'."""
+    """Phase 2: agent handle defaults to 'hermes'."""
     a = _make_adapter(tmp_path)
     assert a._agent_handle == "hermes"  # default
 
 
 def test_agent_handle_from_config(tmp_path):
-    """T-066 Task 2: agent handle is read from config.extra['agent_handle']."""
+    """Phase 2: agent handle is read from config.extra['agent_handle']."""
     from gateway.config import PlatformConfig
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
@@ -1653,7 +1653,7 @@ def test_agent_handle_from_config(tmp_path):
 
 
 def test_relay_uses_unified_handle(tmp_path):
-    """T-066 Task 3: relay messages show the unified handle, not the raw
+    """Phase 3: relay messages show the unified handle, not the raw
     bridge identity. The ``unified~`` prefix is stripped for display so the
     relay reads ``[Kesuek] text`` rather than ``[unified~Kesuek] text``."""
     a = _make_adapter(tmp_path)
@@ -1678,11 +1678,11 @@ def test_relay_uses_unified_handle(tmp_path):
     assert "[Kesuek]" in data["text"]
 
 
-# ── T-074: /unified commands require authorized sender ───────────────
+# ── /unified commands require an authorized sender ───────────────
 
 
 def test_unified_command_requires_authorized_sender(tmp_path):
-    """T-074: an unauthorized sender must NOT be able to trigger outbound
+    """: an unauthorized sender must NOT be able to trigger outbound
     side effects via /unified commands.
 
     `/unified identity claim <bridge>~<target>` sends a code to an arbitrary
@@ -1729,7 +1729,7 @@ def test_unified_command_requires_authorized_sender(tmp_path):
 
 
 def test_unified_command_allowed_for_authorized_sender(tmp_path):
-    """T-074 regression: the gate must NOT block an authorized sender.
+    """ regression: the gate must NOT block an authorized sender.
     A user on the allowlist must still be able to run /unified commands.
     """
     a = _make_adapter(tmp_path)
@@ -1764,7 +1764,7 @@ def test_unified_command_allowed_for_authorized_sender(tmp_path):
 
 
 def test_unified_command_allowed_when_allow_all_true(tmp_path):
-    """T-074 regression: allow_all=true must keep /unified commands working
+    """ regression: allow_all=true must keep /unified commands working
     (the existing test suite relies on this; the gate must be a no-op there).
     """
     a = _make_adapter(tmp_path)
@@ -1796,11 +1796,11 @@ def test_unified_command_allowed_when_allow_all_true(tmp_path):
     assert files, "allow_all=true must permit /unified commands from anyone"
 
 
-# ── T-076: protokoll path-traversal sanitize ──────────────────────────
+# ── Protokoll path-traversal sanitize ──────────────────────────
 
 
 def test_protokoll_open_rejects_path_traversal_in_sitzung(tmp_path):
-    """T-076: a malicious sitzung name with `../` must not escape the
+    """: a malicious sitzung name with `../` must not escape the
     protokoll directory. Open must refuse to store the unsafe name."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
@@ -1835,7 +1835,7 @@ def test_protokoll_open_rejects_path_traversal_in_sitzung(tmp_path):
 
 
 def test_protokoll_close_rejects_path_traversal_in_sitzung(tmp_path):
-    """T-076: even if a traversal name slipped into the persisted protokoll
+    """: even if a traversal name slipped into the persisted protokoll
     state (e.g. from an older adapter version), close must refuse to write
     the artifact outside the thread's protokoll directory."""
     a = _make_adapter(tmp_path)
@@ -1874,7 +1874,7 @@ def test_protokoll_close_rejects_path_traversal_in_sitzung(tmp_path):
 
 
 def test_protokoll_open_strips_nested_separator(tmp_path):
-    """T-076: a sitzung name containing a path separator (e.g. `sub/name`)
+    """: a sitzung name containing a path separator (e.g. `sub/name`)
     must collapse to its basename so the artifact stays a leaf under the
     protokoll dir, not a nested path."""
     a = _make_adapter(tmp_path)
@@ -1910,11 +1910,11 @@ def test_protokoll_open_strips_nested_separator(tmp_path):
         assert not nested.exists(), "nested sub dir must not be created"
 
 
-# ── T-077: Identity-Claim-Code darf nicht an den Claimer leaken ──────
+# ── The identity-claim code must not leak to the claimer ──────
 
 
 def test_identity_claim_does_not_leak_code_to_claimer(tmp_path):
-    """T-077: /unified identity claim must NOT echo the 6-digit code back to
+    """: /unified identity claim must NOT echo the 6-digit code back to
     the claimer.
 
     Pre-fix the claim reply was
@@ -1967,7 +1967,7 @@ def test_identity_claim_does_not_leak_code_to_claimer(tmp_path):
         f"target outbox text must contain the 6-digit code: {sent_text!r}"
     )
 
-# ── T-100: inbound dedup ─────────────────────────────────────────────
+# ──: inbound dedup ─────────────────────────────────────────────
 
 
 def test_dedup_record_roundtrip(tmp_path):

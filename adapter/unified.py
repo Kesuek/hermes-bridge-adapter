@@ -24,7 +24,7 @@ from .config import _mkdir_private, _now_iso
 logger = logging.getLogger("adapter")
 
 class UnifiedMixin:
-    # ── Unified threads (T-058) ────────────────────────────────────────
+    # ── Unified threads ────────────────────────────────────────
 
     UNIFIED_MODES = ("participant", "reactive", "off", "silent", "protokoll")
 
@@ -66,7 +66,7 @@ class UnifiedMixin:
             return False
         return bool(self._atomic_write_json(p, self._unified_threads))
 
-    # ── Identity map (T-062) ─────────────────────────────────────────────
+    # ── Identity map ─────────────────────────────────────────────
 
     def _identity_map_path(self) -> Path:
         """Path to the ``identity_map.json`` persistence file."""
@@ -75,7 +75,7 @@ class UnifiedMixin:
     def _load_identity_map(self) -> None:
         """Load the identity map from ``identity_map.json`` (best-effort).
 
-        Supports two shapes (T-063 widened the structure):
+        Supports two shapes (the wrapper array was added by the merged-wrapper feature):
 
         * legacy: ``{canonical_person: [alias, ...]}``
         * current: ``{canonical_person: {"aliases": [...], "wrappers": {wrapper: alias}}}``
@@ -96,7 +96,7 @@ class UnifiedMixin:
     def _save_identity_map(self) -> None:
         """Persist the identity map to ``identity_map.json`` (atomic write).
 
-        The identity map was historically hand-edited; T-065 now also writes
+        The identity map was historically hand-edited; the programmatic write path now also
         it programmatically (identity-claim confirm merges a new alias into
         a person's entry). The atomic write guards against torn writes from
         concurrent bridges.
@@ -107,7 +107,7 @@ class UnifiedMixin:
         self._atomic_write_json(p, self._identity_map)
 
     def _resolve_identity(self, wrapper_or_user_id: str, user_id: str | None = None) -> str:
-        """Map a ``(wrapper, user_id)`` pair to a canonical person (T-062/063).
+        """Map a ``(wrapper, user_id)`` pair to a canonical person.
 
         The identity map maps a person to their aliases AND which wrapper
         each alias belongs to. A ``(wrapper, user_id)`` pair matches if the
@@ -142,9 +142,9 @@ class UnifiedMixin:
         return uid  # unknown → itself
 
     def _resolve_unified_handle(self, bridge: str, user_id: str) -> str:
-        """Resolve a user's unified-thread handle (T-066).
+        """Resolve a user's unified-thread handle.
 
-        Returns ``unified~<username>`` when a display name is set (T-065),
+        Returns ``unified~<username>`` when a display name is set,
         else falls back to the raw identity ``unified~<user_id>``. This is the
         handle shown in relay messages and the routing context — the thread is
         decoupled from raw bridge identities.
@@ -159,7 +159,7 @@ class UnifiedMixin:
         """Return the unified thread name ``{bridge}:{chat_id}`` belongs to.
 
         A member is identified by the key ``{bridge}:{chat_id}`` in a
-        thread's ``members`` dict, OR — after T-062 dedup — by an entry in
+        thread's ``members`` dict, OR — after dedup — by an entry in
         a member's ``addresses`` array (the same person joining from a
         second bridge is merged into the existing member rather than
         added as a new one). Returns the first matching thread name (or
@@ -170,7 +170,7 @@ class UnifiedMixin:
             members = thread.get("members", {})
             if key in members:
                 return name
-            # T-062: a merged member keeps its primary key, but additional
+            # a merged member keeps its primary key, but additional
             # bridge addresses live in its ``addresses`` array. A message
             # from any of them must still map to this thread.
             for m in members.values():
@@ -179,7 +179,7 @@ class UnifiedMixin:
                         return name
         return None
 
-    # ── Active thread (T-064) ──────────────────────────────────────────────
+    # ── Active thread ──────────────────────────────────────────────
 
     def _active_threads_path(self) -> Path:
         """Path to the ``active_threads.json`` persistence file."""
@@ -209,7 +209,7 @@ class UnifiedMixin:
             return
         self._atomic_write_json(p, self._active_threads)
 
-    # ── Paused threads (T-068) ─────────────────────────────────────────────
+    # ── Paused threads ─────────────────────────────────────────────
 
     def _paused_threads_path(self) -> Path:
         """Path to the ``paused_threads.json`` persistence file."""
@@ -239,7 +239,7 @@ class UnifiedMixin:
         serializable = {k: sorted(v) for k, v in self._paused_threads.items()}
         self._atomic_write_json(p, serializable)
 
-    # ── Pending claims (T-065) ──────────────────────────────────────────────
+    # ── Pending claims ──────────────────────────────────────────────
 
     def _pending_claims_path(self) -> Path:
         """Path to the ``pending_claims.json`` persistence file."""
@@ -269,7 +269,7 @@ class UnifiedMixin:
             return
         self._atomic_write_json(p, self._pending_claims)
 
-    # ── Usernames (T-065) ──────────────────────────────────────────────────
+    # ── Usernames ──────────────────────────────────────────────────
 
     def _usernames_path(self) -> Path:
         """Path to the ``usernames.json`` persistence file."""
@@ -309,7 +309,7 @@ class UnifiedMixin:
         """Build a member record (for storage in ``members``).
 
         Includes a ``person`` field — the canonical identity from the
-        identity map (T-062) — and an ``addresses`` array (initially
+        identity map — and an ``addresses`` array (initially
         containing just this bridge's address) so a second join from
         another bridge can merge into the same member instead of
         creating a duplicate.
@@ -343,7 +343,7 @@ class UnifiedMixin:
         be re-dispatched as an inbound message. Targets are deduped by
         ``(bridge, chat_id)`` — the same address is never written twice.
 
-        Each copy carries ``metadata.dedupe_key`` (T-274 P2): the LOGICAL
+        Each copy carries ``metadata.dedupe_key``: the LOGICAL
         message identity, stable across hops. When the copy loops back into
         an inbox through a wrapper chain, ``_process_incoming`` drops it
         against the persisted ``dk~`` ledger.
@@ -354,7 +354,7 @@ class UnifiedMixin:
         members = thread.get("members", {})
         # Collect the target addresses: every member bridge except the
         # source. Each member contributes its primary (bridge, chat_id) plus
-        # any additional addresses it merged in (T-062).
+        # any additional addresses it merged in.
         targets: set[tuple[str, str]] = set()
         for m in members.values():
             addrs = [(m.get("bridge"), m.get("chat_id"))]
@@ -393,7 +393,7 @@ class UnifiedMixin:
         sub = parts[1] if len(parts) > 1 else "help"
         args = parts[2:]
 
-        # T-087: the dispatch dict is the single dispatch mechanism — every
+        # the dispatch dict is the single dispatch mechanism — every
         # subcommand maps to a ``_run_*`` wrapper with the uniform
         # (bridge, data, args) -> str signature, so argument parsing and the
         # exact usage strings live in one place per subcommand and can no
@@ -425,7 +425,7 @@ class UnifiedMixin:
         # Remove the processed inbox file.
         self._unlink_inbox_file(filepath)
 
-    # ── /unified subcommand wrappers (T-087) ─────────────────────────
+    # ── /unified subcommand wrappers ─────────────────────────
     #
     # One wrapper per subcommand with the uniform signature
     # (bridge, data, args) -> str. Each owns its argument parsing and the
@@ -569,7 +569,7 @@ class UnifiedMixin:
         return f"Created unified thread '{name}'. You are the first member. Reply to unified~{name}."
 
     def _cmd_unified_status(self, bridge: str, data: dict) -> str:
-        """List all unified threads, the merged identities, and usernames (T-065).
+        """List all unified threads, the merged identities, and usernames.
 
         The thread listing is unchanged; the trailing "Identities" section
         groups each canonical person's addresses (from the identity map) and
@@ -581,7 +581,7 @@ class UnifiedMixin:
         for name, thread in self._unified_threads.items():
             n = len(thread.get("members", {}))
             lines.append(f"  • {name} — {n} member(s), mode={thread.get('mode', 'participant')}")
-        # Identities section (T-065): show merged addresses per person + username.
+        # Identities section: show merged addresses per person + username.
         if self._identity_map:
             lines.append("")
             lines.append("Identities:")
@@ -615,7 +615,7 @@ class UnifiedMixin:
     def _cmd_unified_join(self, bridge: str, data: dict, name: str) -> str:
         """Add the sender as a member of a unified thread.
 
-        T-062: if the sender's canonical identity (per the identity map)
+    # if the sender's canonical identity (per the identity map)
         is already a member, merge the new ``{bridge}:{chat_id}`` address
         into the existing member's ``addresses`` array instead of creating
         a duplicate entry. The primary member key stays the first address
@@ -630,7 +630,7 @@ class UnifiedMixin:
         members = thread["members"]
         if key in members:
             return f"You are already a member of '{name}'."
-        # T-062 dedup: same person from a second bridge → merge.
+        # dedup: same person from a second bridge → merge.
         person = self._resolve_identity(bridge, data.get("sender", ""))
         for m in members.values():
             if m.get("person") == person:
@@ -664,7 +664,7 @@ class UnifiedMixin:
         return f"Left unified thread '{name}'."
 
     def _cmd_unified_exit(self, bridge: str, data: dict, name: str = "") -> str:
-        """Leave the unified session and return to normal chat (T-067/T-068).
+        """Leave the unified session and return to normal chat.
 
         Pauses the sender's routing out of the given thread (or all their
         threads if no name given): their messages from a member chat go back
@@ -699,7 +699,7 @@ class UnifiedMixin:
         return False
 
     def _cmd_unified_mode(self, bridge: str, data: dict, name: str, mode: str) -> str:
-        """Set the mode of a unified thread (T-059 implements the logic)."""
+        """Set the mode of a unified thread (implements the logic)."""
         thread = self._unified_threads.get(name)
         if not thread:
             return f"Unified thread '{name}' not found."
@@ -710,7 +710,7 @@ class UnifiedMixin:
         return f"Mode of '{name}' set to '{mode}'."
 
     def _cmd_unified_switch(self, bridge: str, data: dict, name: str) -> str:
-        """Set the user's active thread (T-064).
+        """Set the user's active thread.
 
         Only allowed on threads the user is already a member of — switch is
         "pick which of my threads is active", not "join a new one". If the
@@ -739,7 +739,7 @@ class UnifiedMixin:
                 f"Join it first with /unified join {name}."
             )
         self._active_threads[person] = name
-        # T-068: switching back into a thread unpauses it.
+        # switching back into a thread unpauses it.
         self._paused_threads.get(person, set()).discard(name)
         self._save_active_threads()
         self._save_paused_threads()
@@ -749,7 +749,7 @@ class UnifiedMixin:
         self, bridge: str, data: dict, name: str, message: str
     ) -> str:
         """Send a one-shot message to a unified thread (multicast), without
-        switching the active thread (T-064).
+        switching the active thread .
 
         Uses the existing ``send("unified~<name>", ...)`` multicast path —
         every member's routable address gets one outbox file. No membership
@@ -766,12 +766,12 @@ class UnifiedMixin:
             return f"Sent to unified thread '{name}'."
         return f"Send failed: {result.error}"
 
-    # ── Identity claim (T-065) ─────────────────────────────────────────────
+    # ── Identity claim ─────────────────────────────────────────────
 
     async def _cmd_unified_identity_claim(
         self, bridge: str, data: dict, target: str
     ) -> str:
-        """Claim that the sender is also the target identity (T-065).
+        """Claim that the sender is also the target identity.
 
         Sends a 6-digit code to the target bridge. The claim is only activated
         when the target confirms the code (``/unified identity confirm <code>``),
@@ -800,7 +800,7 @@ class UnifiedMixin:
         # Send the code to the target bridge so only someone who reads that
         # bridge can confirm (challenge-response).
         await self._write_outbox(target_bridge, target, text=f"Identity claim code: {code}")
-        # T-077: the code is the challenge secret and proves control of the
+        # the code is the challenge secret and proves control of the
         # *target* account. It must NOT be echoed back to the claimer — otherwise
         # anyone who can issue a claim can confirm it themselves without ever
         # reading the target bridge. The claimer only needs to know that a code
@@ -813,7 +813,7 @@ class UnifiedMixin:
     def _cmd_unified_identity_confirm(
         self, bridge: str, data: dict, code: str
     ) -> str:
-        """Confirm an identity claim with the code (T-065).
+        """Confirm an identity claim with the code.
 
         The confirm must come from the claimed target bridge/identity — only
         someone who reads the target bridge received the code, so matching it
@@ -821,7 +821,7 @@ class UnifiedMixin:
         target alias is merged into the source person's identity-map entry and
         the pending claim is cleared.
 
-        Two-pass flow (T-086): a wrong code is a FULL miss only when it
+        Two-pass flow: a wrong code is a FULL miss only when it
         matches none of the candidate claims — then every candidate gets an
         attempt and expired-counted ones are dropped (brute-force guard).
         A matching code confirms exactly that one claim and must not burn
@@ -879,7 +879,7 @@ class UnifiedMixin:
         # every candidate and drop those that reach the attempt cap. This
         # stays the brute-force guard against code guessing on one's own
         # claim (review finding 2026-08-10); cross- and same-bridge
-        # bystanders are only touched on a genuine miss (T-086).
+        # bystanders are only touched on a genuine miss.
         changed = bool(candidates)
         for claim_id, claim in candidates:
             claim["attempts"] = claim.get("attempts", 0) + 1
@@ -900,7 +900,7 @@ class UnifiedMixin:
         return "Invalid or unknown code."
 
     def _cmd_unified_set_username(self, bridge: str, data: dict, name: str) -> str:
-        """Set the display name of the sender's canonical person (T-065).
+        """Set the display name of the sender's canonical person.
 
         Stored per canonical person (identity map) so the same person on two
         bridges sets it once. Persisted to ``usernames.json``.
@@ -912,10 +912,10 @@ class UnifiedMixin:
         self._save_usernames()
         return f"Username set to '{name}'."
 
-    # ── protokoll lifecycle (T-059) ──────────────────────────────────
+    # ── protokoll lifecycle ──────────────────────────────────
 
     def _safe_protokoll_name(self, raw: str) -> str | None:
-        """Filesystem-safe protokoll sitzung/thread leaf name (T-076).
+        """Filesystem-safe protokoll sitzung/thread leaf name.
 
         Mirrors :meth:`_resolve_media_path`: the candidate artifact path is
         canonicalized and must stay under ``<bridge_dir>/protokoll``; a
@@ -947,7 +947,7 @@ class UnifiedMixin:
     def _protokoll_dir(self, thread_name: str) -> Path:
         """Directory where protokoll artifacts are stored: <bridge_dir>/protokoll/<thread>/.
 
-        T-085: the thread name is used as a filesystem directory component and
+    # the thread name is used as a filesystem directory component and
         must never escape the ``protokoll`` root. A crafted name like ``../../evil``
         (or an absolute path) is collapsed to its basename leaf, so the artifact
         always lands under ``<bridge_dir>/protokoll/<basename>/``. Lookup by the
@@ -976,7 +976,7 @@ class UnifiedMixin:
         sender = data.get("sender", "")
         if sender != thread.get("created_by", ""):
             return "Protokoll is leader-only. Only the thread creator can open a session."
-        # T-076: sanitize the sitzung name BEFORE storing it. A malicious
+        # sanitize the sitzung name BEFORE storing it. A malicious
         # name like `../../evil` would otherwise escape the protokoll dir
         # when the artifact is written on close.
         raw_sitzung = sitzung or name
@@ -1022,7 +1022,7 @@ class UnifiedMixin:
                 f"No open protokoll session for '{name}'. "
                 f"Open one with /unified protokoll open {name}."
             )
-        # T-076: re-sanitize the stored sitzung name (defence-in-depth —
+        # re-sanitize the stored sitzung name (defence-in-depth —
         # an older adapter version may have accepted a traversal name, or
         # the persistence file may have been tampered with). The artifact
         # path is built from this name; refuse to write if it escapes.
@@ -1039,7 +1039,7 @@ class UnifiedMixin:
             )
         out_dir = self._protokoll_dir(name)
         try:
-            _mkdir_private(out_dir)  # S-F3: owner-only, umask-independent
+            _mkdir_private(out_dir)  # owner-only, umask-independent
         except OSError as e:
             return f"Failed to create protokoll dir: {e}"
         lines = [
