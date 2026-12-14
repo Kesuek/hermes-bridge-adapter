@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "wrappers"))
 
+from hermes_bridge_sdk.files import write_private  # noqa: E402
 from hermes_bridge_sdk.a2a_digest import (  # noqa: E402
     A2aDigest,
     DIGEST_BURST_CAP,
@@ -53,6 +54,12 @@ def _read_all(d: Path) -> list:
 
 
 # ── defaults + knobs ─────────────────────────────────────────────────
+
+
+def _legacy_state_shape():
+    """The pre-P3 core state shape (no bridge/chat_type attribution)."""
+    return {"state": "digesting", "buffer": [], "last_msg_ts": 0.0,
+            "last_inbound_ts": 0.0, "digest_until": 0.0, "cooldown_until": 0.0}
 
 
 def test_v201_defaults(tmp_path):
@@ -659,3 +666,97 @@ def test_retry_of_lost_buffered_request_redispatches(tmp_path):
     assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
     d.state("P1")["buffer"].clear()  # buffered entry vanished (write failure)
     assert d.note("P1", "P1", "m2", msg_id="r2") == "dispatch"
+
+
+# ── round 4: emissions ledger, chat_type honor, adoption stance ──────
+
+
+def _state_snapshot(tmp_path, entries, bridge="P1", digesting=True):
+    sf = tmp_path / "bridge" / "state" / "a2a_digest_states.json"
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    st = {
+        "state": "digesting" if digesting else "active",
+        "buffer": entries,
+        "last_msg_ts": entries[-1]["ts"] if entries else 0.0,
+        "last_inbound_ts": entries[-1]["ts"] if entries else 0.0,
+        "digest_until": 0.0 if entries else 0.0,
+        "cooldown_until": 0.0,
+        "chat_type": "thread",
+    }
+    sf.write_text(json.dumps({bridge: st}), encoding="utf-8")
+    return sf
+
+
+def test_crash_after_bundle_write_does_not_redeliver_old_content(tmp_path, monkeypatch):
+    """Crash window: bundle file written, state reset NOT persisted. The
+    restart reloads the stale digesting buffer — the emissions ledger
+    (persisted BEFORE the bundle write) lets the engine drop exactly the
+    already-emitted entries, so a fresh note can never re-embed them."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    _state_snapshot(tmp_path, entries=entries)
+    e1 = A2aDigest(_bridge(tmp_path))
+    monkeypatch.setattr(e1, "_save", lambda: False)  # state reset fails
+    written = e1.flush_due()
+    assert set(written) == {"P1"}
+    first = json.loads(_inbox_files(tmp_path / "bridge")[0].read_text("utf-8"))
+    # restart on the stale state: a new note must NOT embed the old content
+    e2 = A2aDigest(_bridge(tmp_path))
+    # the note reconciles first (old entries dropped, bundle re-written
+    # under its deterministic id) — m4 then travels alone, possibly via an
+    # immediate flush of the overdue recovered window
+    assert e2.note("P1", "P1", "m4", msg_id="r4") in ("dispatch", "buffer", "flush")
+    e2.flush_due()
+    bundles = [json.loads(p.read_text("utf-8")) for p in _inbox_files(tmp_path / "bridge")]
+    second = [m for m in bundles if m["id"] != first["id"]]
+    assert second, "the follow-up bundle is missing"
+    assert "m4" in second[0]["text"]
+    assert "m2" not in second[0]["text"] and "m3" not in second[0]["text"]
+
+
+def test_crash_before_bundle_write_recovers_from_ledger(tmp_path):
+    """Ledger written, then the crash hit BEFORE the bundle file: the next
+    run's reconcile re-writes the bundle from the ledger entries (the core
+    dedupes an identical replay), and the stale buffer loses those entries."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    sf = _state_snapshot(tmp_path, entries=entries)
+    from hermes_bridge_sdk.a2a_digest import _bundle_id, _bundle_id_basis
+    d = A2aDigest(_bridge(tmp_path))
+    rec = {"peer": "P1", "bundle_id": _bundle_id("P1", "x", _bundle_id_basis(entries)),
+           "chat_type": "thread", "ts": 1700000002.0, "entries": entries}
+    d._state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(d._emissions_path(), json.dumps([rec], ensure_ascii=False))
+    assert d.flush_due() == {}       # reconcile drops the stale entries → nothing due
+    f2 = _inbox_files(tmp_path / "bridge")
+    assert len(f2) == 1              # recovered bundle from the ledger
+    assert json.loads(f2[0].read_text("utf-8"))["metadata"]["dedupe_key"] == rec["bundle_id"]
+    st = d.state("P1")
+    assert st["buffer"] == []
+
+
+def test_flush_honors_state_chat_type(tmp_path):
+    """A digesting state that carries chat_type (legacy adoption) flushes
+    with that chat type — a recovered group/thread buffer stays one."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    sf = _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    d.flush_due()
+    msg = json.loads(_inbox_files(tmp_path / "bridge")[0].read_text("utf-8"))
+    assert msg["chat"]["type"] == "thread"
+
+
+def test_non_canonical_engine_does_not_adopt_legacy_state(tmp_path):
+    """Pin (recovery-provenance stance): the legacy peer-keyed core state
+    has no bridge attribution — a namespaced engine never adopts it; the
+    canonical default bridge does."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    (tmp_path / "bridge" / "a2a_digest_states.json").parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "bridge" / "a2a_digest_states.json").write_text(
+        json.dumps({"P1": {**_legacy_state_shape(), "buffer": entries}}), encoding="utf-8")
+    foreign = A2aDigest(_bridge(tmp_path), bridge="relay2")
+    assert foreign._load() == {}
