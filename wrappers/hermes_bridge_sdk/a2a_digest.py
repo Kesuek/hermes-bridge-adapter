@@ -1,6 +1,6 @@
-"""A2A digest engine — adaptive coalesce on the wrapper side (T-183 P3).
+"""A2A digest engine — adaptive coalesce on the wrapper side.
 
-Since T-183 P3 the a2a digest lives in the WRAPPER, not the adapter core:
+The a2a digest lives in the WRAPPER, not the adapter core:
 requests are coalesced BEFORE the inbox write, so the core receives only
 single-message or bundle files and has no a2a digest code paths of its own
 (``A2A_DIGEST_BRIDGES`` env and the ``a2a_*`` knob family are gone).
@@ -13,23 +13,23 @@ State machine (v2.0.1 semantics, defaults 20/25/8):
   window   once open, buffered messages flush as ONE bundled turn when the
            window elapses (``digest_window``, fixed — not sliding).
   burst    flush immediately when ``burst_cap`` messages are buffered.
-  cooldown post-flush cooldown defers the NEXT flush only (T-080); never
+  cooldown post-flush cooldown defers the NEXT flush only; never
            the interactive single message.
 
 The bundle is written as ONE ordinary inbox JSON file, so the core needs no
 a2a knowledge at all: the deterministic bundle id (``a2a_digest_<sha256>``
 over peer + rendered text) makes a crash-race re-write collapse into the
-same file, and the core's T-100 wrapper-id dedupe suppresses a bundle that
+same file, and the core's wrapper-id dedupe suppresses a bundle that
 was already consumed (at-least-once delivery with idempotent ids).
 
-State file (SDK pattern, T-090/T-094): ``<bridge_dir>/state/
+State file (SDK pattern): ``<bridge_dir>/state/
 a2a_digest_states.json`` — atomic ``write_private`` (tmp + os.replace,
 0600), tolerant load (a corrupt file starts fresh, never crashes). The
 state carries BOTH timestamp keys (``last_msg_ts`` + ``last_inbound_ts``,
-mirrored — the versionless schema extension the core machine established in
-T-183 P2) plus a bounded ``_recent_ids`` ring so an ack-retry of a request
-whose message was already dispatched or buffered stays idempotent (T-100
-stable request ids).
+mirrored — the versionless schema extension the core machine
+established) plus a bounded ``_recent_ids`` ring so an ack-retry of a
+request whose message was already dispatched or buffered stays idempotent
+(stable request ids).
 
 Strict mode (v2.0.1 rule "unauthorized traffic is never buffered" — the
 core machine's rule, which the wrapper-side digest must keep): set
@@ -83,7 +83,7 @@ STATE_DIR_NAME = "state"
 LEGACY_CORE_STATE_FILE_NAME = "a2a_digest_states.json"
 LEGACY_CORE_PENDING_FILE_NAME = "a2a_pending_bundles.json"
 
-RECENT_IDS_LIMIT = 256  # bounded idempotency ring (T-100-style)
+RECENT_IDS_LIMIT = 256  # bounded idempotency/disposition rings
 
 _HEADER = "[a2a digest: {n} messages from {peer}]"
 
@@ -124,22 +124,39 @@ def _render_bundle_text(buffer: list, peer: str) -> str:
     return f"{_HEADER.format(n=len(buffer), peer=peer)}\n{lines}"
 
 
-def _bundle_id(peer: str, text: str) -> str:
-    """Deterministic bundle id: hash over peer + rendered text (stable for
-    the same buffered series, so a crash-race rewrite produces the SAME
-    file name and the core's T-100 id dedupe collapses any redelivery)."""
-    digest = hashlib.sha256(f"{peer}|{text}".encode("utf-8")).hexdigest()
+def _bundle_id(peer: str, text: str, basis: str = "") -> str:
+    """Deterministic bundle id: hash over peer + rendered text plus a
+    disambiguation basis of the buffered entries (request ids + full
+    timestamps) when provided. Stable for the same buffered series — a
+    crash-race rewrite produces the SAME file name and the core's id
+    dedupe collapses any redelivery — while distinct series with
+    byte-identical DISPLAYED text stay distinct (minute-level display
+    resolution alone is not enough)."""
+    digest = hashlib.sha256(f"{peer}|{text}|{basis}".encode("utf-8")).hexdigest()
     return f"a2a_digest_{digest[:12]}"
 
 
+def _bundle_id_basis(buffer: list) -> str:
+    """Disambiguation basis for a bundle id: request ids, full timestamps
+    and entry texts of the buffered composition (stable per composition,
+    immune to the minute-resolution collision of the rendered text)."""
+    items = [
+        [str(e.get("id") or ""), repr(float(e.get("ts") or 0.0)),
+         str(e.get("text") or "")]
+        for e in buffer
+    ]
+    return json.dumps(items, sort_keys=True, ensure_ascii=False)
+
+
 class A2aDigest:
-    """Wrapper-side a2a digest (T-183 P3): coalesce requests before the
-    inbox write; the core receives only single-or-bundle files."""
+    """Wrapper-side a2a digest: coalesce requests before the inbox
+    write; the core receives only single-or-bundle files."""
 
     def __init__(self, bridge_dir: Optional[Path] = None, bridge: str = "a2a"):
         self._bridge = bridge
         self._bridge_dir = Path(bridge_dir) if bridge_dir else None
         self._states: Optional[dict] = None
+        self._bundled_ids: Optional[list] = None  # disposition ring (lazy)
         self._state_path: Optional[Path] = None
         if self._bridge_dir is not None:
             self._state_path = self._state_file()
@@ -224,27 +241,33 @@ class A2aDigest:
             out[peer] = merged
         return out
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Persist the state; ``False`` on failure — callers fail safe
+        (an unpersisted buffered entry is never acknowledged)."""
         if self._state_path is None:
-            return
+            return True
         states = self._all_states()
         payload = dict(states)
-        # the idempotency ring persists WITH the state (retry protection
-        # must survive a restart, not only a tick)
+        # the idempotency + disposition rings persist WITH the state
+        # (retry protection must survive a restart, not only a tick)
         payload["_recent_ids"] = list(self._recent_ids)
+        payload["_bundled_ids"] = list(self._bundled())
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             write_private(
                 self._state_path,
                 json.dumps(payload, ensure_ascii=False, indent=2),
             )
+            return True
         except OSError as e:
             logger.warning("a2a digest: state save failed: %s", e)
+            return False
 
     def _all_states(self) -> dict:
         if self._states is None:
             self._states = self._load()
             self._recent_ids = list(self._states.pop("_recent_ids", []) or [])
+            self._bundled_ids = list(self._states.pop("_bundled_ids", []) or [])
         return self._states
 
     def _recent(self) -> list:
@@ -267,12 +290,14 @@ class A2aDigest:
 
         Returns ``"dispatch"`` (quiet-channel message — the wrapper writes
         the single inbox file), ``"buffer"`` (swallowed into the open
-        window — NO inbox write, the request is acked) or ``"flush"`` (the
+        window, or suppressed because this request already rode a flushed
+        bundle — NO inbox write, the request is acked) or ``"flush"`` (the
         bundle — including THIS message — was already written to the
-        inbox as ONE file by this engine).
+        inbox as ONE file by this engine). A failed state persist never
+        yields ``"buffer"``: the caller is told to deliver standalone.
 
-        Idempotent per ``msg_id`` (T-100): an ack-retry of an already
-        dispatched or buffered request re-evaluates WITHOUT appending.
+        Idempotent per ``msg_id``: an ack-retry of an already dispatched
+        or buffered request re-evaluates WITHOUT appending.
         """
         # Strict mode: peers outside the optional allowlist are never
         # coalesced — their messages pass through one-by-one and the core
@@ -289,7 +314,13 @@ class A2aDigest:
         buffer = st.setdefault("buffer", [])
         recent = self._recent()
 
-        # T-100: a stable request id seen before must never double-count.
+        # A request id that rode a flushed bundle is suppressed: its
+        # content already reached the core inside the bundle file — a
+        # standalone retry would deliver it twice (a request id never
+        # collides with the bundle id in the core's dedupe ledger).
+        if msg_id and msg_id in self._bundled():
+            return "buffer"
+        # A stable request id seen before must never double-count.
         if msg_id and (msg_id in recent or any(e.get("id") == msg_id for e in buffer)):
             if st.get("state") == "digesting":
                 self._maybe_flush_entry(peer, st, now)
@@ -305,7 +336,25 @@ class A2aDigest:
                 buffer.append(entry)
                 st["digest_until"] = now + self.digest_window
                 self._remember(msg_id, recent)
-                self._save()
+                if not self._save():
+                    # The window never persisted — do not acknowledge a
+                    # state a restart will lose: deliver this request as
+                    # its own row and drop the in-memory entry so a later
+                    # flush cannot replay it (at-least-once wins).
+                    buffer.pop()
+                    st["state"] = "active"
+                    logger.warning(
+                        "a2a digest: state save failed — dispatching %r standalone",
+                        msg_id or "<no id>")
+                    return "dispatch"
+                # Immediate flush at the burst cap: the window-opening
+                # entry counts too (the cap means flush at N); the
+                # post-flush cooldown defers it, as on the digesting path.
+                burst = self.burst_cap
+                if (burst and len(buffer) >= burst
+                        and now >= float(st.get("cooldown_until", 0.0) or 0.0)):
+                    self._flush_peer(peer, st, now, len(buffer))
+                    return "flush"
                 return "buffer"
             st["state"] = "active"
             self._remember(msg_id, recent)
@@ -314,6 +363,14 @@ class A2aDigest:
         # digesting: window/burst decide the flush; cooldown defers it.
         buffer.append(entry)
         self._remember(msg_id, recent)
+        if not self._save():
+            # Same fail-safe as on the open path: never acknowledge an
+            # entry whose persistence failed.
+            buffer.pop()
+            logger.warning(
+                "a2a digest: state save failed — dispatching %r standalone",
+                msg_id or "<no id>")
+            return "dispatch"
         flushed = self._maybe_flush_entry(peer, st, now)
         return "flush" if flushed else "buffer"
 
@@ -322,6 +379,23 @@ class A2aDigest:
         if msg_id:
             recent.append(msg_id)
             del recent[:-RECENT_IDS_LIMIT]
+
+    def _bundled(self) -> list:
+        """Disposition ring: request ids whose content was already flushed
+        inside a bundle (lazy-loaded alongside the state)."""
+        if self._bundled_ids is None:
+            self._all_states()
+        return self._bundled_ids
+
+    def _remember_bundled(self, buffer: list) -> None:
+        """Record the request ids present in a flushed bundle so an ack
+        retry of any of them can never re-dispatch standalone."""
+        ids = [str(e.get("id") or "").strip() for e in buffer if e.get("id")]
+        if not ids:
+            return
+        ring = self._bundled()
+        ring.extend(ids)
+        del ring[:-RECENT_IDS_LIMIT]
 
     def _maybe_flush_entry(self, peer: str, st: dict, now: float) -> bool:
         """Flush-on-entry evaluation for an open window (cooldown defers).
@@ -340,10 +414,13 @@ class A2aDigest:
     def _flush_peer(self, peer: str, st: dict, now: float, n: int) -> str:
         """Render the buffer, write the bundle inbox file FIRST (crash-safe:
         the state reset is persisted only after the file exists), then
-        reset state + cooldown. Returns the bundle text."""
+        reset state + cooldown and persist each bundled request id so an
+        ack retry can never re-dispatch it standalone. Returns the bundle
+        text."""
         buffer = st.get("buffer") or []
         text = _render_bundle_text(buffer, peer)
-        self._write_bundle_file(peer, text, n)
+        self._write_bundle_file(peer, text, n, basis=_bundle_id_basis(buffer))
+        self._remember_bundled(buffer)
         st["buffer"] = []
         st["state"] = "active"
         st["cooldown_until"] = now + self.cooldown
@@ -353,14 +430,18 @@ class A2aDigest:
     def _write_bundle_file(
         self, peer: str, text: str, n: int,
         *, msg_id: Optional[str] = None, extra_meta: Optional[dict] = None,
+        basis: str = "",
     ) -> Path:
         """Write the bundle as ONE ordinary inbox JSON (the core receives it
-        on the generic path; the a2a-service manifest shaping keeps T-061G
+        on the generic path; the a2a-service manifest shaping keeps
         reply_expected=False for the whole bridge). The deterministic
-        bundle id doubles as the ``metadata.dedupe_key`` (T-274): the core
+        bundle id doubles as the ``metadata.dedupe_key``: the core
         records it at ingest and drops a redelivered copy as
-        ``dedupe_key_seen`` — at-least-once without duplicate turns."""
-        msg_id = msg_id or _bundle_id(peer, text)
+        ``dedupe_key_seen`` — at-least-once without duplicate turns; the
+        id derives from the buffered composition (request ids + full
+        timestamps) beyond the displayed minute resolution, so identical
+        displayed text never collapses two distinct series."""
+        msg_id = msg_id or _bundle_id(peer, text, basis)
         msg = {
             "id": msg_id,
             "type": "message",
@@ -396,10 +477,15 @@ class A2aDigest:
         entry_id = str(entry.get("id") or "").strip()
         msg_id = f"a2a_digest_recovered_{entry_id}" if entry_id else _bundle_id(peer, text)
         lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
-        return self._write_bundle_file(
+        path = self._write_bundle_file(
             peer, text, lines or 1, msg_id=msg_id,
             extra_meta={"a2a_digest_recovered": True},
         )
+        if path is not None and entry_id:
+            # disposition: this entry is confirmed re-written — take()
+            # never returns it again
+            self._remember_bundled([{"id": entry_id}])
+        return path
 
     # ── timer side ────────────────────────────────────────────────────
 
@@ -429,36 +515,77 @@ class A2aDigest:
 
     def take_legacy_pending(self) -> list:
         """Recover undelivered bundles from the pre-P3 core's pending
-        outbox (``a2a_pending_bundles.json``). The file is renamed
+        outbox (``a2a_pending_bundles.json``). The main file is renamed
         ``*.recovered`` on take (the pre-P3 core only reads it at connect,
         so a rename during the deploy window hands recovery to THIS
         engine); entries are returned for the wrapper to re-write as
-        bundle inbox files with stable ids (at-least-once)."""
+        bundle inbox files with stable ids (at-least-once).
+
+        Restart-safe: the renamed tombstone is re-read on every take, so
+        a crash between the rename and the re-writes strands nothing;
+        entries whose re-write was confirmed (their entry id rides the
+        disposition ring) are filtered out, and the tombstone is retired
+        once every entry was confirmed."""
         if self._bridge_dir is None:
             return []
-        legacy = self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME
-        try:
-            raw = legacy.read_text("utf-8")
-        except OSError:
+        main = self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME
+        tomb = main.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
+        source: Optional[Path] = None
+        if main.exists():
+            source = main
+        elif tomb.exists():
+            source = tomb
+        if source is not None and tomb.exists() and source is not tomb:
+            pass  # nothing to do — tomb content is re-read below anyway
+        if source is None:
             return []
-        bundles: list = []
+        bundles = self._parse_pending_file(source)
+        if source is main and tomb.exists():
+            # a partial prior hand-over: keep both contents for re-write
+            bundles = bundles + self._parse_pending_file(tomb)
+        # confirmed re-writes never come back (disposition ring decides)
+        unconfirmed = [
+            b for b in bundles
+            if not (str(b.get("id") or "").strip()
+                    and str(b.get("id")).strip() in self._bundled())
+        ]
         try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
-                bundles = parsed["bundles"]
-            elif isinstance(parsed, list):
-                bundles = parsed
-        except (json.JSONDecodeError, ValueError) as e:
-            logger.warning(
-                "a2a digest: legacy pending bundles unreadable (%s) — skipped", e
-            )
-        try:
-            legacy.rename(legacy.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered"))
+            main.rename(tomb)
         except OSError as e:
-            logger.warning("a2a digest: legacy pending rename failed: %s", e)
+            # a missing main after a previous hand-over is the resume path
+            if source is not tomb:
+                logger.warning("a2a digest: legacy pending rename failed: %s", e)
         if bundles:
             logger.info(
-                "a2a digest: recovered %d legacy pending bundle(s) for re-write",
-                len(bundles),
+                "a2a digest: pending-bundle recovery: %d entries (%d unconfirmed)",
+                len(bundles), len(unconfirmed),
             )
-        return bundles
+        if not unconfirmed and source is tomb:
+            # every recovered entry was re-written and confirmed → retire
+            try:
+                tomb.unlink()
+                logger.info("a2a digest: pending-bundle recovery retired")
+            except OSError as e:
+                logger.warning("a2a digest: recovery retire failed: %s", e)
+        return unconfirmed
+
+    @staticmethod
+    def _parse_pending_file(path: Path) -> list:
+        """Read one pending-bundles file (dict-with-bundles or bare list);
+        tolerant against unreadable/corrupt content (returns ``[]``)."""
+        try:
+            raw = path.read_text("utf-8")
+        except OSError:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError) as e:
+            logger.warning(
+                "a2a digest: pending bundles unreadable (%s) — skipped", e
+            )
+            return []
+        if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
+            return parsed["bundles"]
+        if isinstance(parsed, list):
+            return parsed
+        return []
