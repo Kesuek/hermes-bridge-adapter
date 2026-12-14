@@ -119,13 +119,6 @@ def test_node_yaml_unquoted_value(tmp_path):
     assert resolve_node_cli(node_yaml=ny) == ("/some/plain/path", "node_yaml")
 
 
-def test_missing_node_yaml_falls_to_legacy(tmp_path):
-    assert resolve_node_cli(node_yaml=tmp_path / "absent.yaml") == (
-        "/home/felix/projects/iowap-node/.venv/bin/node-cli",
-        "legacy",
-    )
-
-
 def test_corrupt_node_yaml_falls_to_legacy(tmp_path):
     ny = tmp_path / "node.yaml"
     ny.write_bytes(b"\x00\xff\xfe-not-decodable-garbage")  # invalid utf-8 on disk
@@ -200,7 +193,7 @@ def test_default_attempts_three(tmp_path, monkeypatch):
     cli = _fake_cli(out, exit_code=4)
     # sleep seam: patch node_cli._sleep, NEVER the stdlib time module — a
     # module-attr patch of time.sleep is global and would record/void any
-    # other thread's sleeps during the window (full-suite flake, t_11e33ee4).
+    # other thread's sleeps during the window (full-suite flake).
     monkeypatch.setattr("hermes_bridge_sdk.node_cli._sleep", lambda s: None)
     ok, _ = submit_stage("cap", {}, "N", node_cli=str(cli), env={})
     assert ok is False
@@ -323,3 +316,27 @@ def test_vocabulary_is_stable_strings():
     assert DELIVERED_OK == "delivered"
     assert DELIVERED_FAILED == "failed"
     assert DELIVERED_SKIPPED == "skipped"
+
+
+def test_missing_node_yaml_falls_to_legacy_constant(tmp_path):
+    """The legacy fallback is the module's own LEGACY_NODE_CLI constant —
+    the test must not pin an authoring-machine absolute path (portable
+    across users/CI)."""
+    from hermes_bridge_sdk import node_cli as m
+    path, source = resolve_node_cli(node_yaml=tmp_path / "absent.yaml")
+    assert (path, source) == (m.LEGACY_NODE_CLI, "legacy")
+
+
+def test_legacy_default_is_home_derived(monkeypatch):
+    """The legacy fallback derives from the CURRENT user's home — never an
+    absolute path baked at authoring time."""
+    import importlib
+    from hermes_bridge_sdk import node_cli as m
+    fake = Path("/opt/fake-home")
+    monkeypatch.setattr(m.Path, "home", classmethod(lambda cls: fake))
+    importlib.reload(m)
+    try:
+        assert m.LEGACY_NODE_CLI == str(
+            fake / "projects" / "iowap-node" / ".venv" / "bin" / "node-cli")
+    finally:
+        importlib.reload(m)

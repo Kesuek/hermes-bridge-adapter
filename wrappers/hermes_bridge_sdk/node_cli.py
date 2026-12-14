@@ -6,8 +6,8 @@ the wrapper hardcoded ``NODE_CLI`` to the pre-rename venv binary
 (``~/projects/iowap-node/.venv/bin/node-cli``); when the venv was rebuilt
 (2026-12-02) the binary became ``iowap-cli`` and every relay task submit
 died as FileNotFoundError — logged "(retryable)" but never retried, while
-the sent.log row already claimed delivery (live finding 2026-12-08,
-t_989ccf71). This module owns the three reusable pieces:
+the sent.log row already claimed delivery (live finding 2026-12-08).
+This module owns the three reusable pieces:
 
 - ``resolve_node_cli()`` — the source chain ``A2A_NODE_CLI`` env ->
   ``~/.relay/node.yaml`` ``node_cli_path`` -> the legacy default, with the
@@ -62,7 +62,7 @@ DEFAULT_BACKOFF = (2.0, 8.0)
 #: through THIS binding, so tests patch ``hermes_bridge_sdk.node_cli._sleep``
 #: — never ``time.sleep`` on the module-attr path: that patches the SHARED
 #: stdlib ``time`` object, and any other thread's sleeps during the patch
-#: window leak into the test's recorder (full-suite flake, t_11e33ee4).
+#: window leak into the test's recorder (full-suite flake).
 _sleep = time.sleep
 
 #: delivery accounting vocabulary (stamp_delivery / _maybe_task_callback

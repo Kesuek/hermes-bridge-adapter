@@ -6,11 +6,11 @@ Drives imsg over SSH on a remote macOS host, feeding the Bridge Adapter
 (registry-based, see adapter.py). Platform logic (SSH transport, imsg CLI,
 attachment SCP, chat-identifier resolution) lives HERE; the shared bridge
 contract (manifest, status, last_seen, inbox/outbox) lives in the
-hermes_bridge_sdk package (T-090).
+hermes_bridge_sdk package.
 
-Design (T-052):
+Design:
 - **Watch stream as primary source** — `imsg watch --json --reactions`
-  delivers messages in real time, including reactions (T-043).
+  delivers messages in real time, including reactions.
 - **Auto-reconnect with backoff** — if the SSH tunnel or the remote watch
   process dies, the stream is restarted immediately with exponential
   backoff (1s → 2s → 4s → ... max 30s). ServerAliveInterval keeps the
@@ -121,7 +121,7 @@ def build_inbox_msg(raw: dict) -> dict:
         try:
             if not src.exists():
                 # Pull from the Mac via SCP; "~" expands to the remote home.
-                # T-075: StrictHostKeyChecking=yes — the host is already in
+                # StrictHostKeyChecking=yes — the host is already in
                 # ~/.ssh/known_hosts via the main SSH path (ssh_run uses the
                 # OpenSSH default). Enforcing `yes` closes the SSH-MITM window
                 # and fails closed if the host is ever unknown (instead of
@@ -148,7 +148,7 @@ def build_inbox_msg(raw: dict) -> dict:
             logger.warning("Failed to copy attachment: %s", e)
 
     # Raw chat identity only — the adapter builds the full reply address
-    # ``imsg~<ident>`` (T-056). Keeping the bridge prefix out of chat.id
+    # ``imsg~<ident>``. Keeping the bridge prefix out of chat.id
     # means the wrapper stays agnostic of the addressing convention.
     ident = raw.get("chat_identifier", "") or raw.get("sender", "")
     chat_id = ident or raw.get("chat_id", "")
@@ -181,7 +181,7 @@ def is_own(raw: dict) -> bool:
 
 
 def _bump_last_seen(raw: dict) -> None:
-    """Record a watch-delivered message in last_seen.json (T-091).
+    """Record a watch-delivered message in last_seen.json.
 
     The history safety net compares against ``last_seen[chat_id]`` — if the
     watch loop never writes there, every history poll re-delivers the last
@@ -250,7 +250,7 @@ def watch_loop():
                 if is_own(raw):
                     continue
                 write_inbox_private(BRIDGE, build_inbox_msg(raw))
-                # T-091: mark as seen so the history safety net skips it.
+                # mark as seen so the history safety net skips it.
                 _bump_last_seen(raw)
                 backoff = 1.0  # healthy — reset backoff
 
@@ -349,7 +349,7 @@ def history_loop():
     logger.info("History safety net started (every %.1fs)", HISTORY_POLL_INTERVAL)
     while True:
         try:
-            # T-091: re-read the state file before every poll — the watch
+            # re-read the state file before every poll — the watch
             # loop bumps last_seen concurrently, and saving a stale local
             # dict would roll the watch's bump back (read-modify-write race).
             last_seen = load_last_seen(STATE_FILE)
@@ -366,7 +366,7 @@ def history_loop():
 def resolve_chat_identifier(target: str) -> str:
     """Resolve a chat target to a usable imsg chat-identifier.
 
-    Accepts 'imsg~<handle>' (T-056 separator), legacy 'imsg:<handle>', or
+    Accepts 'imsg~<handle>' (bridged separator), legacy 'imsg:<handle>', or
     a bare '<handle>'. Numeric rowids are looked up via `imsg chats` and
     mapped to the chat_identifier (sending to a numeric rowid is unreliable
     on macOS 26).
@@ -418,7 +418,10 @@ def send_imessage(target: str, text: str, attachments: list = None) -> bool:
     if attachments:
         for att in attachments:
             att_path = BRIDGE_DIR / att.get("path", "")
-            if att_path.exists():
+            if not att_path.exists():
+                logger.warning("Attachment missing on disk — reporting failure: %s", att_path)
+                failed = True
+                continue
                 logger.info("Sending attachment to %s: %s", phone, att_path)
                 result = ssh_run(
                     f"imsg send --chat-identifier {_shq(phone)} --file {_shq(str(att_path))}"
