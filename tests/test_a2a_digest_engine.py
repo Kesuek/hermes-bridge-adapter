@@ -760,3 +760,94 @@ def test_non_canonical_engine_does_not_adopt_legacy_state(tmp_path):
         json.dumps({"P1": {**_legacy_state_shape(), "buffer": entries}}), encoding="utf-8")
     foreign = A2aDigest(_bridge(tmp_path), bridge="relay2")
     assert foreign._load() == {}
+
+
+# ── round 5: ledger failure aborts publishing, disposition + ordering ─
+
+
+def test_ledger_write_failure_aborts_flush_before_publish(tmp_path, monkeypatch):
+    """A failed ledger write must stop the flush BEFORE the bundle is
+    published: the entries stay queued and persist with the buffer —
+    publishing without a recovery record recreates the redelivery window
+    the ledger exists to close."""
+    d = A2aDigest(_bridge(tmp_path))
+    d.note("P1", "P1", "m1", msg_id="r1")
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    d.state("P1")["digest_until"] = time.time() - 1  # flush fires on entry
+
+    def _no_disk(records):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(d, "_write_emissions", _no_disk)
+    verd = d.note("P1", "P1", "m3", msg_id="r3")
+    assert verd == "buffer"          # publish blocked — nothing went out
+    assert _inbox_files(tmp_path / "bridge") == []
+    # the entries survive (queued) — a healthy engine flushes them later
+    healthy = A2aDigest(_bridge(tmp_path))
+    written = healthy.flush_due()
+    assert set(written) == {"P1"}
+    text = written["P1"]
+    assert "m2" in text and "m3" in text
+
+
+def test_reconcile_stamps_bundled_disposition(tmp_path):
+    """After a recovery re-write the included request ids are suppressed as
+    bundled: a retry may not re-dispatch them as a standalone second turn."""
+    entries = [
+        {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"},
+        {"ts": 1700000001.0, "sender": "P1", "text": "m3", "id": "r3"},
+    ]
+    from hermes_bridge_sdk.a2a_digest import _bundle_id, _bundle_id_basis
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    rec = {"peer": "P1", "bundle_id": _bundle_id("P1", "x", _bundle_id_basis(entries)),
+           "chat_type": "direct", "ts": 1700000002.0, "entries": entries}
+    d._state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(d._emissions_path(), json.dumps([rec], ensure_ascii=False))
+    d._reconcile_emissions()
+    # an ack retry of a recovered request may not re-dispatch standalone
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge")[0].read_text("utf-8").count('"text"') >= 1
+
+
+def test_reconcile_retires_only_after_successful_persist(tmp_path, monkeypatch):
+    """If the reconciled state cannot be persisted, the ledger records are
+    NOT retired — a crash after premature retirement would leave the old
+    buffer on disk without its recovery record (redelivery window)."""
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    rec = {"peer": "P1", "bundle_id": "bdg1", "chat_type": "direct",
+           "ts": 1700000001.0, "entries": entries}
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    d._state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private(d._emissions_path(), json.dumps([rec], ensure_ascii=False))
+    monkeypatch.setattr(d, "_save", lambda: False)  # reconciled persist fails
+    d._reconcile_emissions()
+    ledger = json.loads(d._emissions_path().read_text("utf-8"))
+    records = ledger.get("records", ledger) if isinstance(ledger, dict) else ledger
+    assert [r.get("bundle_id") for r in records] == ["bdg1"]  # kept!
+    # and the state on disk still carries the entries (unchanged source)
+    assert d._load()["P1"]["buffer"][0]["id"] == "r2"
+
+
+def test_adopted_peers_with_foreign_bridge_attr_are_skipped(tmp_path):
+    """Defensive: if a legacy peer state ever carries a ``bridge`` field,
+    a foreign value may not be adopted into this engine's session."""
+    legacy = {
+        "P1": {"state": "digesting", "buffer": [
+            {"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}],
+            "last_msg_ts": 1700000000.0, "last_inbound_ts": 1700000000.0,
+            "digest_until": 1700000003.0, "cooldown_until": 0.0,
+            "bridge": "a2a"},
+        "PX": {"state": "digesting", "buffer": [
+            {"ts": 1700000000.0, "sender": "PX", "text": "mx", "id": "rx"}],
+            "last_msg_ts": 1700000000.0, "last_inbound_ts": 1700000000.0,
+            "digest_until": 1700000003.0, "cooldown_until": 0.0,
+            "bridge": "relay2"},
+    }
+    (tmp_path / "bridge").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "bridge" / "a2a_digest_states.json").write_text(
+        json.dumps(legacy), encoding="utf-8")
+    d = A2aDigest(_bridge(tmp_path), bridge="a2a")
+    data = d._load()
+    assert list(data.keys()) == ["P1"]  # PX belongs to relay2 — skipped

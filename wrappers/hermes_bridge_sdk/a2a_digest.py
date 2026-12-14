@@ -241,6 +241,16 @@ class A2aDigest:
                     self._bridge_dir / LEGACY_CORE_STATE_FILE_NAME, len(legacy),
                 )
                 data = self._normalize_legacy_states(legacy)
+            # defensive bridge attribution: files that DO carry a bridge
+            # field (hand-edited or future legacy shapes) must not leak
+            # foreign peers into this engine's session — the owning engine
+            # adopts them.
+            data = {
+                peer: v for peer, v in data.items()
+                if not isinstance(v, dict)
+                or not str(v.get("bridge") or "").strip()
+                or str(v.get("bridge")).strip() == self._bridge
+            }
         if not isinstance(data, dict):
             data = {}
         return data
@@ -447,7 +457,8 @@ class A2aDigest:
         burst = self.burst_cap
         burst_due = bool(burst) and len(buffer) >= burst
         if cooldown_ok and (window_due or burst_due) and buffer:
-            self._flush_peer(peer, st, now, len(buffer))
+            if self._flush_peer(peer, st, now, len(buffer)) is None:
+                return False  # publish blocked — entries stay queued
             return True
         self._save()
         return False
@@ -471,7 +482,15 @@ class A2aDigest:
         basis = _bundle_id_basis(buffer)
         bundle_id = _bundle_id(peer, text, basis)
         chat_type = str(st.get("chat_type") or "direct")
-        self._record_emission(peer, buffer, bundle_id, chat_type)
+        try:
+            self._record_emission(peer, buffer, bundle_id, chat_type)
+        except OSError as e:
+            # Publish-abort: a bundle without its recovery record would
+            # reopen the redelivery window this ledger exists to close.
+            logger.warning(
+                "a2a digest: emissions ledger write failed (%s) — flush "
+                "aborted before publishing; %d entries stay queued", e, n)
+            return None
         self._write_bundle_file(peer, text, n, msg_id=bundle_id, chat_type=chat_type)
         self._remember_bundled(buffer)
         st["buffer"] = []
@@ -578,13 +597,12 @@ class A2aDigest:
         return self._read_emission_records(self._emissions_path())
 
     def _write_emissions(self, records: list) -> None:
-        try:
-            self._emissions_path().parent.mkdir(parents=True, exist_ok=True)
-            write_private(
-                self._emissions_path(),
-                json.dumps({"records": records[-EMISSIONS_LIMIT:]}, ensure_ascii=False))
-        except OSError as e:
-            logger.warning("a2a digest: emissions ledger write failed: %s", e)
+        """Persist the ledger; raises OSError so callers can decide whether
+        publishing may proceed without a recovery record (it must not)."""
+        self._emissions_path().parent.mkdir(parents=True, exist_ok=True)
+        write_private(
+            self._emissions_path(),
+            json.dumps({"records": records[-EMISSIONS_LIMIT:]}, ensure_ascii=False))
 
     def _record_emission(self, peer: str, entries: list, bundle_id: str, chat_type: str) -> None:
         """Persist a record BEFORE the bundle file exists: a crash later
@@ -633,14 +651,33 @@ class A2aDigest:
                 logger.warning(
                     "a2a digest: recovery re-write failed (%s) — record kept", e)
                 continue
+            # disposition first: the recovered request ids never
+            # re-dispatch standalone (even when the reset persist later
+            # fails, their content already went out in this bundle)
+            self._remember_bundled(entries)
             del buffer[:len(entries)]
             changed = True
             logger.info(
                 "a2a digest: reconciled emitted bundle %s for peer %s (%d entries)",
                 rec.get("bundle_id"), peer, len(entries))
-        self._write_emissions(remaining)
+        # Retire ONLY after the reconciled state persisted: a crash or a
+        # failed save in between would leave the old buffer on disk without
+        # its recovery records (redelivery window). Obsolete-only rounds
+        # retire with the same guarantee.
+        saved_ok = True
         if changed:
-            self._save()
+            saved_ok = self._save()
+        if saved_ok:
+            try:
+                self._write_emissions(remaining)
+            except OSError as e:
+                logger.warning(
+                    "a2a digest: ledger rewrite failed (%s) — stale records "
+                    "stay on disk and reconcile again", e)
+        else:
+            logger.warning(
+                "a2a digest: reconciled persist failed — ledger records kept "
+                "for recovery")
 
     # ── timer side ────────────────────────────────────────────────────
 
@@ -664,7 +701,9 @@ class A2aDigest:
                 st["state"] = "active"
                 self._save()
                 continue
-            written[peer] = self._flush_peer(peer, st, now, len(st["buffer"]))
+            text = self._flush_peer(peer, st, now, len(st["buffer"]))
+            if text is not None:
+                written[peer] = text  # aborted flushes stay queued
         return written
 
     # ── legacy pending-bundles recovery (pre-P3 core crash outbox) ───
