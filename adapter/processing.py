@@ -929,9 +929,19 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             )
         # Resolution step first (§9.1): the thread's unowned unresolved
         # batches land in the state before this attempt notes its row and
-        # journals any new material. The snapshot below therefore covers
-        # the resolved buffer, not the pre-resolution one.
-        self._resolve_unowned_batches(unified_name)
+        # journals any new material. A failed resolution aborts the attempt
+        # (the row stays for retry); the snapshot below therefore covers the
+        # resolved buffer, not the pre-resolution one, and the state
+        # reference is taken afresh after the step (a rollback restores the
+        # state in place and never leaves this caller on a detached dict).
+        if not self._resolve_unowned_batches(unified_name):
+            logger.warning(
+                "unified resolution failed — %r stays un-buffered "
+                "(row saved for retry)", unified_name)
+            raise RuntimeError(
+                f"unified resolution failed ({unified_name}) — "
+                "row stays for retry")
+        st = self._adaptive_state(unified_name)
         pre = _adaptive_snapshot(st)
         act, detail = self._buffer_note(
             st, sender, text, profile, peer=unified_name, mid=qualified_mid,

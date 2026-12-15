@@ -613,8 +613,16 @@ class BuffersMixin:
             member_bridge = str(first_member.get("bridge") or "")
             p_always = self._buffer_profile_always(member_bridge)
             # Resolution step of THIS attempt, before it journals material
-            # (§9.1): the thread's own unowned batches land in S first.
-            self._resolve_unowned_batches(name)
+            # (§9.1): the thread's own unowned batches land in S first. A
+            # failed resolution aborts this pass; the state reference is
+            # re-acquired afterwards (rollbacks restore in place, never a
+            # detached dict).
+            if not self._resolve_unowned_batches(name):
+                logger.warning(
+                    "silent digest resolution failed for %r — pass skipped",
+                    name)
+                continue
+            st = self._adaptive_state(name)
             # Snapshot the whole machine blob so every abort path restores
             # the exact pre-flush state (ledger copies included — render
             # prunes them with the rest of the buffer).

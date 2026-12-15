@@ -120,6 +120,35 @@ def _mid_identity(entry, owner: str):
     )
 
 
+def _restore_in_place(target, snapshot) -> None:
+    """Restore ``snapshot`` into ``target`` without replacing containers.
+
+    Dict/list objects already referenced by callers keep their identity;
+    only their content is rewritten to the snapshot (deep copies, so a
+    later mutation cannot leak back into the snapshot).
+    """
+    if isinstance(target, dict) and isinstance(snapshot, dict):
+        for key in list(target):
+            if key not in snapshot:
+                del target[key]
+        for key, value in snapshot.items():
+            current = target.get(key)
+            if isinstance(current, dict) and isinstance(value, dict):
+                _restore_in_place(current, value)
+            elif isinstance(current, list) and isinstance(value, list):
+                _restore_in_place(current, value)
+            else:
+                target[key] = copy.deepcopy(value)
+    elif isinstance(target, list) and isinstance(snapshot, list):
+        if len(target) == len(snapshot) and all(
+                isinstance(a, dict) and isinstance(b, dict)
+                for a, b in zip(target, snapshot)):
+            for a, b in zip(target, snapshot):
+                _restore_in_place(a, b)
+        else:
+            target[:] = copy.deepcopy(snapshot)
+
+
 class FlushJournal:
     """Crash-safe record of rendered batches awaiting a durable outcome."""
 
@@ -744,8 +773,27 @@ class FlushJournal:
     # ── housekeeping ──────────────────────────────────────────────────
 
     def _rollback(self, before) -> None:
-        self._owner._unified_threads.clear()
-        self._owner._unified_threads.update(before)
+        """Restore the state to ``before`` preserving nested identities.
+
+        Callers hold references to the thread's adaptive dict across a
+        resolution/replay step. Replacing those nested dicts with copies
+        (``clear()`` + ``update()``) detaches the references, so a later
+        mutation lands in a dead dict and a subsequent save drops it.
+        """
+        threads = self._owner._unified_threads
+        if not isinstance(threads, dict) or not isinstance(before, dict):
+            threads.clear()
+            threads.update(copy.deepcopy(before))
+            return
+        for key in list(threads):
+            if key not in before:
+                del threads[key]
+        for key, value in before.items():
+            current = threads.get(key)
+            if isinstance(current, dict) and isinstance(value, dict):
+                _restore_in_place(current, value)
+            else:
+                threads[key] = copy.deepcopy(value)
 
     def _delete(self):
         p = self.path()

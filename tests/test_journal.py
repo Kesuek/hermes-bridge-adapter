@@ -699,3 +699,99 @@ def test_the_journal_keeps_the_entry_euid(tmp_path):
     assert bid
     stored = _journal_doc(tmp_path)["batches"][0]["entries"][0]
     assert stored["euid"] == euid
+
+
+# ── N1: resolution failure aborts the poll cycle (no stale state) ─────
+
+
+def _register_bridge(a, bridge="imsg"):
+    """Register a bridge manifest so ``_poll_all`` sees its inbox."""
+    reg = a._bridge_dir / "registry"
+    reg.mkdir(exist_ok=True)
+    (reg / f"{bridge}.yaml").write_text(
+        f"name: {bridge}\ntarget_format: [chat_id]\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    a._allow_all = True
+    a._is_user_allowed = lambda b, uid: True
+
+
+def _disk_state_buffer(tmp_path, name="team"):
+    doc = json.loads((tmp_path / "bridge" / "unified_threads.json")
+                     .read_text("utf-8"))
+    return doc[name]["_adaptive"]["buffer"]
+
+
+def test_resolution_persist_failure_aborts_the_poll_cycle(tmp_path):
+    """N1 (real ``_poll_all`` pipeline): a failed resolution persist aborts
+    the buffering gate. Regression for the stale-state data loss: holding
+    the pre-resolution ``st`` across the rollback buffered the new message
+    into a detached dict; the next (successful) save then persisted the
+    rolled-back state, so the row was unlinked while the new message was
+    neither persisted nor dispatched."""
+    a = _make_adapter(tmp_path)
+    _register_bridge(a)
+    st = _seed_thread(a, mode="silent", buffer=[])
+    st["state"] = "digesting"
+    st["digest_until"] = time.time() + 3600.0
+    st["cooldown_until"] = time.time() + 3600.0
+    assert a._save_unified_threads()
+    profile = a._buffer_profile_always("imsg")
+    a._buffer_profile_always = lambda bridge: dict(profile, burst_cap=0)
+    bid = a._journal_flush(
+        "team", [_entry("ORPHAN", ts=time.time() - 1.0, euid="O1")],
+        25.0, "imsg")
+    a._journal_transfer(bid)                 # crash leaves an UNOWNED batch
+    data, row = _row(a, "m1", text="NEW")
+    a.handle_message = AsyncMock()
+    real = a._atomic_write_json
+    attempts = {"n": 0}
+
+    def _fail_first_state_write(path, payload):
+        if path.name == "unified_threads.json":
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return False
+        return real(path, payload)
+
+    a._atomic_write_json = _fail_first_state_write
+    asyncio.run(a._poll_all())
+
+    assert row.exists()                     # row kept for the retry
+    a.handle_message.assert_not_awaited()
+    assert _disk_state_buffer(tmp_path) == []
+    assert [e["text"] for b in _journal_doc(tmp_path)["batches"]
+            for e in b["entries"]] == ["ORPHAN"]
+
+    # The fault heals: the retry resolves ORPHAN and buffers NEW durably.
+    a._atomic_write_json = real
+    asyncio.run(a._poll_all())
+    texts = [e["text"] for e in _disk_state_buffer(tmp_path)]
+    assert "ORPHAN" in texts and "NEW" in texts
+    assert not row.exists()
+    assert not _jpath(tmp_path).exists()
+    a.handle_message.assert_not_awaited()
+
+    b = _restart_adapter(tmp_path)
+    b._load_unified_threads()
+    texts = [e["text"] for e in
+             b._unified_threads["team"]["_adaptive"]["buffer"]]
+    assert "ORPHAN" in texts and "NEW" in texts
+
+
+def test_resolution_rollback_preserves_nested_state_references(tmp_path):
+    """N1: a rollback must restore the state IN PLACE. Replacing the nested
+    adaptive dict detaches every caller that acquired its reference before
+    the resolution, so a later mutation lands in a dead dict."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="silent", buffer=[])
+    bid = a._journal_flush("team", [_entry("ORPHAN", ts=1.0, euid="O1")],
+                           25.0, "imsg")
+    a._journal_transfer(bid)
+    st_ref = a._adaptive_state("team")
+    thread_ref = a._unified_threads["team"]
+    a._atomic_write_json = _WriteGate(["unified_threads"])
+    assert a._resolve_unowned_batches("team") is False
+    assert a._unified_threads["team"] is thread_ref
+    assert a._adaptive_state("team") is st_ref
+    assert st_ref is thread_ref["_adaptive"]
+    assert st_ref["buffer"] == []
