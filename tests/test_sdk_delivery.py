@@ -310,7 +310,7 @@ def test_write_inbox_id_less_payload_end_to_end_dedup(tmp_path):
     from test_unified import _make_adapter
 
     inbox = tmp_path / "inbox" / "talk"
-    msg = {"sender": "ronny", "text": "Hallo", "chat": {"id": "r1", "type": "direct"}}
+    msg = {"sender": "alex", "text": "Hallo", "chat": {"id": "r1", "type": "direct"}}
     p = sdk_files.write_inbox_private("talk", dict(msg), inbox_dir=inbox)
     stamped = json.loads(p.read_text())["id"]
 

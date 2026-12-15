@@ -304,7 +304,7 @@ def test_human_bridge_media_message_is_not_dropped(tmp_path):
 
     async def run():
         return await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "",
+            "sender": "alex", "text": "",
             "attachments": [{"type": "image", "url": "img.png"}],
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "h1.json")
@@ -321,7 +321,7 @@ def test_human_bridge_turns_keep_reply_expected_none(tmp_path):
 
     async def run():
         return await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "hi",
+            "sender": "alex", "text": "hi",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "h2.json")
 

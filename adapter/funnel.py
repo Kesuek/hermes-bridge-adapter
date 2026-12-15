@@ -5,12 +5,12 @@ phases only REPORT what the row did — stamp a pending dedupe key, note a
 pending dispatched id, stage the rendered flush batch the row consumed —
 and this module is the single place that ORDERS the durable writes:
 
-=======  =====================================================
+-------  -----------------------------------------------------
 P0       pending ledger records (``pk~`` key, ``pi~`` ids)
 P1-P2    the flush batch (journal write → emptied state persist)
 P3       the dispatch handoff — the only await / cancellation point
 P4-P7    the disposition: mark → confirm → unlink → pop
-=======  =====================================================
+-------  -----------------------------------------------------
 
 Three dispositions exist (§6):
 

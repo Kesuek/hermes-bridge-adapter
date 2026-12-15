@@ -68,7 +68,7 @@ def test_unified_threads_persist_roundtrip(tmp_path):
         "projekt": {
             "name": "projekt",
             "created_at": "2026-08-10T10:00:00+02:00",
-            "created_by": "ronny",
+            "created_by": "alex",
             "members": {},
             "aliases": [],
             "mode": "participant",
@@ -101,9 +101,9 @@ def test_unified_load_bad_json_is_empty(tmp_path, caplog):
 def test_unified_create(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     assert "projekt" in a._unified_threads
-    assert a._unified_threads["projekt"]["created_by"] == "ronny"
+    assert a._unified_threads["projekt"]["created_by"] == "alex"
     assert a._unified_threads["projekt"]["mode"] == "participant"
     # creator is a member
     assert "imsg:u1" in a._unified_threads["projekt"]["members"]
@@ -112,16 +112,16 @@ def test_unified_create(tmp_path):
 def test_unified_create_already_exists(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     # second create should not overwrite
     a._cmd_unified_create("imsg", {"sender": "bob", "chat": {"id": "u2"}}, "projekt")
-    assert a._unified_threads["projekt"]["created_by"] == "ronny"
+    assert a._unified_threads["projekt"]["created_by"] == "alex"
 
 
 def test_unified_join_adds_member(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     members = a._unified_threads["projekt"]["members"]
     assert "talk:t1" in members
@@ -138,7 +138,7 @@ def test_unified_join_unknown_thread_is_noop(tmp_path):
 def test_unified_leave_removes_member(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     a._cmd_unified_leave("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     assert "talk:t1" not in a._unified_threads["projekt"]["members"]
@@ -154,20 +154,20 @@ def test_unified_leave_unknown_thread_is_noop(tmp_path):
 def test_unified_status_lists_threads(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    text = a._cmd_unified_status("imsg", {"sender": "ronny", "chat": {"id": "u1"}})
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    text = a._cmd_unified_status("imsg", {"sender": "alex", "chat": {"id": "u1"}})
     assert "projekt" in text
 
 
 def test_unified_members_lists_member_user_ids(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     text = a._cmd_unified_members(
-        "imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt"
+        "imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt"
     )
-    assert "ronny" in text
+    assert "alex" in text
     assert "anja" in text
 
 
@@ -178,14 +178,14 @@ def test_unified_inbound_maps_to_virtual_thread(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     async def run():
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "Hallo",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -215,7 +215,7 @@ def test_unified_unknown_mode_falls_through_to_dispatch(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     # A stale/foreign state file could carry any mode string — the adapter
     # must dispatch instead of silently dropping it.
     a._unified_threads["projekt"]["mode"] = "weirdmode"
@@ -226,7 +226,7 @@ def test_unified_unknown_mode_falls_through_to_dispatch(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "Hallo",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -241,7 +241,7 @@ def test_unified_inbound_non_member_not_mapped(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     async def run():
@@ -268,7 +268,7 @@ def test_unified_inbound_non_member_not_mapped(tmp_path):
 def test_send_unified_multicasts_to_all_members(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     result = asyncio.run(a.send("unified~projekt", "Hallo alle"))
     assert result.success
@@ -288,7 +288,7 @@ def test_send_unified_unknown_thread_fails(tmp_path):
 def test_send_unified_multicast_content(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     asyncio.run(a.send("unified~projekt", "Hallo alle"))
 
@@ -322,7 +322,7 @@ def test_unified_command_help(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "/unified help",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -344,7 +344,7 @@ def test_unified_command_create_via_process_incoming(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "/unified create projekt",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -367,7 +367,7 @@ def test_unified_command_not_triggered_for_normal_message(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "please help me with /unified",  # not a prefix
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -400,17 +400,17 @@ def test_unified_help_lists_commands(tmp_path):
 def test_unified_mode_sets_field(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt", "silent")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt", "silent")
     assert a._unified_threads["projekt"]["mode"] == "silent"
 
 
 def test_unified_mode_rejects_invalid_value(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_mode(
-        "imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt", "bogus"
+        "imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt", "bogus"
     )
     # invalid value → mode unchanged (stays default participant)
     assert a._unified_threads["projekt"]["mode"] == "participant"
@@ -421,13 +421,13 @@ def test_unified_mode_rejects_invalid_value(tmp_path):
 
 def test_unified_routing_uses_unified_handle(tmp_path):
     """The routing context uses the unified handle, not the raw
-    bridge identity — "[Message from DisplayName ...]" not "[... from ronny ...]".
+    bridge identity — "[Message from DisplayName ...]" not "[... from alex ...]".
     Leader marking is dropped in favor of the unified handle."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._usernames = {"ronny": "DisplayName"}
-    a._identity_map = {"ronny": ["user@example.com", "ronny"]}
+    a._usernames = {"alex": "DisplayName"}
+    a._identity_map = {"alex": ["user@example.com", "alex"]}
     a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
@@ -459,7 +459,7 @@ def test_unified_routing_no_leader_marker_for_non_leader(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     a.handle_message = AsyncMock()
 
@@ -486,8 +486,8 @@ def test_unified_reactive_drops_unmentioned(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, "projekt", "reactive")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, "projekt", "reactive")
     a.handle_message = AsyncMock()
     inbox_file = tmp_path / "bridge" / "inbox" / "imsg" / "m.json"
     inbox_file.parent.mkdir(parents=True, exist_ok=True)
@@ -497,7 +497,7 @@ def test_unified_reactive_drops_unmentioned(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "kein mention",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -513,15 +513,15 @@ def test_unified_reactive_passes_mentioned(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, "projekt", "reactive")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, "projekt", "reactive")
     a.handle_message = AsyncMock()
 
     async def run():
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "@hermes bitte antworten",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -539,8 +539,8 @@ def test_unified_off_drops_all(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, "projekt", "off")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, "projekt", "off")
     a.handle_message = AsyncMock()
     inbox_file = tmp_path / "bridge" / "inbox" / "imsg" / "m.json"
     inbox_file.parent.mkdir(parents=True, exist_ok=True)
@@ -550,7 +550,7 @@ def test_unified_off_drops_all(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "egal was",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -568,8 +568,8 @@ def test_unified_silent_buffers_then_dispatches_digest(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, "projekt", "silent")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, "projekt", "silent")
     a.handle_message = AsyncMock()
 
     # First message: buffered (not dispatched), file deleted.
@@ -580,7 +580,7 @@ def test_unified_silent_buffers_then_dispatches_digest(tmp_path):
     async def run1():
         await a._process_incoming(
             "imsg",
-            {"sender": "ronny", "text": "nachricht 1",
+            {"sender": "alex", "text": "nachricht 1",
              "chat": {"id": "u1", "type": "direct"}},
             inbox_file,
         )
@@ -600,7 +600,7 @@ def test_unified_silent_buffers_then_dispatches_digest(tmp_path):
     async def run2():
         await a._process_incoming(
             "imsg",
-            {"sender": "ronny", "text": "nachricht 2",
+            {"sender": "alex", "text": "nachricht 2",
              "chat": {"id": "u1", "type": "direct"}},
             inbox_file2,
         )
@@ -620,8 +620,8 @@ def test_unified_silent_buffers_even_when_mentioned(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, "projekt", "silent")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, "projekt", "silent")
     a.handle_message = AsyncMock()
     inbox_file = tmp_path / "bridge" / "inbox" / "imsg" / "m.json"
     inbox_file.parent.mkdir(parents=True, exist_ok=True)
@@ -631,7 +631,7 @@ def test_unified_silent_buffers_even_when_mentioned(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "@hermes du musst antworten!",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -670,14 +670,14 @@ def test_platform_hint_teaches_participant_no_reply():
 def test_protokoll_open_leader_only(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     # Nicht-Leader darf nicht öffnen
     r = a._cmd_unified_protokoll_open("talk", {"sender": "anja"}, "projekt")
     assert "only" in r.lower() or "leader" in r.lower()
     assert a._unified_threads["projekt"].get("protokoll") is None
     # Leader darf öffnen
-    r2 = a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "projekt")
+    r2 = a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "projekt")
     assert "open" in r2.lower() or "started" in r2.lower()
     assert a._unified_threads["projekt"].get("protokoll") is not None
 
@@ -685,9 +685,9 @@ def test_protokoll_open_leader_only(tmp_path):
 def test_protokoll_open_explicit_name(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     r = a._cmd_unified_protokoll_open(
-        "imsg", {"sender": "ronny"}, "projekt", "sitzung-2026-08-10"
+        "imsg", {"sender": "alex"}, "projekt", "sitzung-2026-08-10"
     )
     assert "sitzung-2026-08-10" in r
     prot = a._unified_threads["projekt"]["protokoll"]
@@ -698,16 +698,16 @@ def test_protokoll_open_explicit_name(tmp_path):
 def test_protokoll_open_unknown_thread(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    r = a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "nope")
+    r = a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "nope")
     assert "not found" in r.lower()
 
 
 def test_protokoll_close_leader_only(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
-    a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "projekt")
+    a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "projekt")
     # Nicht-Leader darf nicht schliessen
     r = a._cmd_unified_protokoll_close("talk", {"sender": "anja"}, "projekt")
     assert "only" in r.lower() or "leader" in r.lower()
@@ -717,9 +717,9 @@ def test_protokoll_close_leader_only(tmp_path):
 def test_protokoll_close_creates_artifact(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "projekt", "sitzung")
-    r = a._cmd_unified_protokoll_close("imsg", {"sender": "ronny"}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "projekt", "sitzung")
+    r = a._cmd_unified_protokoll_close("imsg", {"sender": "alex"}, "projekt")
     assert "closed" in r.lower() or "artifact" in r.lower()
     # Artefakt-Datei existiert
     assert (a._bridge_dir / "protokoll" / "projekt" / "sitzung.md").exists()
@@ -730,8 +730,8 @@ def test_protokoll_close_creates_artifact(tmp_path):
 def test_protokoll_close_without_open(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    r = a._cmd_unified_protokoll_close("imsg", {"sender": "ronny"}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    r = a._cmd_unified_protokoll_close("imsg", {"sender": "alex"}, "projekt")
     assert "no" in r.lower() or "not" in r.lower() or "open" in r.lower()
 
 
@@ -739,7 +739,7 @@ def test_protokoll_command_open_via_process_incoming(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._send_reply = AsyncMock()
     a.handle_message = AsyncMock()
 
@@ -747,7 +747,7 @@ def test_protokoll_command_open_via_process_incoming(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "/unified protokoll open projekt sitzung",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -768,15 +768,15 @@ def test_protokoll_collects_messages(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "projekt")
     a.handle_message = AsyncMock()
 
     async def run():
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "Punkt 1 besprochen",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -794,16 +794,16 @@ def test_protokoll_collects_multiple_and_persists(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "projekt", "sitzung")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "projekt", "sitzung")
     a.handle_message = AsyncMock()
 
     async def run():
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
-                "sender_name": "Ronny",
+                "sender": "alex",
+                "sender_name": "Alex",
                 "text": "Punkt 1",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -812,8 +812,8 @@ def test_protokoll_collects_multiple_and_persists(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
-                "sender_name": "Ronny",
+                "sender": "alex",
+                "sender_name": "Alex",
                 "text": "Punkt 2",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -826,7 +826,7 @@ def test_protokoll_collects_multiple_and_persists(tmp_path):
     assert len(msgs) == 2
     assert msgs[0]["text"] == "Punkt 1"
     assert msgs[1]["text"] == "Punkt 2"
-    assert msgs[0]["sender_name"] == "Ronny"
+    assert msgs[0]["sender_name"] == "Alex"
     # persisted to disk
     a._load_unified_threads()
     msgs2 = a._unified_threads["projekt"]["protokoll"]["messages"]
@@ -837,16 +837,16 @@ def test_protokoll_close_artifact_contains_collected(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_protokoll_open("imsg", {"sender": "ronny"}, "projekt", "sitzung")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_protokoll_open("imsg", {"sender": "alex"}, "projekt", "sitzung")
     a.handle_message = AsyncMock()
 
     async def run():
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
-                "sender_name": "Ronny",
+                "sender": "alex",
+                "sender_name": "Alex",
                 "text": "Punkt 1 besprochen",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -854,12 +854,12 @@ def test_protokoll_close_artifact_contains_collected(tmp_path):
         )
 
     asyncio.run(run())
-    a._cmd_unified_protokoll_close("imsg", {"sender": "ronny"}, "projekt")
+    a._cmd_unified_protokoll_close("imsg", {"sender": "alex"}, "projekt")
     artifact = a._bridge_dir / "protokoll" / "projekt" / "sitzung.md"
     assert artifact.exists()
     content = artifact.read_text("utf-8")
     assert "Punkt 1 besprochen" in content
-    assert "Ronny" in content
+    assert "Alex" in content
 
 
 def test_protokoll_not_dispatched_without_open_session(tmp_path):
@@ -867,7 +867,7 @@ def test_protokoll_not_dispatched_without_open_session(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     # set mode to protokoll manually without opening a session
     a._unified_threads["projekt"]["mode"] = "protokoll"
     a._save_unified_threads()
@@ -877,7 +877,7 @@ def test_protokoll_not_dispatched_without_open_session(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",
+                "sender": "alex",
                 "text": "Hallo",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -918,7 +918,7 @@ def test_reply_map_registers_inbound(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "Hallo", "id": "msg_abc",
+            "sender": "alex", "text": "Hallo", "id": "msg_abc",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
 
@@ -951,7 +951,7 @@ def test_reply_map_key_is_stable_and_resolvable(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "Hallo", "id": "msg_abc",
+            "sender": "alex", "text": "Hallo", "id": "msg_abc",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
 
@@ -994,9 +994,9 @@ def test_reply_to_resolves_across_bridges(tmp_path):
 def test_adaptive_state_transitions(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     # idle → active on first message
-    act, _ = a._buffer_note(a._adaptive_state("projekt"), "ronny", "hi", a._buffer_profile_frequency(""))
+    act, _ = a._buffer_note(a._adaptive_state("projekt"), "alex", "hi", a._buffer_profile_frequency(""))
     assert act == "dispatch"
     assert a._unified_threads["projekt"].get("_adaptive", {}).get("state") == "active"
 
@@ -1006,16 +1006,16 @@ def test_adaptive_buffers_in_digest_mode(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
     # 5 fast messages → digesting
     for i in range(5):
-        a._buffer_note(a._adaptive_state("projekt"), "ronny", f"msg {i}", a._buffer_profile_frequency(""))
+        a._buffer_note(a._adaptive_state("projekt"), "alex", f"msg {i}", a._buffer_profile_frequency(""))
     assert a._unified_threads["projekt"]["_adaptive"]["state"] == "digesting"
     # next message is buffered, not dispatched
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "msg 5",
+            "sender": "alex", "text": "msg 5",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
     asyncio.run(run())
@@ -1027,15 +1027,15 @@ def test_adaptive_flush_dispatches_bundle(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
     for i in range(5):
-        a._buffer_note(a._adaptive_state("projekt"), "ronny", f"msg {i}", a._buffer_profile_frequency(""))
+        a._buffer_note(a._adaptive_state("projekt"), "alex", f"msg {i}", a._buffer_profile_frequency(""))
     # set digest_until into the past → flush is due
     a._unified_threads["projekt"]["_adaptive"]["digest_until"] = time.time() - 1
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "msg 5",
+            "sender": "alex", "text": "msg 5",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
     asyncio.run(run())
@@ -1050,24 +1050,24 @@ def test_adaptive_flush_dispatches_bundle(tmp_path):
 def test_identity_map_resolves_alias(tmp_path):
     a = _make_adapter(tmp_path)
     a._identity_map = {
-        "ronny": ["user@example.com", "+491714824968", "ronny"],
+        "alex": ["user@example.com", "+491714824968", "alex"],
     }
-    assert a._resolve_identity("user@example.com") == "ronny"
-    assert a._resolve_identity("ronny") == "ronny"
+    assert a._resolve_identity("user@example.com") == "alex"
+    assert a._resolve_identity("alex") == "alex"
     assert a._resolve_identity("anja") == "anja"  # unknown → itself
 
 
 def test_join_dedup_same_person_two_bridges(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._identity_map = {"ronny": ["user@example.com", "ronny"]}
+    a._identity_map = {"alex": ["user@example.com", "alex"]}
     a._cmd_unified_create(
         "imsg",
         {"sender": "user@example.com", "chat": {"id": "u1"}},
         "projekt",
     )
     # same person joins from talk
-    a._cmd_unified_join("talk", {"sender": "ronny", "chat": {"id": "t1"}}, "projekt")
+    a._cmd_unified_join("talk", {"sender": "alex", "chat": {"id": "t1"}}, "projekt")
     members = a._unified_threads["projekt"]["members"]
     # both bridges under ONE member (canonical identity)
     assert len(members) == 1
@@ -1082,35 +1082,35 @@ def test_identity_map_with_wrapper(tmp_path):
     """Phase 1: (wrapper, user_id) mapping prevents cross-bridge merges."""
     a = _make_adapter(tmp_path)
     a._identity_map = {
-        "ronny": {
-            "aliases": ["user@example.com", "+491714824968", "ronny"],
-            "wrappers": {"imsg": "user@example.com", "talk": "ronny"},
+        "alex": {
+            "aliases": ["user@example.com", "+491714824968", "alex"],
+            "wrappers": {"imsg": "user@example.com", "talk": "alex"},
         }
     }
     # (wrapper, user_id) match
-    assert a._resolve_identity("imsg", "user@example.com") == "ronny"
-    assert a._resolve_identity("talk", "ronny") == "ronny"
+    assert a._resolve_identity("imsg", "user@example.com") == "alex"
+    assert a._resolve_identity("talk", "alex") == "alex"
     # gleicher Alias auf anderem Wrapper → alias match (kein dedup mismatch)
-    assert a._resolve_identity("matrix", "ronny") == "ronny"
+    assert a._resolve_identity("matrix", "alex") == "alex"
     # unbekannt → selbst
     assert a._resolve_identity("imsg", "anja") == "anja"
     # legacy 1-arg form still works
-    assert a._resolve_identity("ronny") == "ronny"
+    assert a._resolve_identity("alex") == "alex"
 
 
 def test_relay_to_other_members(tmp_path):
     """Phase 2: relay writes to the outbox of the other member bridges."""
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     # Nachricht von imsg → relay an talk (nicht an imsg)
-    asyncio.run(a._relay_to_other_members("projekt", "imsg", "Ronny", "Hallo alle"))
+    asyncio.run(a._relay_to_other_members("projekt", "imsg", "Alex", "Hallo alle"))
     # talk-Outbox hat die Relay-Kopie
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert talk_files, "relay should write to talk outbox"
     data = json.loads(talk_files[0].read_text("utf-8"))
-    assert "[Ronny]" in data["text"]
+    assert "[Alex]" in data["text"]
     assert "Hallo alle" in data["text"]
     # imsg-Outbox ist leer (nicht an Ursprungs-Bridge)
     imsg_files = list((a._bridge_dir / "outbox" / "imsg").glob("*.json"))
@@ -1122,14 +1122,14 @@ def test_inbound_relays_to_other_members(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     a.handle_message = AsyncMock()
     inbox = tmp_path / "x.json"
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "sender_name": "Ronny", "text": "Hallo",
+            "sender": "alex", "sender_name": "Alex", "text": "Hallo",
             "chat": {"id": "u1", "type": "direct"},
         }, inbox)
 
@@ -1144,7 +1144,7 @@ def test_inbound_relays_to_other_members(tmp_path):
     # sender_name. With no username set the fallback is the raw user_id,
     # so the relay renders the unified identity lowercase, not the raw
     # bridge identity the wrapper happened to supply.
-    assert "[ronny]" in data["text"]
+    assert "[alex]" in data["text"]
 
 
 def test_relay_dedup_same_person_two_bridges(tmp_path):
@@ -1156,16 +1156,16 @@ def test_relay_dedup_same_person_two_bridges(tmp_path):
     """
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._identity_map = {"ronny": ["user@example.com", "ronny"]}
+    a._identity_map = {"alex": ["user@example.com", "alex"]}
     a._cmd_unified_create(
         "imsg",
         {"sender": "user@example.com", "chat": {"id": "u1"}},
         "projekt",
     )
     # same person joins from talk → merges into the one member 
-    a._cmd_unified_join("talk", {"sender": "ronny", "chat": {"id": "t1"}}, "projekt")
-    asyncio.run(a._relay_to_other_members("projekt", "imsg", "Ronny", "Hallo"))
-    # ronny is on talk (1 address) → exactly 1 talk outbox file
+    a._cmd_unified_join("talk", {"sender": "alex", "chat": {"id": "t1"}}, "projekt")
+    asyncio.run(a._relay_to_other_members("projekt", "imsg", "Alex", "Hallo"))
+    # alex is on talk (1 address) → exactly 1 talk outbox file
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert len(talk_files) == 1, "relay must dedup same address, not same person"
 
@@ -1175,14 +1175,14 @@ def test_unified_exit_pauses_thread_routing(tmp_path):
     a._load_unified_threads()
     a._load_active_threads()
     a._load_paused_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_switch("imsg", {"sender": "ronny"}, "projekt")
-    assert a._active_threads["ronny"] == "projekt"
-    result = a._cmd_unified_exit("imsg", {"sender": "ronny"})
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_switch("imsg", {"sender": "alex"}, "projekt")
+    assert a._active_threads["alex"] == "projekt"
+    result = a._cmd_unified_exit("imsg", {"sender": "alex"})
     assert "exited" in result.lower()
     # exit pauses the thread; the user stays a member but the
     # paused_threads map records the exit.
-    assert "projekt" in a._paused_threads["ronny"]
+    assert "projekt" in a._paused_threads["alex"]
 
 
 def test_paused_thread_does_not_route_to_unified(tmp_path):
@@ -1194,9 +1194,9 @@ def test_paused_thread_does_not_route_to_unified(tmp_path):
     a._load_unified_threads()
     a._load_active_threads()
     a._load_paused_threads()
-    a._cmd_unified_create("talk", {"sender": "ronny", "chat": {"id": "t1"}}, "projekt")
-    # Pause the thread as ronny.
-    a._paused_threads.setdefault("ronny", set()).add("projekt")
+    a._cmd_unified_create("talk", {"sender": "alex", "chat": {"id": "t1"}}, "projekt")
+    # Pause the thread as alex.
+    a._paused_threads.setdefault("alex", set()).add("projekt")
     a.handle_message = AsyncMock()
     inbox_file = tmp_path / "bridge" / "inbox" / "talk" / "p.json"
     inbox_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1205,7 +1205,7 @@ def test_paused_thread_does_not_route_to_unified(tmp_path):
     async def run():
         await a._process_incoming(
             "talk",
-            {"sender": "ronny", "text": "Hallo ohne Thread",
+            {"sender": "alex", "text": "Hallo ohne Thread",
              "chat": {"id": "t1", "type": "direct"}},
             inbox_file,
         )
@@ -1229,7 +1229,7 @@ def test_unified_alias_u_shortcut(tmp_path):
     async def run():
         await a._process_incoming(
             "imsg",
-            {"sender": "ronny", "text": "/u c aliasthread",
+            {"sender": "alex", "text": "/u c aliasthread",
              "chat": {"id": "u1", "type": "direct"}},
             inbox_file,
         )
@@ -1253,7 +1253,7 @@ def test_unified_alias_u_question_help(tmp_path):
     async def run():
         await a._process_incoming(
             "imsg",
-            {"sender": "ronny", "text": "/u ?",
+            {"sender": "alex", "text": "/u ?",
              "chat": {"id": "u1", "type": "direct"}},
             inbox_file,
         )
@@ -1272,8 +1272,8 @@ def test_silent_flush_timer_dispatches_due_digest(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, "projekt", "silent")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, "projekt", "silent")
     a.handle_message = AsyncMock()
 
     # Buffer one message in silent mode (no dispatch, no flush yet).
@@ -1284,7 +1284,7 @@ def test_silent_flush_timer_dispatches_due_digest(tmp_path):
     async def run():
         await a._process_incoming(
             "imsg",
-            {"sender": "ronny", "text": "wichtige info",
+            {"sender": "alex", "text": "wichtige info",
              "chat": {"id": "u1", "type": "direct"}},
             inbox_file,
         )
@@ -1312,11 +1312,11 @@ def test_silent_flush_timer_dispatches_due_digest(tmp_path):
 def test_active_thread_persist_roundtrip(tmp_path):
     """Phase 1: active_thread map survives save→load roundtrip."""
     a = _make_adapter(tmp_path)
-    a._active_threads = {"ronny": "projekt"}
+    a._active_threads = {"alex": "projekt"}
     a._save_active_threads()
     a._active_threads = {}
     a._load_active_threads()
-    assert a._active_threads["ronny"] == "projekt"
+    assert a._active_threads["alex"] == "projekt"
 
 
 def test_unified_switch_sets_active_thread(tmp_path):
@@ -1328,9 +1328,9 @@ def test_unified_switch_sets_active_thread(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
     a._load_active_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    a._cmd_unified_switch("imsg", {"sender": "ronny"}, "projekt")
-    assert a._active_threads["ronny"] == "projekt"
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_switch("imsg", {"sender": "alex"}, "projekt")
+    assert a._active_threads["alex"] == "projekt"
 
 
 def test_inbound_maps_to_active_thread(tmp_path):
@@ -1341,18 +1341,18 @@ def test_inbound_maps_to_active_thread(tmp_path):
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
     a._load_active_threads()
-    # ronny creates + joins from imsg:u1 — member key is imsg:u1.
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
-    # ronny switches active thread to projekt (allowed — member via imsg:u1).
-    a._cmd_unified_switch("imsg", {"sender": "ronny"}, "projekt")
+    # alex creates + joins from imsg:u1 — member key is imsg:u1.
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
+    # alex switches active thread to projekt (allowed — member via imsg:u1).
+    a._cmd_unified_switch("imsg", {"sender": "alex"}, "projekt")
     a.handle_message = AsyncMock()
 
-    # Now ronny sends from talk:t1 — NOT a member of projekt via that
+    # Now alex sends from talk:t1 — NOT a member of projekt via that
     # address, so _find_unified_for_member returns None. The active_thread
     # fallback must still route the message to unified~projekt.
     async def run():
         await a._process_incoming("talk", {
-            "sender": "ronny", "text": "Hallo",
+            "sender": "alex", "text": "Hallo",
             "chat": {"id": "t1", "type": "direct"},
         }, tmp_path / "x.json")
 
@@ -1367,9 +1367,9 @@ def test_unified_send_to_thread(tmp_path):
     member's outbox without switching the active thread."""
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
-    result = asyncio.run(a._cmd_unified_send("imsg", {"sender": "ronny"}, "projekt", "Hallo alle"))
+    result = asyncio.run(a._cmd_unified_send("imsg", {"sender": "alex"}, "projekt", "Hallo alle"))
     assert "sent" in result.lower() or "delivered" in result.lower()
     # beide Member-Outboxen haben die Nachricht
     assert (a._bridge_dir / "outbox" / "imsg").exists()
@@ -1383,7 +1383,7 @@ def test_pending_claims_persist_roundtrip(tmp_path):
     """Phase 1: pending_claims survives save→load roundtrip."""
     a = _make_adapter(tmp_path)
     a._pending_claims = {"abc123": {"code": "123456", "source": "imsg:user@example.com",
-                                     "target": "talk:ronny", "expires": 1786368000.0}}
+                                     "target": "talk:alex", "expires": 1786368000.0}}
     a._save_pending_claims()
     a._pending_claims = {}
     a._load_pending_claims()
@@ -1396,7 +1396,7 @@ def test_identity_claim_sends_code(tmp_path):
     a._bridges = ["imsg", "talk"]
     a._load_unified_threads()
     a._load_pending_claims()
-    result = asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
+    result = asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~alex"))
     assert "code" in result.lower() or "sent" in result.lower()
     # Code wurde an talk-Outbox gesendet
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
@@ -1410,8 +1410,8 @@ def test_identity_claim_sends_code(tmp_path):
 def test_identity_confirm_merges(tmp_path):
     """Phase 3: /unified identity confirm merges the two identities.
 
-    A claim from imsg:user@example.com targets talk~ronny. The
-    confirm must come from talk:ronny; afterwards both addresses resolve
+    A claim from imsg:user@example.com targets talk~alex. The
+    confirm must come from talk:alex; afterwards both addresses resolve
     to the same canonical person and the pending claim is cleared.
     """
     a = _make_adapter(tmp_path)
@@ -1419,15 +1419,15 @@ def test_identity_confirm_merges(tmp_path):
     a._load_unified_threads()
     a._load_pending_claims()
     a._load_identity_map()
-    # claim von imsg auf talk~ronny
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
+    # claim von imsg auf talk~alex
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~alex"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     # confirm von talk
-    result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, code)
+    result = a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, code)
     assert "confirmed" in result.lower() or "merged" in result.lower()
     # identity_map hat die Zuordnung
-    assert a._resolve_identity("imsg", "user@example.com") == a._resolve_identity("talk", "ronny")
+    assert a._resolve_identity("imsg", "user@example.com") == a._resolve_identity("talk", "alex")
     # pending claim ist weg
     assert not a._pending_claims
 
@@ -1447,8 +1447,8 @@ def test_identity_confirm_bruteforce_invalidates_claim(tmp_path):
     a._load_pending_claims()
     a._load_identity_map()
     a._write_outbox = AsyncMock()  # claim sends a code to the target bridge
-    # claim von imsg auf talk~ronny
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
+    # claim von imsg auf talk~alex
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~alex"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     max_attempts = a.IDENTITY_CONFIRM_MAX_ATTEMPTS
@@ -1458,11 +1458,11 @@ def test_identity_confirm_bruteforce_invalidates_claim(tmp_path):
     for _ in range(max_attempts):
         while f"{wrong:06d}" == code:
             wrong += 1
-        result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, f"{wrong:06d}")
+        result = a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, f"{wrong:06d}")
         wrong += 1
         assert "invalid" in result.lower() or "unknown" in result.lower()
     # Claim is invalidated — even the correct code now fails.
-    result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, code)
+    result = a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, code)
     assert "invalid" in result.lower() or "unknown" in result.lower()
     assert not a._pending_claims
 
@@ -1471,7 +1471,7 @@ def test_identity_confirm_attempts_isolated_per_bridge(tmp_path):
     """Review finding (2026-08-11): wrong-code attempts must not leak across
     claims on other bridges.
 
-    Two claims are open at once: one targeting talk~ronny and one targeting
+    Two claims are open at once: one targeting talk~alex and one targeting
     imsg~anja. A wrong code sent from the talk bridge must only burn attempts
     on the talk-targeted claim — the imsg claim's attempt counter must stay
     untouched, so a typo on one bridge cannot grief unrelated claims on
@@ -1484,18 +1484,18 @@ def test_identity_confirm_attempts_isolated_per_bridge(tmp_path):
     a._load_pending_claims()
     a._load_identity_map()
     a._write_outbox = AsyncMock()
-    # Two independent claims: talk~ronny and imsg~anja.
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
+    # Two independent claims: talk~alex and imsg~anja.
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~alex"))
     asyncio.run(a._cmd_unified_identity_claim("talk", {"sender": "anja"}, "imsg~anja"))
-    talk_claim = next(c for c in a._pending_claims.values() if c["target"] == "talk~ronny")
+    talk_claim = next(c for c in a._pending_claims.values() if c["target"] == "talk~alex")
     imsg_claim = next(c for c in a._pending_claims.values() if c["target"] == "imsg~anja")
     talk_code = talk_claim["code"]
     imsg_code = imsg_claim["code"]
-    # A wrong code from the talk bridge (targeting talk~ronny).
+    # A wrong code from the talk bridge (targeting talk~alex).
     wrong = 0
     while f"{wrong:06d}" in (talk_code, imsg_code):
         wrong += 1
-    a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, f"{wrong:06d}")
+    a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, f"{wrong:06d}")
     # The talk claim took the hit; the imsg claim is untouched.
     assert talk_claim["attempts"] == 1
     assert imsg_claim["attempts"] == 0
@@ -1508,7 +1508,7 @@ def test_confirm_wrong_code_does_not_burn_other_claims(tmp_path):
     """A wrong confirm code must not burn
     attempts on unrelated claims of the same bridge.
 
-    Two claims target the same bridge (talk~anja and talk~ronny). The
+    Two claims target the same bridge (talk~anja and talk~alex). The
     bystander claim is created FIRST — under the pre-fix logic every
     candidate is burned by every wrong code AND by the correct confirm that
     follows (the loop increments on the miss before it finds the match), so
@@ -1525,30 +1525,30 @@ def test_confirm_wrong_code_does_not_burn_other_claims(tmp_path):
     # Bystander claim first, then the claim that gets confirmed.
     asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "anja"}, "talk~anja"))
     asyncio.run(a._cmd_unified_identity_claim(
-        "imsg", {"sender": "user@example.com"}, "talk~ronny"))
+        "imsg", {"sender": "user@example.com"}, "talk~alex"))
     anja_id = next(
         cid for cid, c in a._pending_claims.items() if c["target"] == "talk~anja"
     )
-    ronny_id = next(
-        cid for cid, c in a._pending_claims.items() if c["target"] == "talk~ronny"
+    alex_id = next(
+        cid for cid, c in a._pending_claims.items() if c["target"] == "talk~alex"
     )
-    ronny_code = a._pending_claims[ronny_id]["code"]
+    alex_code = a._pending_claims[alex_id]["code"]
     anja_code = a._pending_claims[anja_id]["code"]
     # Four wrong codes: a full miss counts one attempt per candidate, so both
     # claims sit at 4 afterwards (brute-force guard still counts full misses).
     wrong = 0
-    while f"{wrong:06d}" in (ronny_code, anja_code):
+    while f"{wrong:06d}" in (alex_code, anja_code):
         wrong += 1
     wrong_code = f"{wrong:06d}"
     for _ in range(4):
-        result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, wrong_code)
+        result = a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, wrong_code)
         assert "invalid" in result.lower() or "unknown" in result.lower()
-    # The correct code for the talk~ronny claim confirms THAT claim ...
-    result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, ronny_code)
+    # The correct code for the talk~alex claim confirms THAT claim ...
+    result = a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, alex_code)
     assert "confirmed" in result.lower() or "merged" in result.lower()
-    assert ronny_id not in a._pending_claims
+    assert alex_id not in a._pending_claims
     # ... without burning the talk~anja claim (pre-fix: anja reached 5
-    # attempts on this call and was deleted together with ronny's claim).
+    # attempts on this call and was deleted together with alex's claim).
     assert anja_id in a._pending_claims
     assert a._pending_claims[anja_id]["attempts"] == 4
 
@@ -1566,14 +1566,14 @@ def test_confirm_attempt_brute_force_still_invalidates_own_claim(tmp_path):
     a._load_identity_map()
     a._write_outbox = AsyncMock()  # claim sends a code to the target bridge
     asyncio.run(a._cmd_unified_identity_claim(
-        "imsg", {"sender": "user@example.com"}, "talk~ronny"))
+        "imsg", {"sender": "user@example.com"}, "talk~alex"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
     wrong = 0
     for _ in range(a.IDENTITY_CONFIRM_MAX_ATTEMPTS):
         while f"{wrong:06d}" == code:
             wrong += 1
-        result = a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, f"{wrong:06d}")
+        result = a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, f"{wrong:06d}")
         wrong += 1
         assert "invalid" in result.lower() or "unknown" in result.lower()
     # The claim is invalidated and the deletion is persisted.
@@ -1587,19 +1587,19 @@ def test_set_username(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
     a._load_identity_map()
-    a._cmd_unified_set_username("imsg", {"sender": "user@example.com"}, "Ronny P.")
+    a._cmd_unified_set_username("imsg", {"sender": "user@example.com"}, "Alex P.")
     person = a._resolve_identity("imsg", "user@example.com")
-    assert a._usernames.get(person) == "Ronny P."
+    assert a._usernames.get(person) == "Alex P."
 
 
 def test_username_persist_roundtrip(tmp_path):
     """Phase 4: usernames survive save→load roundtrip."""
     a = _make_adapter(tmp_path)
-    a._usernames = {"ronny": "Ronny P."}
+    a._usernames = {"alex": "Alex P."}
     a._save_usernames()
     a._usernames = {}
     a._load_usernames()
-    assert a._usernames["ronny"] == "Ronny P."
+    assert a._usernames["alex"] == "Alex P."
 
 
 def test_status_lists_merged_addresses_and_username(tmp_path):
@@ -1609,15 +1609,15 @@ def test_status_lists_merged_addresses_and_username(tmp_path):
     a._load_unified_threads()
     a._load_identity_map()
     a._load_usernames()
-    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~ronny"))
+    asyncio.run(a._cmd_unified_identity_claim("imsg", {"sender": "user@example.com"}, "talk~alex"))
     claim_id = next(iter(a._pending_claims))
     code = a._pending_claims[claim_id]["code"]
-    a._cmd_unified_identity_confirm("talk", {"sender": "ronny"}, code)
-    a._cmd_unified_set_username("imsg", {"sender": "user@example.com"}, "Ronny P.")
+    a._cmd_unified_identity_confirm("talk", {"sender": "alex"}, code)
+    a._cmd_unified_set_username("imsg", {"sender": "user@example.com"}, "Alex P.")
     status = a._cmd_unified_status("imsg", {"sender": "user@example.com"})
-    assert "Ronny P." in status
+    assert "Alex P." in status
     assert "user@example.com" in status
-    assert "ronny" in status
+    assert "alex" in status
 
 
 # ── Unified handles ───────────────────────────────────────────
@@ -1627,9 +1627,9 @@ def test_resolve_unified_handle(tmp_path):
     """Phase 1: _resolve_unified_handle returns unified~<username>
     when a display name is set, else falls back to unified~<user_id>."""
     a = _make_adapter(tmp_path)
-    a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
+    a._identity_map = {"alex": {"wrappers": {"imsg": "user@example.com"},
                                  "aliases": ["user@example.com"]}}
-    a._usernames = {"ronny": "DisplayName"}
+    a._usernames = {"alex": "DisplayName"}
     # Username gesetzt → unified~DisplayName
     assert a._resolve_unified_handle("imsg", "user@example.com") == "unified~DisplayName"
     # Kein Username → Fallback auf rohes Handle
@@ -1659,15 +1659,15 @@ def test_relay_uses_unified_handle(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
-                                 "aliases": ["user@example.com", "ronny"]}}
-    a._usernames = {"ronny": "DisplayName"}
+    a._identity_map = {"alex": {"wrappers": {"imsg": "user@example.com"},
+                                 "aliases": ["user@example.com", "alex"]}}
+    a._usernames = {"alex": "DisplayName"}
     a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     a.handle_message = AsyncMock()
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "user@example.com", "sender_name": "Ronny", "text": "Hallo",
+            "sender": "user@example.com", "sender_name": "Alex", "text": "Hallo",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
     asyncio.run(run())
@@ -1695,7 +1695,7 @@ def test_unified_command_requires_authorized_sender(tmp_path):
     a = _make_adapter(tmp_path)
     # NOT allow_all — must hit is_user_allowed and be denied.
     a._extra["allow_all"] = "false"
-    a._extra["allowed_users"] = "ronny"
+    a._extra["allowed_users"] = "alex"
     a._load_unified_threads()
     a._load_pending_claims()
     a.handle_message = AsyncMock()
@@ -1734,7 +1734,7 @@ def test_unified_command_allowed_for_authorized_sender(tmp_path):
     """
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "false"
-    a._extra["allowed_users"] = "ronny"
+    a._extra["allowed_users"] = "alex"
     a._load_unified_threads()
     a._load_pending_claims()
     a.handle_message = AsyncMock()
@@ -1750,7 +1750,7 @@ def test_unified_command_allowed_for_authorized_sender(tmp_path):
         await a._process_incoming(
             "imsg",
             {
-                "sender": "ronny",  # authorized
+                "sender": "alex",  # authorized
                 "text": "/unified identity claim imsg~victim",
                 "chat": {"id": "u1", "type": "direct"},
             },
@@ -1808,7 +1808,7 @@ def test_protokoll_open_rejects_path_traversal_in_sitzung(tmp_path):
     a._unified_threads = {
         "Team1": {
             "name": "Team1",
-            "created_by": "ronny",
+            "created_by": "alex",
             "members": {},
             "aliases": [],
             "mode": "participant",
@@ -1818,7 +1818,7 @@ def test_protokoll_open_rejects_path_traversal_in_sitzung(tmp_path):
     a._save_unified_threads()
     # Attempt to open with a traversal sitzung name.
     result = a._cmd_unified_protokoll_open(
-        "imsg", {"sender": "ronny"}, "Team1", "../../evil"
+        "imsg", {"sender": "alex"}, "Team1", "../../evil"
     )
     # Must be rejected — no session stored, error reported.
     assert "invalid" in result.lower() or "reject" in result.lower() \
@@ -1843,7 +1843,7 @@ def test_protokoll_close_rejects_path_traversal_in_sitzung(tmp_path):
     a._unified_threads = {
         "Team1": {
             "name": "Team1",
-            "created_by": "ronny",
+            "created_by": "alex",
             "members": {},
             "aliases": [],
             "mode": "participant",
@@ -1854,11 +1854,11 @@ def test_protokoll_close_rejects_path_traversal_in_sitzung(tmp_path):
     # Simulate a maliciously stored sitzung name (defence-in-depth: close
     # must sanitize even when open already accepted the bad name).
     a._unified_threads["Team1"]["protokoll"] = {
-        "name": "../../evil", "opened_at": "x", "opened_by": "ronny",
+        "name": "../../evil", "opened_at": "x", "opened_by": "alex",
         "messages": [],
     }
     a._save_unified_threads()
-    result = a._cmd_unified_protokoll_close("imsg", {"sender": "ronny"}, "Team1")
+    result = a._cmd_unified_protokoll_close("imsg", {"sender": "alex"}, "Team1")
     root = a._bridge_dir.resolve()
     thread_dir = (a._bridge_dir / "protokoll" / "Team1").resolve()
     # The artifact must NOT exist anywhere outside the thread's protokoll dir.
@@ -1883,7 +1883,7 @@ def test_protokoll_open_strips_nested_separator(tmp_path):
     a._unified_threads = {
         "Team1": {
             "name": "Team1",
-            "created_by": "ronny",
+            "created_by": "alex",
             "members": {},
             "aliases": [],
             "mode": "participant",
@@ -1892,7 +1892,7 @@ def test_protokoll_open_strips_nested_separator(tmp_path):
     }
     a._save_unified_threads()
     result = a._cmd_unified_protokoll_open(
-        "imsg", {"sender": "ronny"}, "Team1", "sub/name"
+        "imsg", {"sender": "alex"}, "Team1", "sub/name"
     )
     # Either accepted with basename-only, or rejected — both are safe. If
     # accepted, the stored name must be the basename, and close must write
@@ -1901,7 +1901,7 @@ def test_protokoll_open_strips_nested_separator(tmp_path):
     if prot is not None:
         stored = prot.get("name", "")
         assert "/" not in stored, f"stored name must be basename-only: {stored!r}"
-        r2 = a._cmd_unified_protokoll_close("imsg", {"sender": "ronny"}, "Team1")
+        r2 = a._cmd_unified_protokoll_close("imsg", {"sender": "alex"}, "Team1")
         assert "closed" in r2.lower() or "artifact" in r2.lower()
         # Artifact at the leaf, no sub dir created.
         leaf = a._bridge_dir / "protokoll" / "Team1" / f"{stored}.md"
@@ -1939,7 +1939,7 @@ def test_identity_claim_does_not_leak_code_to_claimer(tmp_path):
 
     result = asyncio.run(
         a._cmd_unified_identity_claim(
-            "imsg", {"sender": "user@example.com"}, "talk~ronny"
+            "imsg", {"sender": "user@example.com"}, "talk~alex"
         )
     )
 
@@ -1957,8 +1957,8 @@ def test_identity_claim_does_not_leak_code_to_claimer(tmp_path):
         f"code must be sent to the target bridge 'talk', got {last_call.args[0]!r}"
     )
     # The chat_id arg is the full target identifier as passed by the claimer.
-    assert last_call.args[1] == "talk~ronny", (
-        f"code must be sent to the target id 'talk~ronny', got {last_call.args[1]!r}"
+    assert last_call.args[1] == "talk~alex", (
+        f"code must be sent to the target id 'talk~alex', got {last_call.args[1]!r}"
     )
     sent_text = last_call.kwargs.get("text", "") or (
         last_call.args[2] if len(last_call.args) > 2 else ""
@@ -1994,7 +1994,7 @@ def test_dedup_drops_duplicate_inbound(tmp_path):
     inbox.mkdir(parents=True)
     f = inbox / "m.json"
     msg = {
-        "sender": "ronny", "text": "Hallo", "id": "msg_dup",
+        "sender": "alex", "text": "Hallo", "id": "msg_dup",
         "chat": {"id": "u1", "type": "direct"},
     }
     f.write_text(json.dumps(msg), encoding="utf-8")
@@ -2020,7 +2020,7 @@ def test_dedup_id_less_message_stays_at_least_once(tmp_path):
     async def run():
         for _ in range(2):
             await a._process_incoming("imsg", {
-                "sender": "ronny", "text": "Hallo",  # no id
+                "sender": "alex", "text": "Hallo",  # no id
                 "chat": {"id": "u1", "type": "direct"},
             }, tmp_path / "x.json")
 

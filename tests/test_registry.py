@@ -159,7 +159,7 @@ def test_read_manifest_empty_file(tmp_path):
 
 def test_accepts_target_no_constraint_accepts_anything():
     m = BridgeManifest(name="x")  # no target_format
-    assert m.accepts_target("ronny@example.com")
+    assert m.accepts_target("alex@example.com")
     assert m.accepts_target("alice")
     assert m.accepts_target("+15551234567")
 
@@ -171,7 +171,7 @@ def test_accepts_target_empty_rejected():
 
 def test_accepts_target_email_ok():
     m = BridgeManifest(name="imsg", target_format=["email"])
-    assert m.accepts_target("ronny@example.com")
+    assert m.accepts_target("alex@example.com")
 
 
 def test_accepts_target_email_wrong():
@@ -196,7 +196,7 @@ def test_accepts_target_chat_id_ok():
 
 def test_accepts_target_multiple_formats():
     m = BridgeManifest(name="imsg", target_format=["email", "phone", "chat_id"])
-    assert m.accepts_target("ronny@example.com")
+    assert m.accepts_target("alex@example.com")
     assert m.accepts_target("+15551234567")
     assert m.accepts_target("alice")  # chat_id accepts anything non-empty
 
@@ -551,7 +551,7 @@ def test_validate_target_with_manifest(tmp_path):
         "name: imsg\ntarget_format: [email]\n", encoding="utf-8"
     )
     a._reconcile_registry_sync()
-    assert a._validate_target("imsg", "ronny@example.com") is True
+    assert a._validate_target("imsg", "alex@example.com") is True
     assert a._validate_target("imsg", "alice") is False
 
 

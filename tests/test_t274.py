@@ -68,7 +68,7 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
 def _mk_thread(tmp_path: Path, a: BridgeAdapter, name: str = "team") -> str:
     """Create a unified thread with 3 members on imsg/talk/a2a; returns name."""
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, name)
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, name)
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, name)
     a._cmd_unified_join("a2a", {"sender": "n1", "chat": {"id": "n1"}}, name)
     return name
@@ -105,7 +105,7 @@ def test_mirror_copies_stamp_shared_dedupe_key(tmp_path):
     a.handle_message = AsyncMock()
 
     receipt = _proc(a, "imsg", {
-        "sender": "ronny", "text": "Hallo alle", "id": "m1",
+        "sender": "alex", "text": "Hallo alle", "id": "m1",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "m1.json")
 
@@ -293,11 +293,11 @@ def test_mode_gate_receipts(tmp_path, mode, reason):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(tmp_path, a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, mode)
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, mode)
     a.handle_message = AsyncMock()
 
     receipt = _proc(a, "imsg", {
-        "sender": "ronny", "text": "kein mention", "id": "m1",
+        "sender": "alex", "text": "kein mention", "id": "m1",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "m1.json")
 
@@ -319,7 +319,7 @@ def test_regular_turn_receipt(tmp_path):
     a.handle_message = AsyncMock()
 
     receipt = _proc(a, "imsg", {
-        "sender": "ronny", "text": "@hermes bitte antworten", "id": "ok1",
+        "sender": "alex", "text": "@hermes bitte antworten", "id": "ok1",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "ok1.json")
 
@@ -345,11 +345,11 @@ def test_silent_flush_bundle_receipt(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(tmp_path, a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     r1 = _proc(a, "imsg", {
-        "sender": "ronny", "text": "eins", "id": "s1",
+        "sender": "alex", "text": "eins", "id": "s1",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "s1.json")
     assert r1["drop_reason"] == "silent_buffered"
@@ -358,7 +358,7 @@ def test_silent_flush_bundle_receipt(tmp_path):
     st = a._adaptive_state(name)
     st["digest_until"] = time.time() - 1
     r2 = _proc(a, "imsg", {
-        "sender": "ronny", "text": "zwei", "id": "s2",
+        "sender": "alex", "text": "zwei", "id": "s2",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "s2.json")
 
@@ -380,7 +380,7 @@ def test_adaptive_digest_buffer_receipt(tmp_path):
     st["cooldown_until"] = 0.0
 
     receipt = _proc(a, "imsg", {
-        "sender": "ronny", "text": "hi", "id": "a1",
+        "sender": "alex", "text": "hi", "id": "a1",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "a1.json")
 
@@ -394,7 +394,7 @@ def test_t100_duplicate_receipt(tmp_path):
     a._extra["allow_all"] = "true"
     a.handle_message = AsyncMock()
     msg = {
-        "sender": "ronny", "text": "Hallo", "id": "dup1",
+        "sender": "alex", "text": "Hallo", "id": "dup1",
         "chat": {"id": "u1", "type": "direct"},
     }
     _proc(a, "imsg", msg, tmp_path / "d1.json")
@@ -411,7 +411,7 @@ def test_group_no_mention_receipt(tmp_path):
     a.handle_message = AsyncMock()
 
     receipt = _proc(a, "imsg", {
-        "sender": "ronny", "text": "blabla", "id": "g1",
+        "sender": "alex", "text": "blabla", "id": "g1",
         "chat": {"id": "g-c", "type": "group", "name": "Leute"},
     }, tmp_path / "g1.json")
 
@@ -479,7 +479,7 @@ def test_receipt_jsonl_shape(tmp_path):
     a.handle_message = AsyncMock()
 
     _proc(a, "imsg", {
-        "sender": "ronny", "text": "moin", "id": "shape1",
+        "sender": "alex", "text": "moin", "id": "shape1",
         "chat": {"id": "u1", "type": "direct"},
     }, tmp_path / "shape1.json")
 
@@ -500,7 +500,7 @@ def test_receipt_cap_trims_history(tmp_path):
     a.handle_message = AsyncMock()
     for i in range(a.DELIVERY_RECEIPT_CAP + 10):
         _proc(a, "imsg", {
-            "sender": "ronny", "text": f"m{i}", "id": f"c{i}",
+            "sender": "alex", "text": f"m{i}", "id": f"c{i}",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / f"c{i}.json")
     lines = _receipt_path(a, "imsg").read_text(

@@ -218,7 +218,7 @@ def test_reply_map_entry_has_ts_when_registered(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "Hallo", "id": "msg_abc",
+            "sender": "alex", "text": "Hallo", "id": "msg_abc",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
 
@@ -299,14 +299,14 @@ def test_adaptive_cooldown_blocks_immediate_flush(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     # Force the thread into digesting with the digest window elapsed
     # (flush is due) BUT a cooldown still active.
     st = a._adaptive_state("projekt")
     st["state"] = "digesting"
-    st["buffer"] = [{"ts": time.time() - 5, "sender": "ronny", "text": "msg 0"}]
+    st["buffer"] = [{"ts": time.time() - 5, "sender": "alex", "text": "msg 0"}]
     st["digest_until"] = time.time() - 1  # flush is due
     st["cooldown_until"] = time.time() + 100  # but in cooldown
     a._save_unified_threads()
@@ -317,7 +317,7 @@ def test_adaptive_cooldown_blocks_immediate_flush(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "msg 1",
+            "sender": "alex", "text": "msg 1",
             "chat": {"id": "u1", "type": "direct"},
         }, inbox_file)
 
@@ -337,12 +337,12 @@ def test_adaptive_flushes_after_cooldown_elapsed(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     st = a._adaptive_state("projekt")
     st["state"] = "digesting"
-    st["buffer"] = [{"ts": time.time() - 5, "sender": "ronny", "text": "msg 0"}]
+    st["buffer"] = [{"ts": time.time() - 5, "sender": "alex", "text": "msg 0"}]
     st["digest_until"] = time.time() - 1  # flush is due
     st["cooldown_until"] = time.time() - 1  # cooldown elapsed
     a._save_unified_threads()
@@ -353,7 +353,7 @@ def test_adaptive_flushes_after_cooldown_elapsed(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "msg 1",
+            "sender": "alex", "text": "msg 1",
             "chat": {"id": "u1", "type": "direct"},
         }, inbox_file)
 
@@ -495,8 +495,8 @@ def test_run_cleanup_purges_expired_claims(tmp_path):
     expired_id = "deadbeef"
     a._pending_claims[expired_id] = {
         "code": "123456",
-        "source": "imsg:ronny",
-        "target": "talk~ronny",
+        "source": "imsg:alex",
+        "target": "talk~alex",
         "expires": time.time() - 10,  # already expired
         "attempts": 0,
     }

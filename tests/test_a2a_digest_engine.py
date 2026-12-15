@@ -1707,4 +1707,3 @@ def test_legacy_progress_unmatched_id_is_carried_forward(tmp_path):
     assert sorted(e["id"] for e in d.take_legacy_pending()) == ["m1", "t1"]
     doc = json.loads(tomb.read_text("utf-8"))
     assert orphan in doc["recovered"]
-
