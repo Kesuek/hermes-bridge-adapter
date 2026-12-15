@@ -1,8 +1,9 @@
-"""T-184: manifest agent_instructions rider on the per-bridge footer.
+"""Manifest agent_instructions rider on the per-bridge footer.
 
 Wrapper/operator-owned context lines that ride under the routing footer
 of NORMAL per-bridge dispatches only — unified threads are exempt
-(Ronny 2026-12-08). Caps: 3 lines / 500 chars, overflow warns + truncates.
+(operator decision 2026-12-08). Caps: 3 lines / 500 chars, overflow
+warns + truncates.
 """
 
 import asyncio

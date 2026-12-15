@@ -1,6 +1,6 @@
 """BridgeRunner — assembles manifest, status, inbox/outbox loops for a bridge.
 
-Extracted from imsg-wrapper / talk-wrapper (T-090). A wrapper provides only
+Extracted from imsg-wrapper / talk-wrapper. A wrapper provides only
 platform hooks; the runner owns the lifecycle:
 
     runner = BridgeRunner(

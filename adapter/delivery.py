@@ -40,16 +40,16 @@ from .config import (
 logger = logging.getLogger("adapter")
 
 class DeliveryMixin:
-    # ── Reply map (T-060) ────────────────────────────────────────────────
+    # ── Reply map ────────────────────────────────────────────────────────
 
-    # T-078: entries older than the TTL are pruned on save so the map
+    # Entries older than the TTL are pruned on save so the map
     # doesn't grow unbounded (each inbound appends, each save rewrites the
     # whole file → O(n²) over time). A hard cap drops the oldest entries
     # if the map still exceeds CAP after pruning (second safety net).
     REPLY_MAP_TTL = 7 * 86400  # 7 days
     REPLY_MAP_CAP = 5000
 
-    # ── Deliver receipts (T-274 P5) ──────────────────────────────────
+    # ── Deliver receipts ─────────────────────────────────────────────
     #
     # Every inbound MESSAGE path either dispatches a turn or drops. The
     # outcome is returned by ``_process_incoming`` and appended to
@@ -58,13 +58,13 @@ class DeliveryMixin:
     # ``delivered_to_agent: true`` (``drop_reason`` null); every adapter-
     # level drop → ``false`` plus a ``drop_reason``.
     #
-    # Receipt reasons (T-274 P5): dedupe_key_seen | duplicate_id |
+    # Receipt reasons: dedupe_key_seen | duplicate_id |
     # missing_sender | mode_reactive_no_mention | mode_off |
     # silent_buffered | protokoll_collected |
     # adaptive_digest_buffered | adaptive_frequency_buffered |
     # group_no_mention. Reactions and /unified commands have their own
     # reply/ack semantics → no receipt (documented, returns None).
-    # (T-183 P3: a2a_digest_buffered is gone with the core-side a2a
+    # (a2a_digest_buffered is gone with the core-side a2a
     # digest — the wrapper coalesces BEFORE the inbox write, so the core
     # sees only single-message or bundle files and always receipts the
     # generic outcome.)
@@ -143,7 +143,7 @@ class DeliveryMixin:
     def _save_reply_map(self) -> None:
         """Persist the reply map to ``reply_map.json`` (atomic write).
 
-        T-078: prune entries older than ``REPLY_MAP_TTL`` (default 7 days)
+        prune entries older than ``REPLY_MAP_TTL`` (default 7 days)
         so the map doesn't grow unbounded — each inbound appends an entry
         and each save rewrites the whole file, so an unbounded map is
         O(n²) over time. A hard cap (``REPLY_MAP_CAP``) drops the oldest
@@ -155,9 +155,10 @@ class DeliveryMixin:
             return
         now = time.time()
         ttl = self.REPLY_MAP_TTL
-        # T-078: prune entries older than the TTL. Entries without a ``ts``
-        # stamp (legacy data written before T-078) are kept as-is — pruning
-        # them would silently drop pre-existing reply chains. New inbound
+        # Prune entries older than the TTL. Entries without a ``ts``
+        # stamp (legacy data written before the TTL prune) are kept as-is —
+        # pruning them would silently drop pre-existing reply chains. New
+        # inbound
         # registrations always stamp ``ts`` (see _process_incoming).
         pruned = {
             k: v for k, v in self._reply_map.items()
@@ -210,7 +211,7 @@ class DeliveryMixin:
             return False
 
     def _resolve_reply_to(self, reply_to: str | None) -> str | None:
-        """Resolve a gateway_msg_id reply_to to the bridge-local id (T-060).
+        """Resolve a gateway_msg_id reply_to to the bridge-local id.
 
         If ``reply_to`` is a known gateway_msg_id in the reply map, return
         the stored ``local_msg_id`` (the bridge-local message id the wrapper
@@ -222,12 +223,13 @@ class DeliveryMixin:
         return reply_to
 
     def _agent_instructions_footer(self, bridge: str) -> str | None:
-        """Labeled agent-instructions line from the manifest (T-184).
+        """Labeled agent-instructions line from the manifest.
 
         Returns ``[Instructions (bridge <name>): line1 · line2]`` or None.
         Rides ONLY on the normal per-bridge dispatch footer (unified
-        threads are exempt — Ronny 2026-12-08). Wrapper-owned context in
-        the same trust class as the sender claim; no grant semantics.
+        threads are exempt — operator decision 2026-12-08). Wrapper-owned
+        context in the same trust class as the sender claim; no grant
+        semantics.
         """
         manifest = self._manifests.get(bridge)
         lines = getattr(manifest, "agent_instructions", None) if manifest else None
@@ -267,14 +269,14 @@ class DeliveryMixin:
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         """Write an outgoing text message to the outbox.
 
-        Routing fallback (T-053): if the target isn't routable — the bridge
+        Routing fallback: if the target isn't routable — the bridge
         prefix isn't registered, or the target doesn't match the bridge's
         ``target_format`` — no outbox file is written. Instead a
         ``SendResult(success=False, error=...)`` is returned with a clear
         message so the caller (agent) can correct the addressing instead of
         silently dropping or misrouting the message.
 
-        Unified threads (T-058): a target of the form ``unified~<name>`` is
+        Unified threads: a target of the form ``unified~<name>`` is
         special-cased *before* bridge resolution — the message is multicast
         to every member's own routable address (one outbox JSON per member
         bridge), so a single agent reply reaches all bridges sharing the
@@ -285,9 +287,9 @@ class DeliveryMixin:
         else:
             text = str(content)
 
-        # Unified multicast (T-058): must run before _resolve_bridge_or_none,
+        # Unified multicast: must run before _resolve_bridge_or_none,
         # since "unified" is not a registered bridge prefix and would
-        # otherwise trigger the T-053 routing fallback.
+        # otherwise trigger the routing fallback.
         if chat_id.startswith("unified~"):
             name = chat_id.split("~", 1)[1]
             thread = self._unified_threads.get(name)
@@ -309,11 +311,11 @@ class DeliveryMixin:
             results = []
             resolved_reply_to = self._resolve_reply_to(reply_to)
             # Agent replies into a unified thread are prefixed with the
-            # agent's handle (T-066) so recipients see "[Felix] ..." not an
+            # agent's handle so recipients see "[Felix] ..." not an
             # anonymous message.
             agent_text = f"[{self._agent_handle}] {text}" if text else text
             for member in members.values():
-                # T-062: a member may have multiple bridge addresses (the
+                # A member may have multiple bridge addresses (the
                 # same person joined from several bridges). Multicast to
                 # the primary address AND every merged address, deduping
                 # so a duplicate address (shouldn't happen, but defensive)
@@ -354,7 +356,7 @@ class DeliveryMixin:
             )
 
         # Extract the target portion (after "<bridge>~") for format validation.
-        # The ~ separator (T-056) keeps the bridge prefix out of the target
+        # The ~ separator keeps the bridge prefix out of the target
         # so it can't mask an invalid target (e.g. a digit in the prefix
         # satisfying the ``phone`` digit check).
         target_part = chat_id.split("~", 1)[1] if "~" in chat_id else chat_id
@@ -487,7 +489,7 @@ class DeliveryMixin:
 
         The rglob/stat sweep over media/ and outbox/ is blocking I/O — it
         runs in a worker thread via ``asyncio.to_thread`` so the event loop
-        is never stalled (T-088). The claim sweep itself is dict work on
+        is never stalled. The claim sweep itself is dict work on
         already-loaded state plus one atomic JSON write; keeping it in the
         coroutine preserves the exact ordering with concurrent
         ``_save_pending_claims()`` writers.
@@ -496,7 +498,7 @@ class DeliveryMixin:
         if not self._bridge_dir:
             return
 
-        # T-089: sweep expired pending identity claims. Previously expired
+        # Sweep expired pending identity claims. Previously expired
         # claims lingered in the dict (and pending_claims.json) until the
         # next confirm attempt happened to touch them; the periodic cleanup
         # purges them proactively so the persistence file does not grow with
@@ -515,10 +517,11 @@ class DeliveryMixin:
         await asyncio.to_thread(self._run_cleanup_sync)
 
     def _run_cleanup_sync(self) -> None:
-        """Blocking part of the cleanup — runs in a worker thread (T-088).
+        """Blocking part of the cleanup — runs in a worker thread.
 
         The rglob/stat/unlink sweep over media/ and outbox/ is identical to
-        the pre-T-088 ``_run_cleanup`` body; it has no ordering dependency
+        the former inline ``_run_cleanup`` body; it has no ordering
+        dependency
         on the event loop, so running it in a worker thread is equivalent.
         """
         now = time.time()
@@ -563,7 +566,7 @@ class DeliveryMixin:
     def _resolve_media_path(self, raw_path: str) -> Path | None:
         """Resolve a (possibly relative) attachment path to an absolute path.
 
-        Security (T-069): the resolved path is canonicalized and must stay
+        Security: the resolved path is canonicalized and must stay
         under ``bridge_dir``. Absolute paths and ``../``-traversal that escape
         the bridge directory are rejected (return None) so a crafted
         ``attachments.path`` like ``../../etc/passwd`` cannot be read.
@@ -594,7 +597,7 @@ class DeliveryMixin:
         Returns the **relative** path (from bridge dir) on success, or None
         if the source file doesn't exist or can't be copied.
 
-        Security (T-070): the source path is canonicalized and must stay under
+        Security: the source path is canonicalized and must stay under
         ``bridge_dir`` — a crafted ``source_path`` (e.g. from an outbox
         message) cannot copy arbitrary files from outside the bridge tree.
         """
@@ -637,7 +640,7 @@ class DeliveryMixin:
     def _resolve_bridge(self, chat_id: str) -> str:
         """Determine which bridge a chat_id belongs to (defaults to first).
 
-        The bridge-target separator is ``~`` (T-056): a chat_id of the form
+        The bridge-target separator is ``~``: a chat_id of the form
         ``<bridge>~<target>`` routes to that bridge if its prefix is
         registered. ``~`` was chosen so it does not collide with any target
         format (email, phone, chat_id) or the platform separator ``:`` used
@@ -654,8 +657,8 @@ class DeliveryMixin:
 
         Unlike :meth:`_resolve_bridge`, this does NOT fall back to a default
         bridge. Returns the bridge only when the ``<bridge>~`` prefix is an
-        actually registered bridge (routing fallback / T-053). The bridge-
-        target separator is ``~`` (T-056).
+        actually registered bridge (routing fallback). The bridge-
+        target separator is ``~``.
         """
         if "~" in chat_id:
             prefix, _, _ = chat_id.partition("~")
@@ -674,7 +677,7 @@ class DeliveryMixin:
 
         Permissive by design: if the bridge has no manifest or declares no
         ``target_format``, we accept anything (the full routing fallback —
-        T-053 — decides what happens when validation fails).
+        decides what happens when validation fails).
         """
         manifest = self._manifests.get(bridge)
         if manifest is None:
@@ -689,7 +692,7 @@ class DeliveryMixin:
     ) -> SendResult:
         """Write a JSON file to the outbox directory.
 
-        ``metadata`` (T-274 P2) rides the outbox JSON's ``metadata`` field —
+        ``metadata`` rides the outbox JSON's ``metadata`` field —
         mirror copies pass a ``{"dedupe_key": ...}``; plain sends keep ``{}``.
         """
         outbox_dir = self._bridge_dir / "outbox" / bridge
@@ -732,7 +735,7 @@ class DeliveryMixin:
         return any(p.search(text) for p in patterns)
 
     def _is_user_allowed(self, bridge: str, user_id: str) -> bool:
-        """Authorization check for a sender on a given bridge (T-074).
+        """Authorization check for a sender on a given bridge.
 
         Delegates to the per-bridge ``BridgeConfig.is_user_allowed`` so the
         allow-list semantics match what the gateway framework uses for

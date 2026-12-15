@@ -9,7 +9,7 @@ dedup so nothing is delivered twice.
 
 Platform logic lives HERE (API calls, field mapping); the shared bridge
 contract (manifest, status, last_seen, inbox/outbox) lives in the
-hermes_bridge_sdk package (T-090).
+hermes_bridge_sdk package.
 
 Verified Talk API (Nextcloud 34.0.2 / Talk 24.0.3):
   - Room list : GET {HOST}/ocs/v2.php/apps/spreed/api/v4/room?format=json
@@ -213,7 +213,7 @@ def poll_once(last_seen: dict) -> dict:
                 continue
             try:
                 write_inbox_private(BRIDGE, build_inbox_msg(raw, room_name, token, chat_type))
-                # T-100: persist the frontier immediately after each write.
+                # persist the frontier immediately after each write.
                 # A crash between write and save would otherwise re-poll the
                 # same messages and — with the SDK's per-write UUID stamp —
                 # generate fresh ids, defeating the adapter's dedup. The

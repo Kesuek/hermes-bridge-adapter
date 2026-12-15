@@ -1,4 +1,4 @@
-"""Tests for the a2a digest distribution (T-061E → T-183 P3).
+"""Tests for the a2a digest distribution.
 
 Since P3 the a2a digest lives in the WRAPPER (SDK engine
 ``wrappers/hermes_bridge_sdk/a2a_digest.py``, covered in depth by
@@ -13,8 +13,8 @@ This file pins the core side of that contract:
   no buffered receipts) even if a client still sets the legacy env;
 - removal proof     — no digest symbols on the adapter;
 - bundle files      — an ordinary inbox JSON bundle dispatches as ONE
-  routable turn (T-061G: reply_expected=False via the service match);
-- T-274 layers      — the ingest ledger and the generic inbound_rules
+  routable turn (reply_expected=False via the service match);
+- ledger layers     — the ingest ledger and the generic inbound_rules
   echo hook are independent of the digest and keep firing.
 """
 import asyncio
@@ -133,7 +133,7 @@ def test_legacy_digest_env_is_ignored_no_buffering(tmp_path, monkeypatch):
 
 def test_bundle_file_dispatches_as_one_routable_turn(tmp_path):
     """A bundle inbox file (the wrapper engine's exact shape) is ONE turn:
-    routable session (a2a~<peer>), T-061G silence semantics, and the
+    routable session (a2a~<peer>), silence semantics, and the
     generic dispatch path's routing context."""
     a = _make_adapter(tmp_path)
     _with_manifest(a, "a2a", "a2a-service")
@@ -156,7 +156,7 @@ def test_bundle_file_dispatches_as_one_routable_turn(tmp_path):
             "attachments": [],
             "reply_to": None,
             "metadata": {"a2a_digest": True, "a2a_digest_count": 2,
-                         "dedupe_key": bundle_id},  # engine-stamped (T-274)
+                         "dedupe_key": bundle_id},  # engine-stamped
         }, tmp_path / "bundle.json")
 
     receipt = asyncio.run(run())
@@ -164,8 +164,8 @@ def test_bundle_file_dispatches_as_one_routable_turn(tmp_path):
     ev = a.handle_message.await_args.args[0]
     assert bundle_text in ev.text
     assert "Message from PEER, bridge a2a, reply to a2a~PEER" in ev.text
-    assert ev.source.chat_id == "a2a~PEER"  # T-061G: routable session
-    assert ev.reply_expected is False       # T-061G: silence legitimate
+    assert ev.source.chat_id == "a2a~PEER"  # routable session
+    assert ev.reply_expected is False       # silence legitimate
     assert receipt["delivered_to_agent"] is True
     assert receipt["drop_reason"] is None
     assert receipt["dedupe_key"] == bundle_id  # ledger keyed this bundle
@@ -174,7 +174,7 @@ def test_bundle_file_dispatches_as_one_routable_turn(tmp_path):
 
 def test_bundle_redelivery_is_dropped_by_the_ledger(tmp_path):
     """A replayed bundle file (crash-race redelivery, same engine-stamped
-    key) hits the persisted T-274 ledger and is dropped — one turn total."""
+    key) hits the persisted ledger and is dropped — one turn total."""
     a = _make_adapter(tmp_path)
     _with_manifest(a, "a2a", "a2a-service")
     a._extra["allow_all"] = "true"
@@ -196,10 +196,11 @@ def test_bundle_redelivery_is_dropped_by_the_ledger(tmp_path):
     r2 = asyncio.run(send())
     assert a.handle_message.await_count == 1  # still ONE turn
     assert r2["delivered_to_agent"] is False
-    assert r2["drop_reason"] == "dedupe_key_seen"  # T-274 layer, not T-100
+    # ledger layer, not the wrapper-id layer
+    assert r2["drop_reason"] == "dedupe_key_seen"
 
 
-# ── T-061G/T-274: echo layers unchanged by the digest deletion ───────
+# ── Echo layers unchanged by the digest deletion ─────────────────────
 
 
 def test_echo_marker_empty_payload_dropped(tmp_path):
@@ -238,13 +239,13 @@ def test_echo_marker_real_payload_delivered_stripped(tmp_path):
     event = a.handle_message.await_args[0][0]
     assert ("[a2a-service echo]") not in event.text
     assert "actual content" in event.text
-    # Agent-transport turns: intentional silence is legitimate (T-061G).
+    # Agent-transport turns: intentional silence is legitimate.
     assert event.reply_expected is False
 
 
 def test_echo_files_still_reach_the_ingest_ledger(tmp_path):
     """Echo-Doppelschicht: a relay-stamped echo copy's ingest ledger entry
-    was recorded BEFORE the rules drop (T-274 — the ledger saw it even
+    was recorded BEFORE the rules drop (the ledger saw it even
     though the turn never happened)."""
     a = _make_adapter(tmp_path)
     _with_manifest(a, "a2a", "a2a-service")

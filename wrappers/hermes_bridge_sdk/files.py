@@ -1,7 +1,7 @@
 """File-level helpers: private writes, manifest, status, dedup state, inbox.
 
-Shared by all wrappers (extracted from imsg-wrapper / talk-wrapper, T-090).
-Every write goes through ``write_private`` (0600, T-071); inbox messages are
+Shared by all wrappers (extracted from imsg-wrapper / talk-wrapper).
+Every write goes through ``write_private`` (0600); inbox messages are
 kept 0600 for consistency.
 """
 
@@ -21,14 +21,14 @@ def bridge_dir() -> Path:
 
 
 def write_private(path: Path, content: str) -> None:
-    """Write a file atomically with 0600 perms (T-071 + T-094).
+    """Write a file atomically with 0600 perms.
 
     Atomic via temp + ``os.replace`` (a concurrent reader — e.g. the
     adapter's inbox poller — sees either the old or the new file, never
-    a torn write; T-094). The temp name carries a uuid component (the
-    T-079 pattern from ``adapter._atomic_write_json``) so concurrent
+    a torn write). The temp name carries a uuid component (the
+    ``adapter._atomic_write_json`` pattern) so concurrent
     writers never collide and the ``*.json`` glob never matches the
-    temp. 0600 chmod (T-071) enforces privacy regardless of umask:
+    temp. 0600 chmod enforces privacy regardless of umask:
     state/status/manifest files may carry tokens or routing secrets.
     """
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
@@ -55,7 +55,7 @@ def write_manifest(
     capabilities: list,
     manifest_file: Path | None = None,
 ) -> Path:
-    """Write the registry manifest so the adapter registers this bridge (T-050)."""
+    """Write the registry manifest so the adapter registers this bridge."""
     manifest_file = manifest_file or bridge_dir() / "registry" / f"{bridge}.yaml"
     manifest_file.parent.mkdir(parents=True, exist_ok=True)
     content = (
@@ -114,7 +114,7 @@ def save_last_seen(state: dict, state_file: Path) -> None:
 def write_inbox_private(bridge: str, data: dict, inbox_dir: Path | None = None) -> Path:
     """Atomically write an inbox message as 0600 JSON. Returns the path.
 
-    T-100: stamps ``data["id"]`` with the same id used for the filename
+    Stamps ``data["id"]`` with the same id used for the filename
     when the payload carries none — the adapter's inbound dedup
     (``dedup_map.json``) keys on ``id``/``message_id``, so a wrapper
     without a platform-native id still gets a stable per-message id
@@ -137,7 +137,7 @@ def write_inbox(bridge: str, data: dict, inbox_dir: Path | None = None) -> Path:
 
 
 def strip_bridge_prefix(target: str, bridge: str) -> str:
-    """Strip a leading ``<bridge>~`` (T-056) or legacy ``<bridge>:`` prefix.
+    """Strip a leading ``<bridge>~`` or legacy ``<bridge>:`` prefix.
 
     The wrapper stays agnostic of the addressing convention: the adapter
     builds the full reply address; the wrapper only needs the raw target.

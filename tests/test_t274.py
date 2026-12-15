@@ -1,4 +1,4 @@
-"""Tests for T-274: mirror dedupe_key + deliver receipts.
+"""Tests for mirror dedupe_key + deliver receipts.
 
 P2 — every unified-thread mirror copy carries a stable ``metadata.dedupe_key``
 (hash of the dispatched gateway_msg_id, propagated verbatim on later hops);
@@ -421,8 +421,8 @@ def test_group_no_mention_receipt(tmp_path):
 
 
 def test_a2a_bundle_and_echo_reach_ingest_ledger(tmp_path):
-    """T-183 P3: a2a traffic is wrapper-digested, so the core sees only
-    single-or-bundle files. The ingest ledger layer (T-274) is INDEPENDENT
+    """The a2a traffic is wrapper-digested, so the core sees only
+    single-or-bundle files. The ingest ledger layer is INDEPENDENT
     of the digest and stays double-entry: the wrapper-engine bundle is
     keyed + delivered as one turn, and a relay-stamped echo copy is keyed
     + dropped — the ledger saw both."""

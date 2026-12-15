@@ -4,7 +4,7 @@ test-wrapper — Simulated bridge adapter wrapper for testing.
 
 Registers a test bridge via a manifest (registry/<name>.yaml), writes a
 message into the inbox, reads the outbox, and reports status. Demonstrates
-the full bridge lifecycle (T-050) without needing a real external service.
+the full bridge lifecycle without needing a real external service.
 
 Usage:
   test-wrapper.py register <name>   # write manifest (register bridge)

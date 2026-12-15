@@ -63,7 +63,7 @@ def _register_platform():
     # Leave registry as found; Hermes manages it at runtime.
 
 
-# ── Task 1: Manifest loader ─────────────────────────────────────────
+# ── Manifest loader ─────────────────────────────────────────────────
 
 
 def test_load_manifest_valid():
@@ -154,7 +154,7 @@ def test_read_manifest_empty_file(tmp_path):
         read_manifest(p)
 
 
-# ── Task 1/3: accepts_target ─────────────────────────────────────────
+# ── accepts_target ──────────────────────────────────────────────────
 
 
 def test_accepts_target_no_constraint_accepts_anything():
@@ -201,7 +201,7 @@ def test_accepts_target_multiple_formats():
     assert m.accepts_target("alice")  # chat_id accepts anything non-empty
 
 
-# ── Task 2: scan_registry ─────────────────────────────────────────────
+# ── scan_registry ────────────────────────────────────────────────────
 
 
 def test_scan_registry_finds_new_bridge(tmp_path):
@@ -269,7 +269,7 @@ def test_scan_registry_skips_traversal_name_manifest(tmp_path):
     assert set(found) == {"good"}
 
 
-# ── Task 2/4: reconcile_registry via BridgeAdapter ────────────────────
+# ── reconcile_registry via BridgeAdapter ─────────────────────────────
 
 
 def _make_adapter(tmp_path: Path) -> BridgeAdapter:
@@ -366,7 +366,7 @@ def test_reconcile_traversal_name_stays_unregistered(tmp_path):
 
 
 def test_poll_all_picks_up_newly_registered_bridge(tmp_path):
-    """Task 4: a bridge added to the registry is polled on the next cycle."""
+    """A bridge added to the registry is polled on the next cycle."""
     a = _make_adapter(tmp_path)
     reg = a._bridge_dir / "registry"
     reg.mkdir()
@@ -565,7 +565,7 @@ def test_validate_target_no_manifest_is_permissive(tmp_path):
     assert a._validate_target("imsg", "anything") is True
 
 
-# ── Task 4: connect() boots from registry, no inbox scan ─────────────
+# ── connect() boots from registry, no inbox scan ─────────────────────
 
 
 def test_connect_with_registry(tmp_path):

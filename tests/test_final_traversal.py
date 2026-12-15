@@ -1,6 +1,6 @@
 """Final-review verification: thread-name path traversal on protokoll close.
 
-T-076 hardened the *sitzung name* via ``_safe_protokoll_name``, but the
+The *sitzung name* is hardened via ``_safe_protokoll_name``, but the
 thread *name* flows into ``_protokoll_dir(name)`` un-sanitized. A crafted
 thread name like ``../../evil`` escapes ``bridge_dir/protokoll/`` when a
 leader closes a protokoll session.

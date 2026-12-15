@@ -1,9 +1,9 @@
-"""T-180/T-182: bridge-qualified allowlist identities (``<bridge>~<sender>``).
+"""Bridge-qualified allowlist identities (``<bridge>~<sender>``).
 
-T-180 introduced the qualified sender id on every inbound ``SessionSource``
+Every inbound ``SessionSource`` carries the qualified sender id
 (``user_id = <bridge>~<sender>``) so per-bridge authorization became possible.
 
-T-182 (teknium review on PR #165859) aligned the plugin matcher with the
+(teknium review on PR #165859) aligned the plugin matcher with the
 core gateway gate (``authz_mixin._principal_matches_allowlist``): a
 QUALIFIED entry authorizes only the identical qualified id on that
 bridge; only a BARE entry keeps the legacy tolerance and matches its
@@ -41,14 +41,14 @@ def test_qualified_user_id_handles_empty():
     assert _qualified_user_id("mail", "") == ""
 
 
-# --- BridgeConfig.is_user_allowed: exact-qualified (T-182) ------------------
+# --- BridgeConfig.is_user_allowed: exact-qualified --------------------------
 
 def test_qualified_entry_matches_identical_qualified_id():
     assert _bridge("mail~sender@example.com").is_user_allowed("mail~sender@example.com")
 
 
 def test_qualified_entry_does_NOT_match_bare_id():
-    # T-182: a qualified entry binds its sender to its own bridge; callers
+    # A qualified entry binds its sender to its own bridge; callers
     # must pass the qualified form (the /unified gate does).
     assert not _bridge("mail~sender@example.com").is_user_allowed("sender@example.com")
 
@@ -60,8 +60,8 @@ def test_qualified_entry_is_bridge_scoped():
 
 
 def test_bare_entry_matches_qualified_id():
-    # Legacy tolerance: pre-T-180 bare lists keep working — a bare entry
-    # matches its sender on ANY bridge.
+    # Legacy tolerance: lists written before the qualifier keep working —
+    # a bare entry matches its sender on ANY bridge.
     assert _bridge("sender@example.com").is_user_allowed("mail~sender@example.com")
 
 

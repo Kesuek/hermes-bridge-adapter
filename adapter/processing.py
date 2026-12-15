@@ -422,7 +422,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
 
         # manifest agent_instructions ride ONLY on the normal
-        # per-bridge path — unified threads are exempt (Ronny 2026-12-08):
+        # per-bridge path — unified threads are exempt (operator decision 2026-12-08):
         # in a unified thread the agent speaks as one member, and a
         # per-message operation-mode banner would skew member behavior.
         # unified_name was fully resolved (incl. pause/active-switch) well

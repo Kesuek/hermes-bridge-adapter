@@ -59,7 +59,7 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
     return BridgeAdapter(cfg)
 
 
-# ── Task 1: persistence roundtrip ────────────────────────────────────
+# ── Persistence roundtrip ────────────────────────────────────────────
 
 
 def test_unified_threads_persist_roundtrip(tmp_path):
@@ -95,7 +95,7 @@ def test_unified_load_bad_json_is_empty(tmp_path, caplog):
     assert a._unified_threads == {}
 
 
-# ── Task 3: create / status / members / join / leave ─────────────────
+# ── create / status / members / join / leave ─────────────────────────
 
 
 def test_unified_create(tmp_path):
@@ -171,7 +171,7 @@ def test_unified_members_lists_member_user_ids(tmp_path):
     assert "anja" in text
 
 
-# ── Task 4: inbound virtual thread mapping ──────────────────────────
+# ── inbound virtual thread mapping ──────────────────────────────────
 
 
 def test_unified_inbound_maps_to_virtual_thread(tmp_path):
@@ -262,7 +262,7 @@ def test_unified_inbound_non_member_not_mapped(tmp_path):
     assert event.source.chat_id != "unified"
 
 
-# ── Task 5: multicast broadcast in send() ────────────────────────────
+# ── multicast broadcast in send() ────────────────────────────────────
 
 
 def test_send_unified_multicasts_to_all_members(tmp_path):
@@ -309,7 +309,7 @@ def test_send_unified_multicast_content(tmp_path):
     assert talk_data["text"] == "[hermes] Hallo alle"
 
 
-# ── Task 2: /unified command parser ──────────────────────────────────
+# ── /unified command parser ──────────────────────────────────────────
 
 
 def test_unified_command_help(tmp_path):
@@ -379,7 +379,7 @@ def test_unified_command_not_triggered_for_normal_message(tmp_path):
     a.handle_message.assert_awaited_once()
 
 
-# ── Task 6: mode field + help text ───────────────────────────────────
+# ── mode field + help text ───────────────────────────────────────────
 
 
 def test_unified_help_lists_commands(tmp_path):
@@ -1142,8 +1142,8 @@ def test_inbound_relays_to_other_members(tmp_path):
     data = json.loads(talk_files[0].read_text("utf-8"))
     # the relay uses the unified handle, not the wrapper-supplied
     # sender_name. With no username set the fallback is the raw user_id,
-    # so the relay reads "[ronny]" (the unified identity), not "[Ronny]"
-    # (the raw bridge identity the wrapper happened to supply).
+    # so the relay renders the unified identity lowercase, not the raw
+    # bridge identity the wrapper happened to supply.
     assert "[ronny]" in data["text"]
 
 
