@@ -65,6 +65,7 @@ from .ingress import IngressMixin
 from .buffers import BuffersMixin
 from .unified import UnifiedMixin
 from .delivery import DeliveryMixin
+from .funnel import FunnelMixin
 from .state import (
     _adaptive_restore,
     _adaptive_snapshot,
@@ -73,7 +74,7 @@ from .state import (
 )
 
 
-class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, BasePlatformAdapter):
+class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, BasePlatformAdapter):
     """Gateway platform adapter that polls JSON files from a bridge directory.
 
     Directory structure::
@@ -141,6 +142,12 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         self._seen_files: set[str] = set()
         self._parse_failures: dict[str, int] = {}  # quarantine counter
         self._reaction_handler: Optional[callable] = None
+
+        # Funnel transaction of the inbox row currently in the pipeline
+        # (adapter/funnel.py). ONE object per call — the phases report
+        # pending ledger stamps and the consumed flush batch into it, and
+        # the funnel orders the disposition (spec §6).
+        self._active_txn = None
 
         # Unified threads : {name → thread dict} loaded from disk.
         self._unified_threads: dict[str, dict] = {}
@@ -300,52 +307,16 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         self._mark_disconnected()
         logger.info("Bridge adapter disconnected")
 
-    async def _process_incoming(
-        self, bridge: str, data: dict, filepath: Path
-    ) -> dict | None:
-        """Funnel wrapper: two-phase dedupe ledger completion.
-
-        On any non-exception completion the pending pre-stamped key
-        promotes to confirmed (handled: turn, deliberate drop or internal
-        command); an exception releases the pending key so the retry
-        re-stamps it (at-least-once across the crash).
-        """
-        try:
-            receipt = await self._process_incoming_impl(bridge, data, filepath)
-        except asyncio.CancelledError:
-            self._release_pending_dedupe_key(self._active_pending_key)
-            self._active_pending_key = None
-            self._release_dispatched_ids()
-            self._rearm_entry_flush()
-            raise
-        except Exception:
-            self._release_pending_dedupe_key(self._active_pending_key)
-            self._active_pending_key = None
-            self._release_dispatched_ids()
-            self._rearm_entry_flush()
-            raise
-        self._promote_dedupe_key(self._active_pending_key)
-        self._active_pending_key = None
-        self._confirm_dispatched_ids()
-        ctx = self._entry_flush_context
-        if ctx and isinstance(receipt, dict) and not receipt.get(
-                "delivered_to_agent", True):
-            # a deterministic drop consumed the assembled bundle AFTER the
-            # flush emptied the buffer — re-arm instead of losing it
-            self._rearm_entry_flush()
-            return receipt
-        if ctx:
-            # the flush delivered: mark the batch as handed off (the durable
-            # point of no return), then remove its record
-            self._journal_mark_delivered(ctx.get("bid"))
-            self._journal_pop(ctx.get("bid"))
-        self._entry_flush_context = None
-        return receipt
-
     async def _process_incoming_impl(
         self, bridge: str, data: dict, filepath: Path
     ) -> dict | None:
         """Parse an inbox JSON file and dispatch as MessageEvent or reaction.
+
+        This is the row pipeline INSIDE the funnel transaction: every phase
+        reports what the row did (pending ledger stamps, the flush batch it
+        consumed) into ``self._txn()`` and returns a terminal receipt or
+        threads its outputs forward. No phase promotes, releases, unlinks or
+        pops on its own — the funnel orders those writes (spec §6 F4).
 
         Returns the deliver receipt for message paths —
         ``{"delivered_to_agent": bool, "drop_reason": str | None}`` — or
@@ -480,15 +451,14 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         local_mid = data.get("id") or data.get("message_id") or ""
         self._record_dispatched_id(bridge, local_mid)
         if local_mid:
-            self._active_pending_ids.add(f"{bridge}~{local_mid}")
+            self._txn().stamp_id(f"{bridge}~{local_mid}")
 
         await self.handle_message(event)
 
-        # Remove processed file
-        self._unlink_inbox_file(filepath)
-
         # The event passed every adapter-level gate and was handed to the
-        # gateway framework for an agent turn.
+        # gateway framework for an agent turn. The row is unlinked by the
+        # funnel AFTER the handoff's ordered writes (F1/F5: mark → confirms
+        # → unlink → pop) — never here.
         return self._write_delivery_receipt(
             bridge, data, filepath, delivered=True, reason=None,
             dedupe_key=receipt_key,
@@ -507,10 +477,10 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         sender = data.get("sender", "")
         if not sender:
             logger.warning("Inbox message missing 'sender', skipping %s", filepath)
-            # Unlink AND report: leaving the file in place would re-poll
+            # Terminal AND reported: leaving the file in place would re-poll
             # it forever (the row has no sender identity to act on) and
-            # re-emit a receipt on every restart sweep.
-            self._unlink_inbox_file(filepath)
+            # re-emit a receipt on every restart sweep. The funnel unlinks
+            # the row after the ledger confirmations (F5).
             return self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="missing_sender",
@@ -535,13 +505,12 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # finished without an exception — crash-safety now falls on the
         # two-phase ledger instead of silently consuming the message.
         inbound_dedupe_key = self._inbound_dedupe_key(data)
-        self._active_pending_key = inbound_dedupe_key or None
+        self._txn().stamp_key(inbound_dedupe_key)
         if self._is_seen_dedupe_key(inbound_dedupe_key):
             logger.info(
                 "Mirror copy suppressed: dedupe_key=%s bridge=%s",
                 inbound_dedupe_key, bridge,
             )
-            self._unlink_inbox_file(filepath)
             receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="dedupe_key_seen", dedupe_key=inbound_dedupe_key,
@@ -559,7 +528,6 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 "Duplicate inbound message suppressed: %s %s",
                 bridge, data.get("id") or data.get("message_id"),
             )
-            self._unlink_inbox_file(filepath)
             receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="duplicate_id",
@@ -582,7 +550,6 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # dropped echoes never enter thread bookkeeping.
         drop_reason, text = self._apply_inbound_rules(bridge, data, text)
         if drop_reason:
-            self._unlink_inbox_file(filepath)
             logger.info(
                 "Dropped by inbound_rules (reason=%s, bridge '%s'): %s",
                 drop_reason, bridge, filepath,
@@ -754,20 +721,17 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # (The call site only enters this phase with a truthy unified_name,
         # so no per-branch presence guard is needed.)
         if mode == "reactive" and not self._is_mentioned(text, bridge):
-            # Mention-gating like a group chat: drop the message and the
-            # inbox file so it isn't re-seen.
-            self._unlink_inbox_file(filepath)
+            # Mention-gating like a group chat: drop the message (the funnel
+            # unlinks the row after the ledger confirmations — F5).
             terminal = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="mode_reactive_no_mention",
             )
             return source, routing_ctx, receipt_key, text, terminal
         if mode == "off":
-            # Off: the agent gets nothing — no context, no turn. Drop
-            # the message and the inbox file. (Distinct from `silent`,
-            # which is the mute switch: the agent reads along via digest
-            # but never replies.)
-            self._unlink_inbox_file(filepath)
+            # Off: the agent gets nothing — no context, no turn. (Distinct
+            # from `silent`, which is the mute switch: the agent reads along
+            # via digest but never replies.)
             terminal = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="mode_off",
@@ -814,7 +778,6 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # confirm + drop, never double-log
                     self._record_dispatched_id(bridge, mid)
                     self._promote_dispatched_id(qualified_mid)
-                    self._unlink_inbox_file(filepath)
                     terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,
                         reason="protokoll_collected",
@@ -839,7 +802,6 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                 self._record_dispatched_id(bridge, mid)
                 # the collected entry is durable — confirm immediately
                 self._promote_dispatched_id(qualified_mid)
-                self._unlink_inbox_file(filepath)
                 terminal = self._write_delivery_receipt(
                     bridge, data, filepath, delivered=False,
                     reason="protokoll_collected",
@@ -920,7 +882,6 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             # buffering it a second time
             self._record_dispatched_id(bridge, mid)
             self._promote_dispatched_id(qualified_mid)
-            self._unlink_inbox_file(filepath)
             return text, self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="already_buffered",
@@ -967,7 +928,7 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             # for the bundle. The re-arm context (and the journal batch)
             # carries the PRE-note buffer only — the current row's own retry
             # re-delivers its text, never twice through the bundle.
-            self._arm_entry_flush(
+            self._txn().arm_flush(
                 unified_name, bid, pre, profile["digest_window"])
             return detail, None
         if act == "dispatch":
@@ -978,7 +939,6 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # of a double buffer.
         self._record_dispatched_id(bridge, mid)
         self._promote_dispatched_id(qualified_mid)
-        self._unlink_inbox_file(filepath)
         return text, self._write_delivery_receipt(
             bridge, data, filepath, delivered=False,
             reason=buffered_reason(detail),
@@ -1102,12 +1062,10 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # Mention gating for group chats
         if chat_type != "direct" and not self._is_mentioned(text, bridge):
             logger.debug("Not mentioned in group chat, skipping: %s", filepath)
-            # Remove the file so it isn't re-seen forever. _seen_files already
-            # marks it, so without the unlink a dropped group message stays in
-            # the inbox AND in _seen_files → never processed again until the
-            # gateway restarts (the "needs a restart" bug). Mirror the
-            # is_user_allowed path which also unlinks.
-            self._unlink_inbox_file(filepath)
+            # The row is terminal. Without the funnel's unlink it would stay
+            # in the inbox AND in _seen_files → never processed again until
+            # the gateway restarts (the "needs a restart" bug); the funnel
+            # does it after the ledger confirmations (F5).
             return self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="group_no_mention",

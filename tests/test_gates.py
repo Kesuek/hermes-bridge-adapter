@@ -346,15 +346,15 @@ def test_flush_on_entry_journals_and_arms_the_pre_note_buffer_only(tmp_path):
     seen = {}
 
     async def _handoff(event):
-        seen["ctx"] = a._entry_flush_context
+        seen["txn"] = a._active_txn
         seen["text"] = event.text
 
     a.handle_message = _handoff
     data, row = _row(a, "m800")
     rec = asyncio.run(a._process_incoming("imsg", data, row))
     assert rec["delivered_to_agent"] is True
-    assert [e["text"] for e in seen["ctx"]["entries"]] == ["OLD"]
-    assert "OLD" in seen["text"] and "m800" not in str(seen["ctx"])
+    assert [e["text"] for e in seen["txn"].flush["entries"]] == ["OLD"]
+    assert "OLD" in seen["text"] and "m800" not in str(seen["txn"].flush)
     assert "new" in seen["text"]            # current row in the bundle
     assert not _jpath(tmp_path).exists()    # marked + popped after handoff
 

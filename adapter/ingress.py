@@ -235,11 +235,6 @@ class IngressMixin:
     DEDUP_KEY_PREFIX = "dk~"
     DEDUP_PENDING_PREFIX = "pk~"
     DEDUP_ID_PENDING_PREFIX = "pi~"
-    # per-call pre-stamp plumbing: set while an inbox file is in the
-    # pipeline, consumed by the poll loop (promote or release)
-    _active_pending_key: str | None = None
-    _active_pending_ids: set = set()        # pending wrapper-id keys
-    _entry_flush_context: dict | None = None  # flush-on-entry re-arm data
 
     @staticmethod
     def _mint_dedupe_key(gateway_msg_id: str) -> str:
@@ -304,70 +299,6 @@ class IngressMixin:
         p = self._dedup_map_path()
         if p:
             self._atomic_write_json(p, self._dedup_map)
-
-    def _confirm_dispatched_ids(self) -> None:
-        """Confirm every pending dispatched id of the completed call."""
-        for key in list(self._active_pending_ids):
-            self._promote_dispatched_id(key)
-        self._active_pending_ids.clear()
-
-    def _release_dispatched_ids(self) -> None:
-        """Release every pending dispatched id after an exception."""
-        for key in list(self._active_pending_ids):
-            self._release_dispatched_id(key)
-        self._active_pending_ids.clear()
-
-    def _arm_entry_flush(self, name: str, bid, pre: dict, window: float) -> None:
-        """Stage the flush-on-entry re-arm context (PRE-note buffer only).
-
-        The current row rides the bundle text and its own row-based ledger
-        record, so it is never part of the re-arm content — its retry
-        re-delivers its own text exactly once (no double counting). The
-        entries are the same ones the journal batch carries; the funnel
-        pops that batch once the re-arm persist succeeded, and the journal
-        covers it across a crash until then.
-        """
-        self._entry_flush_context = {
-            "name": name,
-            "bid": bid,
-            "entries": [dict(e) for e in (pre.get("buffer") or [])],
-            "window": float(window),
-        }
-
-    def _rearm_entry_flush(self) -> None:
-        """At-least-once for the flush-on-entry path: a consumed bundle that
-        never reached the agent re-arms its ORIGINAL buffer content as an
-        open digesting window (merge, signature-deduped — the current row's
-        own retry re-delivers its text separately) and persists; the durable
-        journal entry is cleared once this persist succeeds."""
-        ctx = self._entry_flush_context
-        self._entry_flush_context = None
-        if not ctx:
-            return
-        name = ctx.get("name") or ""
-        if name not in self._unified_threads:
-            logger.warning(
-                "entry-flush re-arm: thread %r gone — entries stay in the "
-                "flush journal for the restart replay", name)
-            return
-        st = self._adaptive_state(name)
-        existing = {
-            (str(m.get("sender") or ""), str(m.get("text") or ""),
-             repr(float(m.get("ts") or 0.0)))
-            for m in (st.get("buffer") or [])
-        }
-        merged = [dict(e) for e in (ctx.get("entries") or [])
-                  if (str(e.get("sender") or ""), str(e.get("text") or ""),
-                      repr(float(e.get("ts") or 0.0))) not in existing]
-        st.setdefault("buffer", [])[:0] = merged
-        st["state"] = "digesting"
-        st["digest_until"] = time.time() + float(ctx.get("window") or 25.0)
-        saved = self._save_unified_threads()
-        if saved:
-            self._journal_pop(ctx.get("bid"))
-        logger.warning(
-            "entry-flush re-armed %d entries for %r (persist=%s)",
-            len(merged), name, saved)
 
     # ── Polling ─────────────────────────────────────────────────────
 
