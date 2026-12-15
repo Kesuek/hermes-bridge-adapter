@@ -187,13 +187,18 @@ class InboxTransaction:
     def _confirm(self) -> bool:
         """L6: key first, then the ids — each its own CHECKED write.
 
-        Stops at the first failed write: the ordered sequence breaks where
-        the durable state broke, the remaining pending records stay pending
-        (they suppress nothing, L1) and the caller keeps the row.
+        §9.1: every promotion write is retried inline a bounded number of
+        times (``WRITE_RETRIES``, like the P4 mark). Stops at the first
+        write whose retries are exhausted: the ordered sequence breaks
+        where the durable state broke, the remaining pending records stay
+        pending (they suppress nothing, L1) and the caller keeps the row.
         """
         owner = self._owner
         if self.pending_key:
-            if not owner._promote_dedupe_key(self.pending_key):
+            key = self.pending_key
+            if not self._retry_promote(
+                    lambda: owner._promote_dedupe_key(key),
+                    f"dedupe key {key!r}"):
                 logger.warning(
                     "row bookkeeping incomplete: dedupe key %r not confirmed "
                     "— row kept for the retry", self.pending_key)
@@ -201,13 +206,25 @@ class InboxTransaction:
             self.pending_key = None
         while self.pending_ids:
             key = self.pending_ids[0]
-            if not owner._promote_dispatched_id(key):
+            if not self._retry_promote(
+                    lambda k=key: owner._promote_dispatched_id(k),
+                    f"dispatched id {key!r}"):
                 logger.warning(
                     "row bookkeeping incomplete: dispatched id %r not "
                     "confirmed — row kept for the retry", key)
                 return False
             self.pending_ids.pop(0)
         return True
+
+    def _retry_promote(self, promote, label: str) -> bool:
+        """Bounded inline retries of one P5 confirmation write (§9.1)."""
+        for attempt in range(1, self.WRITE_RETRIES + 1):
+            if promote():
+                return True
+            logger.warning(
+                "row bookkeeping: %s not durable (attempt %d/%d)",
+                label, attempt, self.WRITE_RETRIES)
+        return False
 
     def _release(self) -> None:
         owner = self._owner

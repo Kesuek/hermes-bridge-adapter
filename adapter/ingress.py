@@ -570,6 +570,18 @@ class IngressMixin:
                         filepath, e,
                     )
                     continue
+                else:
+                    # N4: a normal return is NOT necessarily a completed
+                    # disposition — the funnel keeps the row on disk when a
+                    # checked P4/P5 write failed (mark or confirmation) and
+                    # returns with the row retained (§9.4 rows 4/6a/6b/6c).
+                    # The in-memory seen-marker must not tombstone such a
+                    # row: discard it so the next poll cycle retries.
+                    if filepath.exists():
+                        self._seen_files.discard(key)
+                        logger.warning(
+                            "Inbox row retained after processing — entry "
+                            "un-marked seen, retry next poll: %s", filepath)
 
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str
