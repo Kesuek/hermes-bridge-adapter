@@ -27,6 +27,8 @@ from hermes_bridge_sdk.a2a_digest import (  # noqa: E402
     DIGEST_COOLDOWN,
     DIGEST_SERIE_GAP,
     DIGEST_WINDOW,
+    RECENT_IDS_LIMIT,
+    _file_safe,
     _head_digest,
     _legacy_progress_id,
     _syn_identity,
@@ -434,7 +436,7 @@ def test_legacy_pending_bundles_recovered(tmp_path):
     (d / "a2a_pending_bundles.json").write_text(
         json.dumps({"bundles": [
             {"id": "a2ab_deadbeef", "peer": "P9", "text": "recovered bundle",
-             "bridge": "a2a", "chat_type": "direct", "ts": "x"},
+             "bridge": "a2a", "chat_type": "direct", "ts": 1700000000.0},
         ]}),
         encoding="utf-8",
     )
