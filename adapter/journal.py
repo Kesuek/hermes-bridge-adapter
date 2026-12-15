@@ -139,6 +139,43 @@ def _dedupe_new_entries(entries, seen) -> list:
     return out
 
 
+def _union_durable(ram, on_disk) -> list:
+    """Union of the persisted buffer and the RAM buffer for the coverage proof.
+
+    euids identify. An ID-LESS disk entry whose legacy identity
+    ``(sender, text, ts)`` has a RAM twin carrying a durable euid is the
+    SAME occurrence whose first-persist migration never landed — keeping
+    both would duplicate it (the startup replay stamped the euid in RAM
+    while the disk copy stayed unstamped). The RAM twin (with its euid)
+    represents it; disk-only euids and unstamped entries without a twin
+    are kept (multiplicity preserved).
+    """
+    ram = [e for e in (ram or []) if isinstance(e, dict)]
+    ram_euids = {e.get("euid") for e in ram
+                 if isinstance(e.get("euid"), str) and e.get("euid")}
+    legacy_counts = {}
+    for e in ram:
+        euid = e.get("euid")
+        if isinstance(euid, str) and euid:
+            key = _legacy_identity(e)
+            legacy_counts[key] = legacy_counts.get(key, 0) + 1
+    kept_disk = []
+    for e in on_disk or []:
+        if not isinstance(e, dict):
+            continue
+        euid = e.get("euid")
+        if isinstance(euid, str) and euid:
+            if euid not in ram_euids:
+                kept_disk.append(e)
+            continue
+        key = _legacy_identity(e)
+        if legacy_counts.get(key, 0) > 0:
+            legacy_counts[key] -= 1
+            continue                # the RAM twin (with euid) is this entry
+        kept_disk.append(e)
+    return _merge_by_euid(kept_disk, ram)
+
+
 def _restore_in_place(target, snapshot) -> None:
     """Restore ``snapshot`` into ``target`` without replacing containers.
 
@@ -426,7 +463,7 @@ class FlushJournal:
                 thread = durable.get(key)
                 blob = thread.get("_adaptive") if isinstance(thread, dict) else None
                 on_disk = (blob or {}).get("buffer") or []
-                union = _merge_by_euid(on_disk, st.get("buffer") or [])
+                union = _union_durable(st.get("buffer") or [], on_disk)
                 if [e.get("euid") for e in union] != [
                         e.get("euid") for e in on_disk]:
                     ram_ahead = True
@@ -592,6 +629,14 @@ class FlushJournal:
             return False
         if not self._apply_decisions(store, records):
             return False
+        # F07: the applied decisions may have removed their covered source
+        # batches from the journal — re-read the batch list so a consumed
+        # batch is never classified (and quarantined) a second time
+        try:
+            batches = self.load()["batches"]
+        except JournalCorrupt as e:
+            logger.warning("Refusing to replay a corrupt %s: %s", FILENAME, e)
+            return False
 
         pending = [b for b in batches if b.get("delivered") is not True]
         if not pending:
@@ -692,6 +737,32 @@ class FlushJournal:
                 ", ".join(str(r.get("qid")) for r in undecided))
         for record in [r for r in records if r.get("decision") is not None]:
             outcome = (record.get("decision") or {}).get("outcome")
+            # F07: the source batch this record quarantined may still sit
+            # in the journal (crash between the quarantine write and the
+            # pop, or between the write and the replay). Remove the
+            # CLEARLY COVERED source batch (same bid, same thread, same
+            # content) by a checked write BEFORE the decision is applied —
+            # otherwise the surviving batch would be quarantined again as
+            # a fresh undecided record on the same pass.
+            bid = str(record.get("bid") or "")
+            if bid:
+                try:
+                    batch_list = self.load()["batches"]
+                except JournalCorrupt as e:
+                    logger.warning(
+                        "Cannot apply quarantine decision %s: %s",
+                        record.get("qid"), e)
+                    return False
+                match = next((b for b in batch_list
+                              if b.get("bid") == bid), None)
+                if (match is not None
+                        and self._record_covers_batch(match, record)):
+                    if not self.pop(bid):
+                        logger.warning(
+                            "quarantine record %s: covered source batch %s "
+                            "could not be removed — decision not applied "
+                            "yet", record.get("qid"), bid)
+                        return False
             if outcome == "deliver":
                 if not self._apply_deliver(record):
                     return False
@@ -704,6 +775,36 @@ class FlushJournal:
                     "replay re-applies it", record.get("qid"))
                 return False
         return True
+
+    @staticmethod
+    def _record_covers_batch(batch, record) -> bool:
+        """Does ``record`` quarantine exactly this source batch (F07)?"""
+        if str(batch.get("name") or "") != str(record.get("name") or ""):
+            return False
+
+        def sig(entries):
+            return sorted(
+                (str(e.get("sender") or ""), str(e.get("text") or ""),
+                 float(e.get("ts") or 0.0))
+                for e in entries if isinstance(e, dict))
+
+        return sig(batch.get("entries") or []) == sig(
+            record.get("entries") or [])
+
+    def pending_decided_records(self, name=None) -> list:
+        """Decided quarantine records whose apply/retire has not completed."""
+        try:
+            records = self.quarantine().load()["quarantined"]
+        except QuarantineCorrupt:
+            return []
+        pending = []
+        for record in records:
+            if record.get("decision") is None:
+                continue
+            if name is not None and str(record.get("name") or "") != str(name):
+                continue
+            pending.append(record)
+        return pending
 
     def _apply_deliver(self, record) -> bool:
         """A2: merge one decided record into S by its PERSISTED euids."""

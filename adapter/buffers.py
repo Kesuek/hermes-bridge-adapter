@@ -602,6 +602,23 @@ class BuffersMixin:
         """The quarantine records on disk (diagnostics/tests)."""
         return self._journal_quarantine().read().get("quarantined") or []
 
+    def _quarantine_blocks_flush(self, name: str) -> bool:
+        """F08: a decided quarantine record whose apply/retire has not
+        completed still owns its entries — the state must not consume them
+        (the flush that would hand them off) until the decision is fully
+        settled. Retries the pending decisions first; while one remains for
+        this thread, the flush is skipped for this pass."""
+        journal = self._journal()
+        if not journal.pending_decided_records(name):
+            return False
+        store = self._journal_quarantine()
+        try:
+            records = store.load()["quarantined"]
+        except Exception:                       # noqa: BLE001 - fail closed
+            return True
+        journal._apply_decisions(store, records)
+        return bool(journal.pending_decided_records(name))
+
     def _replay_flush_journal(self) -> None:
         """Restart replay: merge pending batches, persist, then clear."""
         self._journal().replay()
@@ -628,6 +645,8 @@ class BuffersMixin:
                 continue
             st = thread.get("_adaptive")
             if not st or st.get("state") != "digesting":
+                continue
+            if self._quarantine_blocks_flush(name):
                 continue
             # Machine timer pass: flush-on-idle with the read-only marker.
             # The profile resolves against the thread's BRIDGE (its first

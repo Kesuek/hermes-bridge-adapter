@@ -688,8 +688,28 @@ class UnifiedMixin:
         """Create a unified thread with the sender as first member."""
         if not name:
             return "Usage: /unified create <name>"
-        if name in self._unified_threads:
-            return f"Unified thread '{name}' already exists."
+        existing = self._unified_threads.get(name)
+        if existing is not None:
+            if existing.get("members"):
+                return f"Unified thread '{name}' already exists."
+            # F19: an orphan placeholder left by the journal replay has
+            # recovered content but no member metadata (no routing). The
+            # create adopts the thread: the recovered content stays in its
+            # buffer and the creator's membership makes it reachable again.
+            member = self._unified_member_record(bridge, data)
+            existing.setdefault("name", name)
+            existing.setdefault("created_at", _now_iso())
+            existing.setdefault("created_by", data.get("sender", ""))
+            existing["members"] = {
+                self._unified_member_key(bridge, data): member}
+            existing.setdefault("aliases", [])
+            existing.setdefault("mode", "participant")
+            if not self._save_unified_threads():
+                return f"Failed to persist adopted unified thread '{name}'."
+            return (
+                f"Adopted recovered unified thread '{name}' — you are the "
+                f"first member. Reply to unified~{name}."
+            )
         member = self._unified_member_record(bridge, data)
         self._unified_threads[name] = {
             "name": name,
