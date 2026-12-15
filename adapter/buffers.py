@@ -609,7 +609,10 @@ class BuffersMixin:
         settled. Retries the pending decisions first; while one remains for
         this thread, the flush is skipped for this pass."""
         journal = self._journal()
-        if not journal.pending_decided_records(name):
+        pending = journal.pending_decided_records(name)
+        if pending is None:
+            return True             # quarantined store unreadable: fail closed
+        if not pending:
             return False
         store = self._journal_quarantine()
         try:
@@ -617,7 +620,8 @@ class BuffersMixin:
         except Exception:                       # noqa: BLE001 - fail closed
             return True
         journal._apply_decisions(store, records)
-        return bool(journal.pending_decided_records(name))
+        remaining = journal.pending_decided_records(name)
+        return remaining is None or bool(remaining)
 
     def _replay_flush_journal(self) -> None:
         """Restart replay: merge pending batches, persist, then clear."""

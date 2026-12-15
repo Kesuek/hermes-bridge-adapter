@@ -941,7 +941,8 @@ class A2aDigest:
             # publish, so a later identity on the same lossy stem (even
             # after this file was consumed and the source cleaned up) can
             # never claim it again.
-            self._reserve_recovery_id(entry_id, legacy_id, registry)
+            if not self._reserve_recovery_id(entry_id, legacy_id, registry):
+                return ""            # reservation not durable: refuse publish
             return legacy_id
         stem = _file_safe(entry_id)
         msg_id = f"{_RECOVERED_PREFIX}{stem}"
@@ -953,7 +954,8 @@ class A2aDigest:
             # — its mapper rewrites ``~`` — and the percent-escape namespace)
             msg_id = (f"{_RECOVERED_PREFIX}{_HASH_ESCAPE}"
                       + hashlib.sha256(entry_id.encode("utf-8")).hexdigest())
-        self._reserve_recovery_id(entry_id, msg_id, registry)
+        if not self._reserve_recovery_id(entry_id, msg_id, registry):
+            return ""                # reservation not durable: refuse publish
         return msg_id
 
     def _recovery_ids_path(self) -> Optional[Path]:

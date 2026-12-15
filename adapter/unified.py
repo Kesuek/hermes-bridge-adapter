@@ -464,11 +464,18 @@ class UnifiedMixin:
             target = f"{mb}~{mc}"
             if pkey and target in done:
                 continue
-            await self._write_outbox(
+            result = await self._write_outbox(
                 mb, target, text=relay_text, metadata=meta,
             )
             if pkey:
-                self._relay_progress_note(pkey, target)
+                # only a successful outbox write marks the target as served
+                ok = getattr(result, "success", result)
+                if ok is True:
+                    self._relay_progress_note(pkey, target)
+                else:
+                    logger.warning(
+                        "relay mirror to %s: outbox write failed — target "
+                        "stays unserved for the retry", target)
 
     RELAY_PROGRESS_FILE = "relay_progress.json"
 

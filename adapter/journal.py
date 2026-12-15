@@ -791,12 +791,15 @@ class FlushJournal:
         return sig(batch.get("entries") or []) == sig(
             record.get("entries") or [])
 
-    def pending_decided_records(self, name=None) -> list:
-        """Decided quarantine records whose apply/retire has not completed."""
+    def pending_decided_records(self, name=None):
+        """Decided quarantine records whose apply/retire has not completed.
+
+        ``None`` when the quarantine store is unreadable/corrupt — callers
+        must treat that as "unknown, assume pending" (fail closed)."""
         try:
             records = self.quarantine().load()["quarantined"]
         except QuarantineCorrupt:
-            return []
+            return None
         pending = []
         for record in records:
             if record.get("decision") is None:
