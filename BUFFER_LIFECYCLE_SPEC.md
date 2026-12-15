@@ -142,9 +142,18 @@ Entries missing required fields are corrupt (W3), not migrated.
   handoff: the batch is re-armed and retained with a warning. A crash
   between mark and removal is safe: the replay skips `delivered` batches
   and removes them.
-- **J5 (replay ordering):** the replay merges all non-`delivered` batches
-  into the state (euid-deduped), PERSISTS the state, and only then removes
-  the journal file. A failed replay persist keeps the journal.
+- **J5 (replay ordering + restore filter):** the replay merges all
+  non-`delivered` batches into the state, PERSISTS the state, and only
+  then removes the journal file. A failed replay persist keeps the
+  journal. Restore filter: an entry whose qualified `mid` is
+  CONFIRMED-dispatched in D is NOT restored (its delivery already
+  committed); a batch whose entries are all confirmed-dispatched is
+  retired instead of restored (J8 semantics at replay time). Merge
+  fallback for the migration window (one side carries a fresh `euid`, the
+  other side is still id-less on disk): match on legacy identity
+  (`(mid, sender, ts)`, respectively `(sender, text, ts)` for mid-less
+  entries) and ADOPT the existing disk occurrence — never assign a second
+  `euid` to the same occurrence.
 - **J6 (corrupt journal):** an unreadable/corrupt journal fails closed:
   new flushes abort (J2), the bytes stay untouched, manual repair.
 - **J7 (authoritative copy on state-write failure):** if the emptying
@@ -154,6 +163,9 @@ Entries missing required fields are corrupt (W3), not migrated.
   batch is popped (redundant evidence), and the caller raises (row stays
   for retry). A crash before the pop leaves the batch in J; the replay
   merges by euid onto the intact disk buffer → no-op, journal cleared.
+  If the follow-up re-arm persist ALSO fails (unresolved batch): the next
+  flush attempt for the thread resolves covered batches first (euid-merge
+  no-op → checked persist → pop) before it journals new material.
 - **J8 (supersession on confirmed delivery):** a confirmed delivery
   retires every journal batch whose entries are a subset of the delivered
   batch's entries (euid-set inclusion), with checked persistence. It never
@@ -168,7 +180,10 @@ Entries missing required fields are corrupt (W3), not migrated.
   all promotions in ONE atomic `dedup_map.json` write (L6) → if a flush
   context is present: durably mark its batch delivered (J4) → then unlink
   the row → then physically remove delivered batches (lazy removal is
-  safe; eager removal preferred).
+  safe; eager removal preferred). **The atomic confirm-write (L6) is the
+  point of no return:** exceptions after it never re-arm — they are logged
+  and handled best-effort (unlink retry, lazy journal removal); the
+  delivered mark plus the confirmed ledger cover the content.
 - **F2 (exception/cancellation):** release pending dedupe key → release
   pending ids → re-arm the flush context (euid-merge, persist, pop batch)
   → re-raise. Cancellation handled explicitly.
@@ -250,11 +265,33 @@ documented at-least-once windows (post-dispatch crash before the
 confirm/mark) — the same semantics as the previous generation, now
 explicitly enumerated. Each row is a fault-injection test case.
 
-## 10. Crash matrix — a2a digest engine
+## 10. a2a digest engine — invariants and crash matrix
 
-Operations: record (E2 write) → publish (bundle file) → state persist
-(E1) → retire (record removal). Legacy: main file → tombstone merge →
-re-writes → progress → retire.
+Engine invariants (the wrapper-side counterparts of sections 2–5):
+
+- **E1 (record before publish):** the emissions record is durable before
+  the bundle file exists.
+- **E2 (retire after persist):** records retire only after the reconciled
+  state persisted; a failed persist keeps the records and blocks the peer.
+- **E3 (schema-strict, nested):** records validate `peer` (non-empty
+  string), `bundle_id` (non-empty string), `ts` (number) and every entry
+  (`text` non-empty, `sender` string, `ts` number). Any violation fails
+  closed: bytes preserved, publish blocked.
+- **E4 (recovery identity + re-publish):** an unresolved record is
+  re-published with its ORIGINAL `bundle_id` and chat type (the core's
+  dedupe recognizes the repeat); it is retained until publish AND the
+  reconciled state persist both succeeded. A publish failure aborts with
+  the record kept.
+- **E5 (progress is durable):** the tombstone carries the recovered
+  progress; merged legacy sources and their progress are persisted before
+  either source is unlinked.
+- **E6 (serialization):** the engine's ledger and state
+  read-modify-writes follow the same no-await-inside-RMW rule as the
+  adapter (J3).
+
+Engine crash matrix — operations: record (E2 write) → publish (bundle
+file) → state persist (E1) → retire (record removal). Legacy: main file →
+tombstone merge → re-writes → progress → retire.
 
 | Crash between | E2 | bundle | E1 | Tombstone | Restart result |
 |---|---|---|---|---|---|
