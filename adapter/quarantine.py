@@ -131,9 +131,11 @@ class QuarantineStore:
             if not isinstance(entry.get("euid"), str) or not entry["euid"]:
                 # Stamped at quarantine time, BEFORE any decision exists.
                 raise QuarantineCorrupt("quarantine entry carries no euid")
-            for key in ("mid", "dispatched"):
-                if key in entry and not isinstance(entry[key], (str, bool)):
-                    raise QuarantineCorrupt(f"quarantine entry {key} is invalid")
+            if "mid" in entry and not isinstance(entry["mid"], str):
+                raise QuarantineCorrupt("quarantine entry mid is not a string")
+            if "dispatched" in entry and entry["dispatched"] is not True:
+                raise QuarantineCorrupt(
+                    "quarantine entry dispatched flag is not true")
         overlap = record.get("overlap")
         if not isinstance(overlap, list):
             raise QuarantineCorrupt("quarantine record carries no overlap list")
@@ -143,7 +145,8 @@ class QuarantineStore:
                     or isinstance(item[1], bool) or not isinstance(item[1], int)
                     or isinstance(item[2], bool) or not isinstance(item[2], int)):
                 raise QuarantineCorrupt("quarantine overlap row is invalid")
-        if not isinstance(record.get("ts"), (int, float)):
+        record_ts = record.get("ts")
+        if isinstance(record_ts, bool) or not isinstance(record_ts, (int, float)):
             raise QuarantineCorrupt("quarantine record carries no numeric ts")
         decision = record.get("decision")
         if decision is not None:
@@ -153,8 +156,11 @@ class QuarantineStore:
                 raise QuarantineCorrupt("quarantine decision outcome is unknown")
             if not isinstance(decision.get("note"), str):
                 raise QuarantineCorrupt("quarantine decision carries no note")
-            if not isinstance(decision.get("ts"), (int, float)):
-                raise QuarantineCorrupt("quarantine decision carries no timestamp")
+            decision_ts = decision.get("ts")
+            if isinstance(decision_ts, bool) or not isinstance(
+                    decision_ts, (int, float)):
+                raise QuarantineCorrupt(
+                    "quarantine decision carries no timestamp")
 
     # ── mutations ─────────────────────────────────────────────────────
 

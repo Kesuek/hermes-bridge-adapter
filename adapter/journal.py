@@ -212,8 +212,14 @@ class FlushJournal:
             raise JournalCorrupt("batch carries no id")
         if not isinstance(batch.get("name"), str):
             raise JournalCorrupt("batch carries no thread name")
-        if "delivered" in batch and not isinstance(batch["delivered"], bool):
-            raise JournalCorrupt("batch delivered flag is not a boolean")
+        for key in ("window", "ts"):
+            value = batch.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise JournalCorrupt(f"batch carries no numeric {key}")
+        if not isinstance(batch.get("bridge"), str):
+            raise JournalCorrupt("batch carries no bridge")
+        if "delivered" in batch and batch["delivered"] is not True:
+            raise JournalCorrupt("batch delivered flag is not true")
         entries = batch.get("entries")
         if not isinstance(entries, list):
             raise JournalCorrupt("batch carries no entries list")
@@ -230,6 +236,8 @@ class FlushJournal:
             for key in ("mid", "euid"):
                 if key in entry and not isinstance(entry[key], str):
                     raise JournalCorrupt(f"batch entry {key} is not a string")
+            if "dispatched" in entry and entry["dispatched"] is not True:
+                raise JournalCorrupt("batch entry dispatched flag is not true")
 
     def batches(self):
         """Batches of the current file (corrupt content reads as empty)."""

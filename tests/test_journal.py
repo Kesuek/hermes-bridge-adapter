@@ -795,3 +795,69 @@ def test_resolution_rollback_preserves_nested_state_references(tmp_path):
     assert a._adaptive_state("team") is st_ref
     assert st_ref is thread_ref["_adaptive"]
     assert st_ref["buffer"] == []
+
+
+# ── N6: schema-strict (W3) journal and quarantine ────────────────────
+
+
+@pytest.mark.parametrize("bad_field", ["window", "bridge", "ts", "dispatched"])
+def test_journal_schema_rejects_invalid_batch_fields_before_any_mutation(
+        tmp_path, bad_field):
+    """N6: every consumed journal field is validated before any replay
+    mutation. A malformed batch (non-numeric window/ts, non-string bridge,
+    ``dispatched: false``) keeps the journal bytes and the state bytes
+    byte-identical instead of being replayed, written into S and deleted."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[])
+    a._journal_flush("team", [_entry("J", ts=5.0, euid="EU-J")], 25.0, "imsg")
+    doc = _journal_doc(tmp_path)
+    batch = doc["batches"][0]
+    if bad_field == "window":
+        batch["window"] = "wrong"
+    elif bad_field == "bridge":
+        batch["bridge"] = 7
+    elif bad_field == "ts":
+        batch["ts"] = False
+    else:
+        batch["entries"][0]["dispatched"] = False
+    _jpath(tmp_path).write_text(json.dumps(doc), encoding="utf-8")
+    raw_j = _jpath(tmp_path).read_bytes()
+    raw_s = (tmp_path / "bridge" / "unified_threads.json").read_bytes()
+
+    b = _restart_adapter(tmp_path)
+    b._load_unified_threads()
+
+    assert _jpath(tmp_path).read_bytes() == raw_j
+    assert (tmp_path / "bridge" / "unified_threads.json").read_bytes() == raw_s
+    with pytest.raises(JournalCorrupt):
+        b._journal().load()
+
+
+@pytest.mark.parametrize("mutation", ["dispatched_false", "mid_bool"])
+def test_quarantine_schema_rejects_invalid_entry_fields_and_keeps_bytes(
+        tmp_path, mutation):
+    """N6: the quarantine sidecar validates its journal_entry fields fully
+    (``dispatched`` is only ever ``true``, ``mid`` is a string). A record
+    whose decision would otherwise be applied is refused BEFORE the apply
+    persist: both files stay byte-identical and the record survives."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()                   # real path: JQ record written
+    doc = _qdoc(tmp_path)
+    record = doc["quarantined"][0]
+    record["decision"] = {"outcome": "deliver", "note": "keep both", "ts": 1.0}
+    if mutation == "dispatched_false":
+        record["entries"][0]["dispatched"] = False
+    else:
+        record["entries"][0]["mid"] = True
+    _qpath(tmp_path).write_text(json.dumps(doc), encoding="utf-8")
+    raw_q = _qpath(tmp_path).read_bytes()
+    raw_s = (tmp_path / "bridge" / "unified_threads.json").read_bytes()
+
+    b = _restart_adapter(tmp_path)
+    b._load_unified_threads()
+
+    assert _qpath(tmp_path).read_bytes() == raw_q
+    assert (tmp_path / "bridge" / "unified_threads.json").read_bytes() == raw_s
