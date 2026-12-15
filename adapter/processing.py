@@ -353,7 +353,9 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             self._rearm_entry_flush()
             return receipt
         if ctx:
-            # the flush delivered: the durable pending batch is confirmed
+            # the flush delivered: mark the batch as handed off (the durable
+            # point of no return), then remove its record
+            self._journal_mark_delivered(ctx.get("bid"))
             self._journal_pop(ctx.get("bid"))
         self._entry_flush_context = None
         return receipt
@@ -1010,7 +1012,12 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
                     # Persist failed: acking here would consume the row
                     # while only the in-memory copy exists. Roll the state
                     # back to the disk truth and dispatch the row normally.
+                    # The disk state was never modified, so the journaled
+                    # batch is redundant evidence — drop it instead of
+                    # stranding it until the next restart.
                     _adaptive_restore(st, pre)
+                    if bid:
+                        self._journal_pop(bid)
                     logger.warning(
                         "unified state persist failed — %r falls through "
                         "to a normal dispatch instead of buffering",

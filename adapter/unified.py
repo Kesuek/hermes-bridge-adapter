@@ -37,17 +37,19 @@ class UnifiedMixin:
 
         Missing or unreadable files reset ``_unified_threads`` to an empty
         dict so the adapter keeps running instead of crashing on a bad file.
+        The flush-journal replay runs afterwards either way: a crash that
+        left a batch behind must converge even when the state file itself
+        was never written (the journal is then the sole durable copy).
         """
         self._unified_threads = {}
         p = self._unified_path()
-        if not p or not p.exists():
-            return
-        try:
-            data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._unified_threads = data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad unified_threads.json: %s", e)
+        if p and p.exists():
+            try:
+                data = json.loads(p.read_text("utf-8"))
+                if isinstance(data, dict):
+                    self._unified_threads = data
+            except (json.JSONDecodeError, OSError) as e:
+                logger.warning("Bad unified_threads.json: %s", e)
         self._replay_flush_journal()  # restart replay (crash-safe pending batch)
 
     def _save_unified_threads(self) -> bool:

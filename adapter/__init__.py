@@ -56,6 +56,7 @@ from .config import (
 )
 from .ingress import IngressMixin, scan_registry
 from .buffers import BuffersMixin
+from .journal import FlushJournal
 from .unified import UnifiedMixin
 from .delivery import DeliveryMixin
 from .processing import (BridgeAdapter, _UNIFIED_CMD_HANDLED, _build_adapter, _resolve_bridge_dir, _standalone_send, check_requirements, env_enablement_fn, register, validate_config)
@@ -88,7 +89,7 @@ __all__ = [
     "_warn_manifest_once",
     "load_manifest",
     "read_manifest",
-    "scan_registry", "IngressMixin", "BuffersMixin", "UnifiedMixin", "DeliveryMixin",
+    "scan_registry", "IngressMixin", "BuffersMixin", "FlushJournal", "UnifiedMixin", "DeliveryMixin",
     "BridgeAdapter", "_UNIFIED_CMD_HANDLED", "_build_adapter", "_resolve_bridge_dir",
     "_standalone_send", "check_requirements", "env_enablement_fn", "register",
     "validate_config", "logger", "os",
