@@ -165,27 +165,29 @@ def _peer_state_ok(st: dict) -> bool:
 
     Validated at any depth (W3): a mangled-but-parseable state must block
     instead of being silently replaced by a fresh shape on the next persist.
+    Required fields are REQUIRED (never validated only when present): the
+    machine state dict (state, buffer + both numeric ts ledger keys and the
+    window/cooldown bounds) and every buffer entry's ``ts``/``sender``/``text``.
     """
-    if "state" in st and not isinstance(st["state"], str):
+    if not isinstance(st.get("state"), str):
         return False
     for key in ("last_msg_ts", "last_inbound_ts", "digest_until",
                 "cooldown_until"):
-        if key in st and not _is_number(st[key]):
+        if not _is_number(st.get(key)):
             return False
-    if "buffer" in st:
-        if not isinstance(st["buffer"], list):
+    if not isinstance(st.get("buffer"), list):
+        return False
+    for entry in st["buffer"]:
+        if not isinstance(entry, dict):
             return False
-        for entry in st["buffer"]:
-            if not isinstance(entry, dict):
-                return False
-            if "ts" in entry and not _is_number(entry["ts"]):
-                return False
-            if "sender" in entry and not isinstance(entry["sender"], str):
-                return False
-            if "text" in entry and not isinstance(entry["text"], str):
-                return False
-            if entry.get("id") is not None and not isinstance(entry["id"], str):
-                return False
+        if not _is_number(entry.get("ts")):
+            return False
+        if not isinstance(entry.get("sender"), str):
+            return False
+        if not isinstance(entry.get("text"), str):
+            return False
+        if entry.get("id") is not None and not isinstance(entry["id"], str):
+            return False
     return True
 
 
@@ -224,17 +226,49 @@ def _entry_identity(entry: dict, scope: str, ordinal: int) -> str:
     return explicit or _syn_identity(scope, ordinal, entry)
 
 
-def _syn_identity_consistent(identity: str, entry: dict) -> bool:
-    """A stamped synthetic id must still describe its entry's content: an
-    entry edited in place can no longer be re-written under that id, so
-    recovery blocks instead of shipping changed data. The hash is
-    scope-dependent, so both scopes an entry can come from are accepted."""
+def _syn_stamp_parts(identity) -> Optional[tuple]:
+    """``(ordinal, hash)`` of our synthetic identity form, else ``None``."""
     parts = str(identity).split(":")
     if (len(parts) != 3 or parts[0] != SYN_ID_PREFIX
             or not parts[1].isdigit()):
+        return None
+    return int(parts[1]), parts[2]
+
+
+def _syn_identity_consistent(identity: str, entry: dict, *,
+                             ordinal: Optional[int] = None,
+                             scope: Optional[str] = None) -> bool:
+    """A stamped synthetic id must describe its entry's content in the
+    entry's SOURCE FILE (I3): the hash covers the source scope and the
+    ordinal is the entry's frozen 1-based position in that file. An entry
+    edited in place, a stamp whose scope does not match the file, or two
+    entries collapsed onto one ordinal make the source corrupt (W3) — the
+    engine blocks recovery instead of shipping changed data or collapsing
+    two occurrences into one delivery.
+
+    Without a ``scope`` only the hash/content relation is checked (the
+    legacy helper call shape)."""
+    parts = _syn_stamp_parts(identity)
+    if parts is None:
         return True  # not one of our synthetic ids
-    return any(parts[2] == _syn_identity(scope, 0, entry).rsplit(":", 1)[1]
-               for scope in (MAIN_SCOPE, TOMB_SCOPE))
+    stored_ordinal, stored_hash = parts
+    matching = [s for s in (MAIN_SCOPE, TOMB_SCOPE)
+                if stored_hash == _syn_identity(s, 0, entry).rsplit(":", 1)[1]]
+    if not matching:
+        return False
+    if scope is None:
+        return True
+    if scope == MAIN_SCOPE:
+        # main is never rewritten by the engine: a main entry's stamp must
+        # be main-scope and its ordinal must equal its main-file position.
+        return (MAIN_SCOPE in matching and ordinal is not None
+                and stored_ordinal == ordinal)
+    # tombstone file: tomb-scope stamps are positional; entries absorbed
+    # from main keep their main ordinal (uniqueness + head bound checked
+    # by the caller).
+    if TOMB_SCOPE in matching and ordinal is not None and stored_ordinal == ordinal:
+        return True
+    return MAIN_SCOPE in matching and stored_ordinal >= 1
 
 
 def _entry_recovery_id(entry: dict) -> str:
@@ -259,13 +293,27 @@ def _head_digest(entries: list) -> str:
 _FILE_SAFE_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
 _FILE_ESCAPE = "~"
+_RECOVERED_PREFIX = f"{LEGACY_PROGRESS_PREFIX}recovered_"
+# NAME_MAX (255 bytes) minus the recovered prefix, ".json", and
+# write_private's tmp suffix (".<32 hex>.tmp" = 37 bytes) — the stem budget.
+_MAX_STEM_CHARS = 255 - len(_RECOVERED_PREFIX) - len(".json") - 37
+_HASH_ESCAPE = "~h"
+
+
+def _legacy_file_safe(value: str) -> str:
+    """The pre-revision LOSSY stem mapping (unsafe char → ``_``). Kept ONLY
+    to recognise files an earlier run wrote before the upgrade: their ids
+    are adopted instead of re-publishing the same occurrence under a new
+    id (spec §10 row 8). Never use it for new writes — it collapses legal
+    ids (``a:b``/``a_b``) onto one file."""
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in value)
 
 
 def _file_safe(value: str) -> str:
-    """Filesystem-safe and INJECTIVE form of an identity for an inbox file
-    name. A synthetic identity carries colons (``syn:<ordinal>:<hash>``) and
-    a legacy id may carry any character, so the stem cannot be the raw
-    identity.
+    """Filesystem-safe, INJECTIVE and BOUNDED form of an identity for an
+    inbox file name. A synthetic identity carries colons
+    (``syn:<ordinal>:<hash>``) and a legacy id may carry any character, so
+    the stem cannot be the raw identity.
 
     A lossy mapping (every unsafe character → ``_``) made ``a:b`` and ``a_b``
     share one stem, one inbox file and one core id: the second recovery
@@ -273,23 +321,32 @@ def _file_safe(value: str) -> str:
     mapping therefore distinguishes identities exactly:
 
     * an identity made only of ``[A-Za-z0-9._-]`` keeps its historical stem —
-      compatibility with every file an earlier run wrote under this scheme;
+      compatibility with every file an earlier run wrote under this scheme
+      (as long as the name stays within the filesystem limit);
     * anything else is UTF-8 percent-escaped behind a leading ``~``. The
       historical mapping could never produce a leading ``~`` (it rewrote
       ``~`` to ``_``), so the escaped namespace is disjoint from the legacy
-      one, and two escaped values are equal exactly when their inputs are.
+      one, and two escaped values are equal exactly when their inputs are;
+    * when the escaped form would exceed the recovered-name budget
+      (percent-escaping a long unicode id grows every 1-character 2-byte
+      code point into six ASCII characters and overflowed NAME_MAX including
+      the tmp suffix → errno 36, blocking recovery), the stem falls back to
+      ``~h<sha256(value)>`` — bounded (66 chars) and collision-safe.
+      The hash namespace is disjoint from the escape namespace (an escaped
+      stem always contains ``%``, the hash stem does not).
 
     The payload id and the file stem stay ONE value (I5), so the core's
     dedupe ledger always sees the same stable id for the same identity.
 
-    Compatibility note: a pre-revision run wrote a synthetic (colon-carrying)
-    identity under its lossy stem. That identity now has a new stem, so a
-    recovery whose progress write never landed can re-publish under a new id
-    after the upgrade — the documented at-least-once residual (E4/W-C), never
-    a silent collapse.
+    Compatibility note: a pre-revision run wrote an entry's identity under
+    its lossy stem. :meth:`A2aDigest._recovered_message_id` adopts that
+    existing id when its file is still present, so a failed progress write
+    across the upgrade re-publishes under the SAME id (spec §10 row 8);
+    only an id with no pre-upgrade file gets the new stem.
     """
     value = str(value or "")
-    if value and all(c in _FILE_SAFE_CHARS for c in value):
+    if (value and len(value) <= _MAX_STEM_CHARS
+            and all(c in _FILE_SAFE_CHARS for c in value)):
         return value
     out = [_FILE_ESCAPE]
     for char in value:
@@ -297,7 +354,11 @@ def _file_safe(value: str) -> str:
             out.append(char)
         else:
             out.extend(f"%{byte:02x}" for byte in char.encode("utf-8"))
-    return "".join(out)
+    escaped = "".join(out)
+    if len(escaped) <= _MAX_STEM_CHARS:
+        return escaped
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"{_HASH_ESCAPE}{digest}"
 
 
 def _entry_sig(e: dict) -> tuple:
@@ -832,6 +893,54 @@ class A2aDigest:
                     path.name, n, peer)
         return path
 
+    def _recovered_message_id(self, entry_id: str, peer: str, text: str) -> str:
+        """The inbox id for a recovered legacy entry (I5: file stem ==
+        payload id == dedupe key).
+
+        EXPLICIT UPGRADE MIGRATION: a pre-revision run wrote the identity
+        under its LOSSY stem (``syn:1:…`` → ``syn_1_…``). When that file is
+        still in the inbox and its payload is this entry, its id is adopted —
+        so a progress write that failed before the upgrade re-publishes under
+        the SAME id (spec §10 row 8; W-C never gets a second dedupe key).
+        Only an identity with no pre-upgrade file gets the new injective
+        (and bounded, see :func:`_file_safe`) stem. A new stem whose path is
+        already occupied by a DIFFERENT legacy file (the lossy ``a:b`` /
+        ``a_b`` overlap) takes the disjoint ``~c`` fallback instead of
+        overwriting that other occurrence.
+        """
+        inbox_dir = (self._bridge_dir or Path()) / "inbox" / self._bridge
+        legacy_id = f"{_RECOVERED_PREFIX}{_legacy_file_safe(entry_id)}"
+        legacy_path = inbox_dir / f"{legacy_id}.json"
+        if (legacy_path.exists()
+                and self._inbox_payload_matches(legacy_path, legacy_id,
+                                                peer, text)):
+            return legacy_id
+        stem = _file_safe(entry_id)
+        msg_id = f"{_RECOVERED_PREFIX}{stem}"
+        target = inbox_dir / f"{msg_id}.json"
+        if target.exists() and not self._inbox_payload_matches(
+                target, msg_id, peer, text):
+            alt_stem = f"~c{stem}"
+            if len(alt_stem) > _MAX_STEM_CHARS:
+                alt_stem = (f"{_HASH_ESCAPE}"
+                            + hashlib.sha256(entry_id.encode("utf-8")).hexdigest())
+            msg_id = f"{_RECOVERED_PREFIX}{alt_stem}"
+        return msg_id
+
+    @staticmethod
+    def _inbox_payload_matches(path: Path, msg_id: str, peer: str,
+                               text: str) -> bool:
+        """True when an inbox file IS the bundle for this entry/id (its
+        payload sender/text match) — an occupied path for a different
+        occurrence is never mistaken for this one."""
+        try:
+            payload = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (isinstance(payload, dict) and payload.get("id") == msg_id
+                and payload.get("sender") == peer
+                and payload.get("text") == text)
+
     def write_legacy_bundle(self, entry: dict) -> Optional[Path]:
         """Re-write one recovered legacy pending-bundle entry (pre-P3 core
         crash-safe outbox) as a bundle inbox file. The id derives from the
@@ -853,7 +962,7 @@ class A2aDigest:
         entry_id = str(entry.get("id") or "").strip()
         # a stamped synthetic identity carries colons; the inbox file stem is
         # the payload id, so it has to stay filesystem-safe and stable
-        msg_id = (f"a2a_digest_recovered_{_file_safe(entry_id)}" if entry_id
+        msg_id = (self._recovered_message_id(entry_id, peer, text) if entry_id
                   else _bundle_id(peer, text))
         chat_type = str(entry.get("chat_type") or "").strip() or "direct"
         lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
@@ -1133,7 +1242,8 @@ class A2aDigest:
         main_exists, tomb_exists = main.exists(), tomb.exists()
         if not main_exists and not tomb_exists:
             return []
-        main_doc = self._read_pending_doc(main) if main_exists else None
+        main_doc = (self._read_pending_doc(main, MAIN_SCOPE)
+                    if main_exists else None)
         tomb_doc = self._read_pending_doc(tomb) if tomb_exists else None
         main_corrupt = main_exists and main_doc is None
         tomb_corrupt = tomb_exists and tomb_doc is None
@@ -1157,7 +1267,7 @@ class A2aDigest:
         if main_exists:
             merged_doc, refusal = self._merge_pending_sources(
                 main, tomb, main_doc, tomb_doc)
-            if merged_doc is not None:
+            if refusal is None:
                 tomb_doc = merged_doc
             elif refusal == "head":
                 # E7/row 11: a changed absorbed head is operator repair, not a
@@ -1172,12 +1282,14 @@ class A2aDigest:
                 return self._unconfirmed(
                     self._dedupe_items(tomb_items), self._confirmed(tomb_doc))
             else:
-                # a failed merge WRITE keeps an unchanged main: its entries
-                # are still the crash-safe copy of the same occurrences, so
-                # both sides re-offer and the next take retries the merge
+                # a failed merge WRITE keeps both sources unchanged. The
+                # computed merged view (never persisted) carries the
+                # per-source progress of BOTH documents, so an entry the
+                # main file already durably confirmed is not re-offered —
+                # only the genuinely open occurrences are returned.
                 offered = self._dedupe_items(
-                    tomb_items + self._pending_items(main_doc, MAIN_SCOPE))
-                return self._unconfirmed(offered, self._confirmed(tomb_doc))
+                    self._pending_items(merged_doc, TOMB_SCOPE))
+                return self._unconfirmed(offered, self._confirmed(merged_doc))
         if not main_exists and tomb_doc["recovered"]:
             # a tombstone the legacy code already merged has no main left, so
             # the progress migration needs its own first write here — otherwise
@@ -1219,8 +1331,10 @@ class A2aDigest:
         unless that unlink failed, which the absorbed markers converge),
         ``(None, "head")`` for a refused merge on a changed head (operator
         repair; the caller must not offer the changed main generation), and
-        ``(None, "write")`` when the tombstone write failed (both sources
-        untouched, the next take retries).
+        ``(doc, "write")`` when the tombstone write failed — the computed
+        merged view (NEVER persisted; both sources stay untouched) still
+        carries both sources' progress so the caller offers only the entries
+        that remain genuinely unconfirmed.
         """
         main_entries = list(main_doc["bundles"])
         absorbed = list(tomb_doc["absorbed_main"])
@@ -1267,7 +1381,7 @@ class A2aDigest:
             logger.warning(
                 "a2a digest: tombstone merge write failed (%s) — sources kept, "
                 "the next take retries", e)
-            return None, "write"
+            return doc, "write"
         try:
             main.unlink()
         except OSError as e:
@@ -1284,7 +1398,7 @@ class A2aDigest:
         return main, main.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
 
     @staticmethod
-    def _read_pending_doc(path: Path) -> Optional[dict]:
+    def _read_pending_doc(path: Path, scope: str = TOMB_SCOPE) -> Optional[dict]:
         """Parse one pending-recovery file fail-closed (W3, both legacy forms).
 
         Returns ``{"bundles", "recovered", "absorbed_main", "main_head"}``, or
@@ -1295,8 +1409,14 @@ class A2aDigest:
         A bundle must carry string ``peer``/``text`` fields (an empty value is
         legal but can never match progress) and, when present, a string
         ``id``; the remaining optional fields are passthrough. A stamped
-        synthetic id whose hash no longer matches its entry means the entry
-        was edited in place → corrupt (the id can no longer be trusted).
+        synthetic id must describe its entry AND its position in ``scope``
+        (I3): the hash covers the entry content for its source scope, a
+        tomb-scope ordinal equals the entry's frozen position in the
+        tombstone, a main-scope ordinal is a unique, increasing main-file
+        ordinal bounded by the recorded absorbed ``main_head`` count, and
+        two entries may never share one stamp. Any violation (edited in
+        place, wrong source scope, collapsed/duplicate ordinal) is corrupt —
+        the source blocks recovery until repaired.
         """
         try:
             raw = path.read_text("utf-8")
@@ -1353,6 +1473,8 @@ class A2aDigest:
             logger.warning(
                 "a2a digest: pending file progress schema mismatch — kept unchanged")
             return None
+        seen_stamps: set = set()
+        main_stamp_ordinals: list = []
         for ordinal, bundle in enumerate(bundles, start=1):
             if (not isinstance(bundle, dict)
                     or not isinstance(bundle.get("peer"), str)
@@ -1366,11 +1488,27 @@ class A2aDigest:
                 logger.warning(
                     "a2a digest: pending entry id schema mismatch — kept unchanged")
                 return None
-            if (stamp and not _syn_identity_consistent(stamp, bundle)):
+            if stamp and not _syn_identity_consistent(
+                    stamp, bundle, ordinal=ordinal, scope=scope):
                 logger.warning(
                     "a2a digest: pending entry %d no longer matches its stamped "
                     "id — kept unchanged", ordinal)
                 return None
+            parts = _syn_stamp_parts(stamp) if stamp else None
+            if parts is not None:
+                if stamp in seen_stamps:
+                    logger.warning(
+                        "a2a digest: pending entry %d duplicates a stamped "
+                        "synthetic id — kept unchanged", ordinal)
+                    return None
+                seen_stamps.add(stamp)
+                stored_ordinal, stored_hash = parts
+                tomb_hash = _syn_identity(
+                    TOMB_SCOPE, 0, bundle).rsplit(":", 1)[1]
+                if (scope == TOMB_SCOPE and stored_hash == tomb_hash):
+                    pass  # positional check already done above
+                else:
+                    main_stamp_ordinals.append(stored_ordinal)
             # the OPTIONAL fields are validated deeply as well: a string
             # ``ts`` or a non-string ``sender``/``chat_type`` would otherwise
             # be accepted as data, re-persisted into the tombstone and only
@@ -1387,6 +1525,19 @@ class A2aDigest:
                         "a2a digest: pending entry %d %s schema mismatch — "
                         "kept unchanged", ordinal, field)
                     return None
+        if main_stamp_ordinals:
+            # main-absorbed entries keep their main-file ordinal: they must
+            # be unique and increasing in tombstone order and bounded by the
+            # recorded absorbed head count (a stamp outside that range can
+            # never have come from the frozen main source).
+            if (any(b <= a for a, b in zip(main_stamp_ordinals,
+                                           main_stamp_ordinals[1:]))
+                    or head is None
+                    or max(main_stamp_ordinals) > head["count"]):
+                logger.warning(
+                    "a2a digest: pending entry main ordinals inconsistent "
+                    "with the recorded head — kept unchanged")
+                return None
         return {
             "bundles": bundles,
             "recovered": list(recovered),
@@ -1560,7 +1711,7 @@ class A2aDigest:
         main, tomb = self._pending_paths()
         if not main.exists():
             return False
-        main_doc = self._read_pending_doc(main)
+        main_doc = self._read_pending_doc(main, MAIN_SCOPE)
         if main_doc is None:
             return True
         if not tomb.exists():

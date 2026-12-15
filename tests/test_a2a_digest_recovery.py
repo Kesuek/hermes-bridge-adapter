@@ -8,6 +8,8 @@ schema violations each have to converge without losing an entry, without a
 double offer and without overwriting data the engine could not read.
 """
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from hermes_bridge_sdk.a2a_digest import (  # noqa: E402
     A2aDigest,
     RECENT_IDS_LIMIT,
     _file_safe,
+    _syn_identity,
 )
 
 
@@ -490,3 +493,240 @@ def test_a_live_flush_cannot_confirm_a_same_named_legacy_entry(tmp_path, monkeyp
     assert [e["id"] for e in engine.take_legacy_pending()] == ["r1"]
     assert tomb.exists()
     assert json.loads(tomb.read_text("utf-8"))["recovered"] == []
+
+
+# ── upgrade compatibility + bounded recovery file names ─────────────
+
+
+def _fresh_child(script: str, *args) -> dict:
+    """Run a snippet in a FRESH python process (restart boundary)."""
+    path = os.pathsep.join(
+        p for p in (str(ROOT), str(ROOT / "wrappers"),
+                    os.environ.get("PYTHONPATH", "")) if p)
+    env = {**os.environ, "PYTHONPATH": path,
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run(
+        [sys.executable, "-c", script, *map(str, args)],
+        capture_output=True, text=True, check=True, env=env)
+    return json.loads(done.stdout)
+
+
+_TAKE_CHILD = (
+    "import json, sys\n"
+    "from hermes_bridge_sdk.a2a_digest import A2aDigest\n"
+    "print(json.dumps(A2aDigest(sys.argv[1]).take_legacy_pending()))\n"
+)
+_FLUSH_CHILD = (
+    "import json, sys\n"
+    "from hermes_bridge_sdk.a2a_digest import A2aDigest\n"
+    "print(json.dumps(A2aDigest(sys.argv[1]).flush_due()))\n"
+)
+
+
+def _legacy_lossy(value: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in value)
+
+
+def _preupgrade_inbox_file(d: Path, msg_id: str, peer: str, text: str) -> Path:
+    inbox = d / "inbox" / "a2a"
+    inbox.mkdir(parents=True, exist_ok=True)
+    path = inbox / f"{msg_id}.json"
+    write_private(path, json.dumps({
+        "id": msg_id, "type": "message", "sender": peer, "text": text,
+        "metadata": {"a2a_digest": True, "dedupe_key": msg_id},
+    }, ensure_ascii=False))
+    return path
+
+
+def test_upgrade_rewrite_reuses_the_preupgrade_bundle_id(tmp_path):
+    """An inbox bundle written BEFORE the upgrade (legacy lossy stem) whose
+    progress write failed must be re-written after the upgrade under the SAME
+    id — never as a second deliverable file with a different dedupe key."""
+    d = _bridge(tmp_path)
+    entry = {"peer": "P1", "text": "already published"}
+    syn = _syn_identity("tomb", 1, entry)
+    legacy_id = "a2a_digest_recovered_" + _legacy_lossy(syn)
+    old_path = _preupgrade_inbox_file(d, legacy_id, "P1", entry["text"])
+    _main, tomb = _pending_docs(A2aDigest(d))
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps({
+        "bundles": [{**entry, "id": syn}], "recovered": []},
+        ensure_ascii=False))
+    engine = A2aDigest(d)
+    offered = engine.take_legacy_pending()
+    assert [e["id"] for e in offered] == [syn]
+    path = engine.write_legacy_bundle(offered[0])
+    assert path == old_path
+    assert json.loads(path.read_text("utf-8"))["id"] == legacy_id
+    assert len(_inbox_files(d)) == 1          # no second deliverable file
+    assert _fresh_child(_TAKE_CHILD, d) == []
+
+
+def test_upgrade_rewrite_reuses_preupgrade_long_unicode_bundle_id(tmp_path):
+    """The same upgrade rule for a long unicode id the baseline wrote under
+    its raw (isalnum) stem: the existing file is adopted by its id."""
+    d = _bridge(tmp_path)
+    ident = "é" * 40
+    legacy_id = "a2a_digest_recovered_" + _legacy_lossy(ident)
+    old_path = _preupgrade_inbox_file(d, legacy_id, "P1", "retained")
+    _main, tomb = _pending_docs(A2aDigest(d))
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps({
+        "bundles": [{"id": ident, "peer": "P1", "text": "retained"}],
+        "recovered": []}, ensure_ascii=False))
+    engine = A2aDigest(d)
+    offered = engine.take_legacy_pending()
+    path = engine.write_legacy_bundle(offered[0])
+    assert path == old_path
+    assert len(_inbox_files(d)) == 1
+
+
+def test_long_unicode_recovery_id_writes_a_bounded_distinct_stem(tmp_path):
+    """A long but legal unicode id must stay writable (bounded, collision-safe
+    encoding): percent-escaping alone exceeded NAME_MAX (errno 36) and blocked
+    recovery; distinct ids keep distinct stems."""
+    a, b = "é" * 40, "é" * 39 + "è"
+    stems = [_file_safe(a), _file_safe(b)]
+    assert stems[0] != stems[1]
+    assert all(len("a2a_digest_recovered_" + s + ".json."
+                   + "0" * 32 + ".tmp") < 256 for s in stems)
+
+    d = _bridge(tmp_path)
+    main, _tomb = _pending_docs(A2aDigest(d))
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps([
+        {"id": a, "peer": "P1", "text": "one"},
+        {"id": b, "peer": "P1", "text": "two"},
+    ], ensure_ascii=False))
+    engine = A2aDigest(d)
+    rows = engine.take_legacy_pending()
+    paths = [engine.write_legacy_bundle(row) for row in rows]
+    assert all(p is not None and p.exists() for p in paths)
+    assert len({p.name for p in paths}) == 2
+    assert sorted(json.loads(p.read_text("utf-8"))["text"]
+                  for p in paths) == ["one", "two"]
+    assert _fresh_child(_TAKE_CHILD, d) == []
+
+
+# ── E1 required fields are schema-strict (W3) ────────────────────────
+
+
+@pytest.mark.parametrize("entry", [
+    {"sender": "P1", "text": "missing ts"},
+    {"ts": 1.0, "text": "missing sender"},
+    {"ts": 1.0, "sender": "P1", "text": None},
+    {"ts": True, "sender": "P1", "text": "bool ts"},
+])
+def test_e1_missing_required_buffer_fields_blocks_persist(tmp_path, entry):
+    """A peer-state buffer entry missing a required field (ts/sender/text) is
+    corrupt data (W3): bytes preserved, nothing persisted, flush never raises —
+    in-process and after a fresh-process restart."""
+    d = _bridge(tmp_path)
+    engine = A2aDigest(d)
+    sf = engine._state_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    bad = {"P1": {"state": "digesting", "buffer": [entry],
+                  "last_msg_ts": 1.0, "last_inbound_ts": 1.0,
+                  "digest_until": 0.0, "cooldown_until": 0.0}}
+    raw = json.dumps(bad, ensure_ascii=False)
+    sf.write_text(raw, encoding="utf-8")
+    assert engine._save() is False
+    assert sf.read_text("utf-8") == raw
+    assert engine.flush_due() == {}
+    assert sf.read_text("utf-8") == raw
+    assert _fresh_child(_FLUSH_CHILD, d) == {}
+    assert sf.read_text("utf-8") == raw
+
+
+@pytest.mark.parametrize("state", [
+    {"buffer": []},
+    {"state": "digesting", "buffer": []},
+    {"state": "digesting", "buffer": [], "last_msg_ts": 0.0,
+     "last_inbound_ts": 0.0, "digest_until": 0.0, "cooldown_until": "x"},
+])
+def test_e1_missing_required_peer_state_fields_blocks_persist(tmp_path,
+                                                             state):
+    """The peer state itself is schema-strict: missing/wrong machine fields
+    are corrupt, never silently replaced by a fresh shape on the next save."""
+    d = _bridge(tmp_path)
+    engine = A2aDigest(d)
+    sf = engine._state_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"P1": state})
+    sf.write_text(raw, encoding="utf-8")
+    assert engine._save() is False
+    assert sf.read_text("utf-8") == raw
+
+
+# ── main progress survives a failed merge write (per-source progress) ─
+
+
+def test_failed_merge_write_honors_confirmed_main_progress(tmp_path,
+                                                           monkeypatch):
+    """The merge write fails while main durably confirms ``done`` in its own
+    ``recovered`` list: the retry must offer ONLY ``open`` — never re-offer the
+    already-confirmed entry — and leave both sources untouched."""
+    d = _bridge(tmp_path)
+    main, tomb = _pending_docs(A2aDigest(d))
+    main.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"bundles": [{"id": "done", "peer": "P1", "text": "a"},
+                       {"id": "open", "peer": "P1", "text": "b"}],
+           "recovered": ["done"]}
+    raw = json.dumps(doc, ensure_ascii=False)
+    main.write_text(raw, encoding="utf-8")
+    engine = A2aDigest(d)
+    engine._write_pending_doc = lambda *a, **kw: (_ for _ in ()).throw(
+        OSError("injected merge write failure"))
+    first = engine.take_legacy_pending()
+    assert [e["id"] for e in first] == ["open"]
+    assert main.read_text("utf-8") == raw
+    assert not tomb.exists()
+    assert [e["id"] for e in _fresh_child(_TAKE_CHILD, d)] == ["open"]
+
+
+# ── stamped synthetic ids: source + ordinal consistency are validated ─
+
+
+def test_duplicate_stamped_synthetic_ordinal_blocks_source(tmp_path):
+    """Two entries carrying the SAME stamped synthetic id (collapsed ordinal)
+    contradict I3/W3: the source is corrupt, nothing is offered, nothing is
+    rewritten or retired — before and after a fresh-process restart."""
+    d = _bridge(tmp_path)
+    main, tomb = _pending_docs(A2aDigest(d))
+    main.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"peer": "P1", "text": "same"}
+    entry["id"] = _syn_identity("tomb", 1, entry)
+    raw = json.dumps({"bundles": [entry, dict(entry)], "recovered": []},
+                     ensure_ascii=False)
+    write_private(tomb, raw)
+    engine = A2aDigest(d)
+    assert engine.take_legacy_pending() == []
+    assert tomb.read_text("utf-8") == raw
+    assert _fresh_child(_TAKE_CHILD, d) == []
+    assert tomb.read_text("utf-8") == raw
+
+
+def test_stamped_synthetic_ordinal_mismatch_blocks_source(tmp_path):
+    """A stamped ``syn:<ordinal>:<hash>`` whose ordinal does not match the
+    entry's frozen source position (or whose scope does not match the file)
+    is corrupt, not silently re-identified."""
+    d = _bridge(tmp_path)
+    main, tomb = _pending_docs(A2aDigest(d))
+    main.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"peer": "P1", "text": "one"}
+    entry["id"] = _syn_identity("tomb", 2, entry)   # ordinal 2 at position 1
+    raw = json.dumps({"bundles": [entry], "recovered": []},
+                     ensure_ascii=False)
+    write_private(tomb, raw)
+    engine = A2aDigest(d)
+    assert engine.take_legacy_pending() == []
+    assert tomb.read_text("utf-8") == raw
+
+    tomb.unlink()
+    main_entry = {"peer": "P1", "text": "m"}
+    main_entry["id"] = _syn_identity("tomb", 1, main_entry)  # wrong source
+    main_raw = json.dumps([main_entry], ensure_ascii=False)
+    main.write_text(main_raw, encoding="utf-8")
+    restarted = A2aDigest(d)
+    assert restarted.take_legacy_pending() == []
+    assert main.read_text("utf-8") == main_raw
