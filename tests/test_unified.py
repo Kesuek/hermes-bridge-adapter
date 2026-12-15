@@ -421,12 +421,12 @@ def test_unified_mode_rejects_invalid_value(tmp_path):
 
 def test_unified_routing_uses_unified_handle(tmp_path):
     """The routing context uses the unified handle, not the raw
-    bridge identity — "[Message from Kesuek ...]" not "[... from ronny ...]".
+    bridge identity — "[Message from DisplayName ...]" not "[... from ronny ...]".
     Leader marking is dropped in favor of the unified handle."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._usernames = {"ronny": "Kesuek"}
+    a._usernames = {"ronny": "DisplayName"}
     a._identity_map = {"ronny": ["user@example.com", "ronny"]}
     a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
@@ -444,7 +444,7 @@ def test_unified_routing_uses_unified_handle(tmp_path):
 
     asyncio.run(run())
     event = a.handle_message.await_args[0][0]
-    assert "Message from Kesuek over imsg~" in event.text
+    assert "Message from DisplayName over imsg~" in event.text
     assert "unified thread 'projekt'" in event.text
     assert "reply to unified~projekt" in event.text
     # No raw bridge identity, no leader suffix, no member count.
@@ -452,7 +452,7 @@ def test_unified_routing_uses_unified_handle(tmp_path):
     assert "Leader]" not in event.text
     assert "(2 members)" not in event.text
     # The session user_name is the unified handle, not the raw sender_name.
-    assert event.source.user_name == "Kesuek"
+    assert event.source.user_name == "DisplayName"
 
 
 def test_unified_routing_no_leader_marker_for_non_leader(tmp_path):
@@ -1629,9 +1629,9 @@ def test_resolve_unified_handle(tmp_path):
     a = _make_adapter(tmp_path)
     a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
                                  "aliases": ["user@example.com"]}}
-    a._usernames = {"ronny": "Kesuek"}
-    # Username gesetzt → unified~Kesuek
-    assert a._resolve_unified_handle("imsg", "user@example.com") == "unified~Kesuek"
+    a._usernames = {"ronny": "DisplayName"}
+    # Username gesetzt → unified~DisplayName
+    assert a._resolve_unified_handle("imsg", "user@example.com") == "unified~DisplayName"
     # Kein Username → Fallback auf rohes Handle
     assert a._resolve_unified_handle("imsg", "anja@example.com") == "unified~anja@example.com"
 
@@ -1655,13 +1655,13 @@ def test_agent_handle_from_config(tmp_path):
 def test_relay_uses_unified_handle(tmp_path):
     """Phase 3: relay messages show the unified handle, not the raw
     bridge identity. The ``unified~`` prefix is stripped for display so the
-    relay reads ``[Kesuek] text`` rather than ``[unified~Kesuek] text``."""
+    relay reads ``[DisplayName] text`` rather than ``[unified~DisplayName] text``."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
     a._identity_map = {"ronny": {"wrappers": {"imsg": "user@example.com"},
                                  "aliases": ["user@example.com", "ronny"]}}
-    a._usernames = {"ronny": "Kesuek"}
+    a._usernames = {"ronny": "DisplayName"}
     a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
     a.handle_message = AsyncMock()
@@ -1675,7 +1675,7 @@ def test_relay_uses_unified_handle(tmp_path):
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert talk_files
     data = json.loads(talk_files[0].read_text("utf-8"))
-    assert "[Kesuek]" in data["text"]
+    assert "[DisplayName]" in data["text"]
 
 
 # ── /unified commands require an authorized sender ───────────────
