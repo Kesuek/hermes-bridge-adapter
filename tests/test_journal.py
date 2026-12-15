@@ -861,3 +861,48 @@ def test_quarantine_schema_rejects_invalid_entry_fields_and_keeps_bytes(
 
     assert _qpath(tmp_path).read_bytes() == raw_q
     assert (tmp_path / "bridge" / "unified_threads.json").read_bytes() == raw_s
+
+
+# ── N8: duplicate euid across two journal batches ────────────────────
+
+
+def test_replay_dedupes_a_duplicate_euid_across_two_batches(tmp_path):
+    """N8: the replay classified every pending batch against the same
+    starting buffer and appended BOTH hits of one euid. One occurrence is
+    one entry across the whole pass: the duplicate is dropped, the journal
+    clears after the persist, and a second restart stays stable.
+
+    Evidence boundary: the durable precondition is constructed directly via
+    the journal API (two pending batches carrying the same euid) because no
+    production interleaving producing it was separately proven; the real
+    restart replay is exercised on it.
+    """
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[])
+    a._journal_flush("team", [_entry("same", ts=1.0, euid="same")],
+                     25.0, "imsg")
+    a._journal_flush("team", [_entry("same", ts=1.0, euid="same")],
+                     25.0, "imsg")
+    a._load_unified_threads()
+    buf = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("euid") for e in buf] == ["same"]
+    assert not _jpath(tmp_path).exists()
+
+    b = _restart_adapter(tmp_path)
+    b._load_unified_threads()
+    buf = b._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("euid") for e in buf] == ["same"]
+
+
+def test_replay_keeps_twins_with_distinct_euids_across_batches(tmp_path):
+    """N8: content twins with DIFFERENT durable euids stay two messages —
+    dedupe is by euid only, never by content."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[])
+    a._journal_flush("team", [_entry("same", ts=1.0, euid="EU-1")],
+                     25.0, "imsg")
+    a._journal_flush("team", [_entry("same", ts=1.0, euid="EU-2")],
+                     25.0, "imsg")
+    a._load_unified_threads()
+    buf = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert sorted(e.get("euid") for e in buf) == ["EU-1", "EU-2"]

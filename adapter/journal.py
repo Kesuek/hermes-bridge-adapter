@@ -120,6 +120,25 @@ def _mid_identity(entry, owner: str):
     )
 
 
+def _dedupe_new_entries(entries, seen) -> list:
+    """Keep ONE occurrence per durable ``euid`` across a whole pass.
+
+    ``seen`` holds the euids already present in the buffer or merged by an
+    earlier batch of the same thread; it is updated in place. An entry
+    without an euid is never deduplicated by content (content is not an
+    identity). True twins carry different euids and both survive.
+    """
+    out = []
+    for entry in entries:
+        euid = entry.get("euid")
+        if isinstance(euid, str) and euid:
+            if euid in seen:
+                continue
+            seen.add(euid)
+        out.append(entry)
+    return out
+
+
 def _restore_in_place(target, snapshot) -> None:
     """Restore ``snapshot`` into ``target`` without replacing containers.
 
@@ -418,16 +437,23 @@ class FlushJournal:
         windows = {}
         quarantined = []
         adopted = False
+        seen = {}
         for batch in pending:
             key = str(batch.get("name") or "")
             st = self._owner._adaptive_state(key)
+            buffer = st.setdefault("buffer", [])
+            seen_key = seen.setdefault(key, {
+                e.get("euid") for e in buffer
+                if isinstance(e, dict)
+                and isinstance(e.get("euid"), str) and e.get("euid")})
             entries, overlap, stamped = self._classify(
-                batch, st.setdefault("buffer", []), groups.get(key, []), key,
+                batch, buffer, groups.get(key, []), key,
                 str(batch.get("bridge") or ""))
             adopted = adopted or stamped
             if overlap:
                 quarantined.append((batch, entries, overlap))
                 continue
+            entries = _dedupe_new_entries(entries, seen_key)
             merged.setdefault(key, []).extend(entries)
             windows[key] = _window_of(batch)
 
@@ -583,17 +609,23 @@ class FlushJournal:
         windows = {}
         quarantined = []
         adopted = False
+        seen = {}
         for batch in pending:
             name = str(batch.get("name") or "")
             bridge = str(batch.get("bridge") or "")
             st = self._owner._adaptive_state(name)
             buffer = st.setdefault("buffer", [])
+            seen_key = seen.setdefault(name, {
+                e.get("euid") for e in buffer
+                if isinstance(e, dict)
+                and isinstance(e.get("euid"), str) and e.get("euid")})
             entries, overlap, stamped = self._classify(
                 batch, buffer, groups.get(name, []), name, bridge)
             adopted = adopted or stamped
             if overlap:
                 quarantined.append((batch, entries, overlap))
                 continue
+            entries = _dedupe_new_entries(entries, seen_key)
             merged.setdefault(name, []).extend(entries)
             try:
                 windows[name] = float(batch.get("window"))
