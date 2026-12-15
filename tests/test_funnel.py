@@ -419,29 +419,131 @@ def test_rearm_stamps_the_id_of_a_pre_revision_entry(tmp_path):
     assert on_disk[0]["euid"] == st["buffer"][0]["euid"]
 
 
-# ── a failing journal write never blocks the row's bookkeeping ───────
+# ── a failing delivered mark keeps the row AND the batch ─────────────
 
 
-def test_a_dead_journal_never_blocks_the_row_bookkeeping(tmp_path):
-    """§9.4 rows 4/5: the handoff happened, so the row's confirmations and
-    unlink complete. An unwritable journal leaves the batch unmarked — the
-    resolution owner must re-merge it, never trust a mark nobody wrote."""
+def test_a_failed_mark_keeps_the_row_and_the_unmarked_batch(tmp_path):
+    """§9.4 row 4 / J4: a handoff whose delivered mark never lands is NOT a
+    completed disposition.
+
+    The mark is retried inline a bounded number of times; when every
+    attempt fails the batch stays UNMARKED, the row is NOT unlinked and
+    ownership transfers to the resolution owner — the pending records of
+    the call suppress nothing (L1), so the retry cycle re-dispatches and
+    the orphan is resolved by euid re-merge, never by a repeated mark.
+    """
     a = _make_adapter(tmp_path)
     _seed_thread(a, buffer=[_entry("OLD", ts=time.time() - 5.0)])
     _force_flush_on_entry(a)
     a.handle_message = AsyncMock()
     events = _recorder(a, ["_promote_dedupe_key", "_promote_dispatched_id",
-                           "_unlink_inbox_file"])
-    a._journal_mark_delivered = lambda bid: False
-    a._journal_pop = lambda bid: None
+                           "_unlink_inbox_file", "_journal_pop"])
+    marks = []
+
+    def _dead_mark(bid):
+        marks.append(bid)
+        return False
+
+    a._journal_mark_delivered = _dead_mark
     data, row = _row(a, "m905", dedupe_key="dk-deadjournal")
     rec = asyncio.run(a._process_incoming("imsg", data, row))
-    assert rec["delivered_to_agent"] is True
-    assert _kinds(events) == ["_promote_dedupe_key", "_promote_dispatched_id",
-                              "_unlink_inbox_file"], events
-    assert not row.exists()
-    assert "dk~dk-deadjournal" in a._dedup_map
+
+    assert rec["delivered_to_agent"] is True      # the handoff DID happen
+    assert len(marks) == InboxTransaction.WRITE_RETRIES   # bounded retries
+    assert _kinds(events) == [], events            # tail stopped at P4
+    assert row.exists()                            # row kept for the retry
+    assert "dk~dk-deadjournal" not in a._dedup_map
     batches = json.loads(_jpath(tmp_path).read_text("utf-8"))["batches"]
-    assert len(batches) == 1                      # retained, unresolved
+    assert len(batches) == 1                       # retained, unresolved
     assert batches[0].get("delivered") is not True
     assert [e["text"] for e in batches[0]["entries"]] == ["OLD"]
+    # ownership transferred: no live claim keeps the resolution owner out
+    assert a._journal_claims_snapshot() == set()
+    # and the resolution sweep converges it WITHOUT a repeated mark
+    a._journal_mark_delivered = lambda bid: False   # a foreign mark never runs
+    asyncio.run(a._flush_due_silent_digests())
+    assert not _jpath(tmp_path).exists()            # retired by the resolution
+    st = _disk_state(tmp_path)["team"]["_adaptive"]
+    assert [e["text"] for e in st["buffer"]] == ["OLD"]   # content is back
+
+
+def test_a_transient_mark_failure_is_retried_inline(tmp_path):
+    """§9.1 P4: the FIRST mark attempt failing is not a lost delivery — the
+    bounded inline retry lands it and the ordered tail completes."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[_entry("OLD", ts=time.time() - 5.0)])
+    _force_flush_on_entry(a)
+    a.handle_message = AsyncMock()
+    real = a._journal_mark_delivered
+    attempts = {"n": 0}
+
+    def _flaky_mark(bid):
+        attempts["n"] += 1
+        return real(bid) if attempts["n"] >= 2 else False
+
+    a._journal_mark_delivered = _flaky_mark
+    events = _recorder(a, ["_promote_dedupe_key", "_unlink_inbox_file"])
+    data, row = _row(a, "m906", dedupe_key="dk-flaky")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec["delivered_to_agent"] is True
+    assert attempts["n"] == 2
+    assert _kinds(events) == ["_promote_dedupe_key", "_unlink_inbox_file"]
+    assert not row.exists()
+    assert "dk~dk-flaky" in a._dedup_map
+    assert not _jpath(tmp_path).exists()        # marked, then retired (P7)
+
+
+# ── §9.4 row 18: no gateway handler is NOT a positive handoff ────────
+
+
+def _restart_adapter(a) -> BridgeAdapter:
+    """A fresh adapter on the same bridge dir (a process restart)."""
+    from gateway.config import PlatformConfig
+
+    return BridgeAdapter(PlatformConfig(
+        enabled=True, extra={"bridge_dir": str(a._bridge_dir)}))
+
+
+def test_no_gateway_handler_at_the_entry_flush_keeps_the_row(tmp_path):
+    """§9.4 row 18 (EF): the real gateway returns WITHOUT accepting the event
+    when no message handler is installed. That is not a handoff: the row
+    stays, the pending records are released and the batch re-arms into the
+    state — durably, so a restart cannot lose it either."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[_entry("OLD", ts=time.time() - 5.0)])
+    _force_flush_on_entry(a)
+    data, row = _row(a, "m910", dedupe_key="dk-no-handler")
+
+    with pytest.raises(RuntimeError, match="no positive handoff"):
+        asyncio.run(a._process_incoming("imsg", data, row))
+
+    assert row.exists()                            # the re-poll owns the row
+    st = _disk_state(tmp_path)["team"]["_adaptive"]
+    assert [e["text"] for e in st["buffer"]] == ["OLD"]   # re-armed durably
+    assert not _jpath(tmp_path).exists()           # retired after the persist
+    assert "pk~dk-no-handler" not in a._dedup_map  # F2 released the pendings
+    assert "pi~imsg~m910" not in a._dedup_map
+
+    b = _restart_adapter(a)
+    b._load_unified_threads()
+    assert [e["text"] for e in b._unified_threads["team"]["_adaptive"]["buffer"]] \
+        == ["OLD"]
+
+
+def test_no_gateway_handler_at_the_timer_flush_rearms_the_batch(tmp_path):
+    """§9.4 row 18 (TF): the timer's dispatch is refused by a gateway without
+    a handler — the batch re-arms instead of being consumed, and the content
+    survives a restart because the re-arm persisted it."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[_entry("OLD", ts=time.time() - 5.0)])
+
+    asyncio.run(a._flush_due_silent_digests())
+
+    assert [e["text"] for e in _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]] \
+        == ["OLD"]
+    assert not _jpath(tmp_path).exists()
+
+    b = _restart_adapter(a)
+    b._load_unified_threads()
+    assert [e["text"] for e in b._unified_threads["team"]["_adaptive"]["buffer"]] \
+        == ["OLD"]

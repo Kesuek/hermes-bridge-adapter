@@ -368,6 +368,11 @@ def test_reconcile_traversal_name_stays_unregistered(tmp_path):
 def test_poll_all_picks_up_newly_registered_bridge(tmp_path):
     """A bridge added to the registry is polled on the next cycle."""
     a = _make_adapter(tmp_path)
+    # The row is consumed only after a POSITIVE handoff (§9.2), so the
+    # gateway under test installs a handler: without one the gateway
+    # declines the event and the row is deliberately kept (see the
+    # no-handler tests).
+    a.handle_message = AsyncMock()
     reg = a._bridge_dir / "registry"
     reg.mkdir()
     (reg / "a.yaml").write_text("name: a\n", encoding="utf-8")

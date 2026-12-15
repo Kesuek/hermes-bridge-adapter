@@ -65,7 +65,7 @@ from .ingress import IngressMixin
 from .buffers import BuffersMixin
 from .unified import UnifiedMixin
 from .delivery import DeliveryMixin
-from .funnel import FunnelMixin
+from .funnel import FunnelMixin, gateway_accepted
 from .state import (
     _adaptive_restore,
     _adaptive_snapshot,
@@ -148,6 +148,12 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         # pending ledger stamps and the consumed flush batch into it, and
         # the funnel orders the disposition (spec §6).
         self._active_txn = None
+
+        # Per-bid ownership over the dispatch await (spec §9.1): the RAM
+        # claim registry ``bid → owner token`` of every journalled batch a
+        # live attempt still owns. Deliberately NOT persisted — all durable
+        # delivery evidence lives in the journal's mark and in the ledger.
+        self._flush_journal_claims: dict[str, object] = {}
 
         # Unified threads : {name → thread dict} loaded from disk.
         self._unified_threads: dict[str, dict] = {}
@@ -459,10 +465,19 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
 
         await self.handle_message(event)
 
-        # The event passed every adapter-level gate and was handed to the
-        # gateway framework for an agent turn. The row is unlinked by the
-        # funnel AFTER the handoff's ordered writes (F1/F5: mark → confirms
-        # → unlink → pop) — never here.
+        if not gateway_accepted(self, event):
+            # §9.2/§9.4 row 18: a gateway that returns WITHOUT accepting the
+            # event (no installed message handler, early decline) is not a
+            # positive handoff. Re-arm the consumed flush batch and keep the
+            # row: the retry is the row's next poll cycle (F2).
+            raise RuntimeError(
+                "gateway did not accept the event — no positive handoff, "
+                "row kept and flush batch re-armed")
+
+        # The event passed every adapter-level gate and was accepted by the
+        # gateway for an agent turn. The row is unlinked by the funnel AFTER
+        # the handoff's ordered writes (F1/F5: mark → confirms → unlink →
+        # pop) — never here.
         return self._write_delivery_receipt(
             bridge, data, filepath, delivered=True, reason=None,
             dedupe_key=receipt_key,
@@ -497,30 +512,36 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         """Keyed mirror-copy gate, then wrapper-id duplicate gate.
 
         Returns ``(terminal_receipt_or_None, inbound_dedupe_key)``; the
-        first-sighting key is recorded as PENDING here — the poll loop
-        promotes it to confirmed when the pipeline completed, so a crash
-        between pre-stamp and turn retries the file (two-phase ledger).
+        first-sighting key is recorded as PENDING here — the funnel
+        promotes it once the pipeline completed, so a crash between
+        pre-stamp and turn retries the file (two-phase ledger).
+
+        Both drop paths are DETERMINISTIC drops (L2) and therefore the named
+        owner of the row's identity bookkeeping (L6): the row's dispatched
+        id is stamped into the transaction so the funnel promotes it in
+        front of the unlink — a pending id never outlives its dropped row.
         """
         # drop a mirrored copy whose dedupe_key is already in the
         # persisted ledger BEFORE any turn, relay or command parsing (the
         # loop-breaking gate; transport ids are fresh per hop and cannot
         # catch re-id-ing wrapper chains). A first-sighting key is recorded
-        # as pending immediately; the poll loop promotes it once the file
+        # as pending immediately; the funnel promotes it once the file
         # finished without an exception — crash-safety now falls on the
         # two-phase ledger instead of silently consuming the message.
         inbound_dedupe_key = self._inbound_dedupe_key(data)
-        self._txn().stamp_key(inbound_dedupe_key)
         if self._is_seen_dedupe_key(inbound_dedupe_key):
             logger.info(
                 "Mirror copy suppressed: dedupe_key=%s bridge=%s",
                 inbound_dedupe_key, bridge,
             )
+            self._stamp_row_id_for_drop(bridge, data)
             receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="dedupe_key_seen", dedupe_key=inbound_dedupe_key,
             )
             return receipt, inbound_dedupe_key
         if inbound_dedupe_key:
+            self._txn().stamp_key(inbound_dedupe_key)
             self._record_dedupe_key(inbound_dedupe_key)
 
         # drop wrapper-id duplicates before any dispatch (a crash
@@ -532,12 +553,25 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                 "Duplicate inbound message suppressed: %s %s",
                 bridge, data.get("id") or data.get("message_id"),
             )
+            self._stamp_row_id_for_drop(bridge, data)
             receipt = self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="duplicate_id",
             )
             return receipt, inbound_dedupe_key
         return None, inbound_dedupe_key
+
+    def _stamp_row_id_for_drop(self, bridge: str, data: dict) -> None:
+        """Stage the dropped row's dispatched id for its pre-unlink confirm.
+
+        L6's bookkeeping rule for the deterministic gate drop: the pending
+        ``pi~`` record of this row (left behind by an interrupted earlier
+        attempt) is promoted by the funnel's ordered tail before the unlink.
+        The staging itself writes nothing — the funnel owns the write.
+        """
+        local_id = data.get("id") or data.get("message_id") or ""
+        if local_id:
+            self._txn().stamp_id(f"{bridge}~{local_id}")
 
     def _pi_apply_inbound_rules_gate(
         self, bridge: str, data: dict, filepath: Path, text: str
@@ -779,9 +813,9 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                         prot.get("messages") or [], qualified_mid,
                         unified_name, bridge):
                     # already collected (crash between save and unlink) —
-                    # confirm + drop, never double-log
-                    self._record_dispatched_id(bridge, mid)
-                    self._promote_dispatched_id(qualified_mid)
+                    # confirm + drop, never double-log. The drop completes
+                    # the row's id bookkeeping in front of its unlink (L6).
+                    self._txn().stamp_id(qualified_mid)
                     terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,
                         reason="protokoll_collected",
@@ -805,8 +839,10 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                         f"protokoll state persist failed ({unified_name}) — "
                         "row stays for retry")
                 self._record_dispatched_id(bridge, mid)
-                # the collected entry is durable — confirm immediately
-                self._promote_dispatched_id(qualified_mid)
+                # the collected entry is durable — stage the confirmation
+                # so the funnel promotes it in front of the row's unlink
+                # (L4/L6: the id is confirmed right after the persist).
+                self._txn().stamp_id(qualified_mid)
                 terminal = self._write_delivery_receipt(
                     bridge, data, filepath, delivered=False,
                     reason="protokoll_collected",
@@ -884,13 +920,18 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         if self._buffered_mid_evidence(st, qualified_mid, unified_name, bridge):
             # already buffered: the durable buffer entry IS the evidence,
             # so the crash-window retry of the same row drops instead of
-            # buffering it a second time
-            self._record_dispatched_id(bridge, mid)
-            self._promote_dispatched_id(qualified_mid)
+            # buffering it a second time. The drop completes the row's id
+            # bookkeeping in front of its unlink (L6).
+            self._txn().stamp_id(qualified_mid)
             return text, self._write_delivery_receipt(
                 bridge, data, filepath, delivered=False,
                 reason="already_buffered",
             )
+        # Resolution step first (§9.1): the thread's unowned unresolved
+        # batches land in the state before this attempt notes its row and
+        # journals any new material. The snapshot below therefore covers
+        # the resolved buffer, not the pre-resolution one.
+        self._resolve_unowned_batches(unified_name)
         pre = _adaptive_snapshot(st)
         act, detail = self._buffer_note(
             st, sender, text, profile, peer=unified_name, mid=qualified_mid,
@@ -939,11 +980,11 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         if act == "dispatch":
             return text, None
         # act == "buffer": the buffered copy is DURABLE once this checked
-        # persist succeeded — record and confirm the id in front of the
-        # unlink, so a crash in between reads as a duplicate drop instead
-        # of a double buffer.
+        # persist succeeded — stage the id confirmation in front of the
+        # unlink, so a crash in between reads as a duplicate drop instead of
+        # a double buffer (L4/L6).
         self._record_dispatched_id(bridge, mid)
-        self._promote_dispatched_id(qualified_mid)
+        self._txn().stamp_id(qualified_mid)
         return text, self._write_delivery_receipt(
             bridge, data, filepath, delivered=False,
             reason=buffered_reason(detail),

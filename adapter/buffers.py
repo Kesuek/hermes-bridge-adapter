@@ -16,6 +16,7 @@ from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from .config import BridgeConfig, _qualified_user_id
+from .funnel import gateway_accepted
 from .state import _adaptive_restore, _adaptive_snapshot, _merge_by_euid
 
 
@@ -484,16 +485,89 @@ class BuffersMixin:
     def _journal_flush(self, name: str, entries: list, window: float, bridge: str):
         """Durably record ONE rendered batch; returns its id or ``None``
         when the checked write failed (the caller must not commit the
-        emptied state)."""
-        return self._journal().add(name, entries, window, bridge)
+        emptied state).
+
+        A recorded batch is CLAIMED by the flushing attempt here, at P1 and
+        synchronously (§9.1): ownership is a RAM registry entry that keeps
+        every other task — the thread's next flush attempt, the periodic
+        sweep, J8 supersession — off a bid that is still awaiting its
+        dispatch.
+        """
+        bid = self._journal().add(name, entries, window, bridge)
+        if bid:
+            self._journal_claim(bid)
+        return bid
 
     def _journal_pop(self, bid: "str | None") -> None:
-        """Drop ONE consumed/confirmed batch by id (checked, best effort)."""
+        """Drop ONE consumed/confirmed batch by id (checked, best effort).
+
+        A successful disposition ends the owner chain here, so the claim is
+        released with it.
+        """
         self._journal().pop(bid)
+        self._journal_transfer(bid)
 
     def _journal_mark_delivered(self, bid: "str | None") -> bool:
         """Durably mark a handed-off batch before its record is removed."""
         return self._journal().mark_delivered(bid)
+
+    def _journal_supersede(self, bid: "str | None") -> bool:
+        """J8: retire the unowned batches this delivered batch covers."""
+        if not bid:
+            return False
+        return self._journal().supersede(
+            bid, skip=self._journal_claims_snapshot())
+
+    # ── per-bid ownership (spec §9.1/§11) ─────────────────────────────
+
+    def _journal_claims(self) -> dict:
+        """The RAM claim registry ``bid → owner token`` (created lazily)."""
+        claims = self.__dict__.get("_flush_journal_claims")
+        if claims is None:
+            claims = {}
+            self._flush_journal_claims = claims
+        return claims
+
+    def _journal_claim(self, bid: "str | None") -> None:
+        """Claim a freshly journalled batch for this attempt (no await)."""
+        if bid:
+            self._journal_claims()[bid] = object()
+
+    def _journal_transfer(self, bid: "str | None") -> None:
+        """Release the claim: the batch becomes resolvable by anyone."""
+        if bid:
+            self._journal_claims().pop(bid, None)
+
+    def _journal_claims_snapshot(self) -> set:
+        """The currently owned bids (a live bid is untouchable)."""
+        return set(self._journal_claims())
+
+    def _resolve_unowned_batches(self, name: "str | None" = None) -> bool:
+        """Resolution step/sweep: resolve UNOWNED batches into the state.
+
+        ``name`` limits the pass to one thread (the resolution step every
+        flush attempt runs before it journals new material); ``None`` is
+        the periodic sweep over every thread in the journal, in journal
+        order, regardless of the thread's machine state.
+        """
+        owned = self._journal_claims_snapshot()
+        try:
+            batches = self._journal().batches()
+        except Exception:                       # noqa: BLE001 - best effort read
+            batches = []
+        scoped = [b for b in batches
+                  if b.get("bid") not in owned
+                  and (name is None or str(b.get("name") or "") == str(name))]
+        if not scoped:
+            return True
+        logger.warning(
+            "resolving %d unowned flush batch(es)%s", len(scoped),
+            "" if name is None else f" of thread {name!r}")
+        return self._journal().resolve(name, skip=owned)
+
+    def _resolution_sweep(self) -> bool:
+        """First duty of the buffer-flush tick (§9.1): converge orphans."""
+        return self._resolve_unowned_batches(None)
 
     def _journal_quarantine(self):
         """The JQ sidecar of the legacy-overlap quarantine."""
@@ -514,7 +588,17 @@ class BuffersMixin:
 
 
     async def _flush_due_silent_digests(self) -> None:
-        """Flush any silent-mode thread whose digest window has elapsed."""
+        """Flush any silent-mode thread whose digest window has elapsed.
+
+        First duty of the tick (§9.1): the resolution sweep. An orphaned
+        batch — a positive handoff whose mark never landed, or a re-arm
+        whose persist kept failing — must converge in-process without new
+        input and without a restart, so every tick resolves the UNOWNED
+        unresolved batches of every thread in the journal before any
+        due-window work. Owned bids (a live attempt's dispatch await) are
+        never touched.
+        """
+        self._resolution_sweep()
         for name, thread in list(self._unified_threads.items()):
             if thread.get("mode") != "silent":
                 continue
@@ -528,6 +612,9 @@ class BuffersMixin:
             first_member = next(iter(thread.get("members", {}).values()), {}) or {}
             member_bridge = str(first_member.get("bridge") or "")
             p_always = self._buffer_profile_always(member_bridge)
+            # Resolution step of THIS attempt, before it journals material
+            # (§9.1): the thread's own unowned batches land in S first.
+            self._resolve_unowned_batches(name)
             # Snapshot the whole machine blob so every abort path restores
             # the exact pre-flush state (ledger copies included — render
             # prunes them with the rest of the buffer).
@@ -579,15 +666,39 @@ class BuffersMixin:
                 self._silent_rearm(st, name, due[1], p_always, bid)
                 return
             if not delivered:
-                # No thread/recipient/handler is NOT a positive handoff:
-                # the batch re-arms with a warning instead of being
-                # consumed as if it had been delivered.
+                # No thread/recipient/handler is NOT a positive handoff
+                # (§9.2/§9.4 row 18): the batch re-arms with a warning
+                # instead of being consumed as if it had been delivered.
                 self._silent_rearm(st, name, due[1], p_always, bid)
                 continue
             # confirmed delivery: mark first (the durable point of no
-            # return), then remove the batch record.
-            self._journal_mark_delivered(bid)
+            # return), then the J8 supersession, then remove the batch.
+            if not self._journal_mark_delivered_checked(bid):
+                # §9.4 row 5: the handoff happened, the mark did not land.
+                # The batch stays UNMARKED and ownership transfers — the
+                # resolution owner re-merges it by euid into S (a repeated
+                # mark would be delivery evidence without a handoff).
+                self._journal_transfer(bid)
+                logger.warning(
+                    "silent digest of %r handed off but unmarked — batch "
+                    "%s kept for the resolution sweep", name, bid)
+                continue
+            self._journal_supersede(bid)
             self._journal_pop(bid)
+
+    JOURNAL_WRITE_RETRIES = 3
+
+    def _journal_mark_delivered_checked(self, bid: "str | None") -> bool:
+        """Bounded inline retries of the TF delivered mark (§9.1 P4)."""
+        if not bid:
+            return True
+        for attempt in range(1, self.JOURNAL_WRITE_RETRIES + 1):
+            if self._journal_mark_delivered(bid):
+                return True
+            logger.warning(
+                "delivered mark for batch %s not durable (attempt %d/%d)",
+                bid, attempt, self.JOURNAL_WRITE_RETRIES)
+        return False
 
 
     def _silent_rearm(self, st: dict, name: str, entries: list, p: dict,
@@ -596,7 +707,8 @@ class BuffersMixin:
         state (merge by ``euid``, in-flight buffering carries the same
         right), window re-armed and persisted; the journal batch clears
         ONLY after a confirmed persist — a failed save keeps it for the
-        restart replay."""
+        resolution owner (the next tick's sweep; the replay after a
+        restart)."""
         logger.warning(
             "Silent digest dispatch failed for %r — re-arming %d entries",
             name, len(entries), exc_info=True)
@@ -605,13 +717,17 @@ class BuffersMixin:
         st["digest_until"] = time.time() + float(p["digest_window"])
         if self._save_unified_threads():
             self._journal_pop(bid)
+        else:
+            self._journal_transfer(bid)
 
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> bool:
         """Dispatch a silent digest as a MessageEvent on the shared session.
 
-        Returns ``True`` only when the event was handed to the gateway
-        (a positive handoff). A missing thread or member set is NOT a
-        handoff — the caller re-arms the batch instead of consuming it.
+        Returns ``True`` only when the event was actually taken by the
+        gateway (a positive handoff, §9.2). A missing thread or member set
+        is NOT a handoff, and neither is a gateway that returns without
+        accepting the event (no installed message handler): the caller
+        re-arms the batch instead of consuming it.
         """
         thread = self._unified_threads.get(name)
         if not thread:
@@ -637,5 +753,5 @@ class BuffersMixin:
             raw_message={},
         )
         await self.handle_message(event)
-        return True
+        return gateway_accepted(self, event)
 

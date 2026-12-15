@@ -75,6 +75,24 @@ class UnifiedMixin:
                 "unified_threads.json cannot be migrated to the current "
                 "schema — state writes refused: %s", e)
 
+    def _durable_unified_state(self):
+        """The PERSISTED thread state, for coverage proofs (``None`` if unreadable).
+
+        The resolution step must never certify "already in the state" from
+        RAM: a persist that failed leaves RAM ahead of the disk, and a batch
+        whose only durable copy is the journal would then be dropped as
+        covered. A missing file reads as empty state; unreadable bytes are
+        reported and refuse the resolution (the batch then stays).
+        """
+        p = self._unified_path() if self._bridge_dir else None
+        try:
+            return load_unified_state(p)
+        except StateCorrupt as e:
+            logger.warning(
+                "cannot prove durable coverage — the state file is "
+                "unreadable, the journal batch stays: %s", e)
+            return None
+
     def _save_unified_threads(self) -> bool:
         """Persist unified threads to ``unified_threads.json``.
 

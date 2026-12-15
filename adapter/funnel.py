@@ -41,6 +41,7 @@ import logging
 import time
 from pathlib import Path
 
+from gateway.platforms.base import BasePlatformAdapter
 from .journal import DEFAULT_WINDOW
 from .state import _merge_by_euid
 
@@ -59,8 +60,34 @@ def _handed_off(receipt) -> bool:
     return True
 
 
+def gateway_accepted(owner, event) -> bool:
+    """Did the REAL gateway accept the handoff of this event (§9.2)?
+
+    ``handle_message`` returning normally is only a positive handoff when
+    the gateway actually took the event. The gateway's own
+    ``handle_message`` publishes that explicitly: it starts
+    ``event._gateway_accepted = False`` and only sets it ``True`` once a
+    session processing task owns the turn — the no-installed-handler branch
+    (and every other early decline) returns WITHOUT setting it, after
+    logging the dropped inbound. Returning normally must therefore never be
+    read as a handoff on that path (spec §9.4 row 18: no handler is not a
+    positive handoff).
+
+    Any other callable (a test double, a replacement handler) publishes no
+    acceptance flag, so the plain §9.2 rule applies: returning without an
+    exception is the handoff.
+    """
+    func = getattr(owner.handle_message, "__func__", None)
+    if func is not BasePlatformAdapter.handle_message:
+        return True
+    return getattr(event, "_gateway_accepted", False) is True
+
+
 class InboxTransaction:
     """One inbox row's ordered ledger and journal disposition."""
+
+    #: Bounded inline retries of a P4/P5 checked write (§9.1 P4/P5).
+    WRITE_RETRIES = 3
 
     def __init__(self, owner, bridge, filepath):
         self._owner = owner
@@ -104,22 +131,48 @@ class InboxTransaction:
     # ── dispositions ──────────────────────────────────────────────────
 
     def settle(self, receipt) -> None:
-        """F1/F3: one ordered disposition of a completed call (P4–P7)."""
+        """F1/F3: one ordered disposition of a completed call (P4–P7).
+
+        Every checked write failure stops the tail at its own boundary
+        (§9.4 rows 4–7): the row is NOT unlinked, the batch is kept, and
+        the ownership transfers so the resolution owner (the next flush
+        attempt or the periodic sweep) can converge it. Nothing is ever
+        reported as confirmed that the ledger/journal does not hold.
+        """
         if receipt is None:
             # Non-message terminal (reaction, /unified command): its
             # handler owns the row. Only this call's ledger records are
             # the funnel's business.
             self._confirm()
             if self.flush is not None:   # defensive: no bundle without a receipt
-                self._mark_delivered()
-                self._pop()
+                if self._mark_delivered():
+                    self._pop()
+                else:
+                    self._transfer()
             return
         if not _handed_off(receipt):
             self._terminal_drop()
             return
         if self.flush is not None:
-            self._mark_delivered()   # P4 — the durable point of no return
-        self._confirm()              # P5 — key first, then the ids
+            if not self._mark_delivered():
+                # P4 failed after the bounded retries (§9.4 rows 4/5): the
+                # handoff happened, the batch stays UNMARKED, the row stays
+                # put — the pending records suppress nothing (L1), so the
+                # row re-polls and the transferred batch is resolved by
+                # euid re-merge (never by repeating a mark).
+                logger.warning(
+                    "delivered mark stayed unwritten for batch %s — row and "
+                    "batch kept, ownership transferred to the resolution "
+                    "owner", (self.flush or {}).get("bid"))
+                self._transfer()
+                return
+            self._supersede()        # J8 — delivered coverage retires copies
+        if not self._confirm():
+            # P5 failed (rows 6a/6b/6c): the row is not unlinked and the
+            # batch keeps its (now durable) mark; the re-poll completes the
+            # bookkeeping or re-dispatches per the confirmed-record rule.
+            self._transfer()
+            return
         self._unlink()               # P6 — row after the outcome + confirms
         if self.flush is not None:
             self._pop()              # P7 — delivered record is disk hygiene
@@ -131,14 +184,30 @@ class InboxTransaction:
 
     # ── P5: ordered confirmations ─────────────────────────────────────
 
-    def _confirm(self) -> None:
+    def _confirm(self) -> bool:
+        """L6: key first, then the ids — each its own CHECKED write.
+
+        Stops at the first failed write: the ordered sequence breaks where
+        the durable state broke, the remaining pending records stay pending
+        (they suppress nothing, L1) and the caller keeps the row.
+        """
         owner = self._owner
         if self.pending_key:
-            owner._promote_dedupe_key(self.pending_key)   # L6: key first
+            if not owner._promote_dedupe_key(self.pending_key):
+                logger.warning(
+                    "row bookkeeping incomplete: dedupe key %r not confirmed "
+                    "— row kept for the retry", self.pending_key)
+                return False
             self.pending_key = None
-        for key in self.pending_ids:                      # then the ids
-            owner._promote_dispatched_id(key)
-        self.pending_ids.clear()
+        while self.pending_ids:
+            key = self.pending_ids[0]
+            if not owner._promote_dispatched_id(key):
+                logger.warning(
+                    "row bookkeeping incomplete: dispatched id %r not "
+                    "confirmed — row kept for the retry", key)
+                return False
+            self.pending_ids.pop(0)
+        return True
 
     def _release(self) -> None:
         owner = self._owner
@@ -151,19 +220,37 @@ class InboxTransaction:
 
     # ── P4/P7: the batch ──────────────────────────────────────────────
 
-    def _mark_delivered(self) -> None:
+    def _mark_delivered(self) -> bool:
+        """P4: the durable point of no return, with bounded inline retries.
+
+        §9.1 P4/§9.4 rows 4–5: the mark is retried inline a bounded number
+        of times; when every attempt fails the batch stays UNMARKED and no
+        caller may pretend it is delivered (the mark is never repeated by a
+        foreign owner either — an orphan carries no handoff proof).
+        """
         bid = (self.flush or {}).get("bid")
-        if bid and not self._owner._journal_mark_delivered(bid):
-            # J4: a failed mark does not undo the handoff — but the batch
-            # stays unmarked, so a restart must resolve it by re-merge
-            # instead of trusting a mark nobody wrote (W-A window).
+        if not bid:
+            return True
+        for attempt in range(1, self.WRITE_RETRIES + 1):
+            if self._owner._journal_mark_delivered(bid):
+                return True
             logger.warning(
-                "flush batch %s: delivered mark not durable — the handoff "
-                "happened, the batch stays unmarked for the resolution "
-                "owner (W-A window)", bid)
+                "flush batch %s: delivered mark not durable (attempt %d/%d)",
+                bid, attempt, self.WRITE_RETRIES)
+        return False
+
+    def _supersede(self) -> None:
+        """J8: the confirmed delivery retires the batches it fully covers."""
+        bid = (self.flush or {}).get("bid")
+        if bid:
+            self._owner._journal_supersede(bid)
 
     def _pop(self) -> None:
         self._owner._journal_pop((self.flush or {}).get("bid"))
+
+    def _transfer(self) -> None:
+        """Hand the retained batch to the resolution owner (§9.1)."""
+        self._owner._journal_transfer((self.flush or {}).get("bid"))
 
     def _unlink(self) -> None:
         self._owner._unlink_inbox_file(self.filepath)
@@ -171,11 +258,21 @@ class InboxTransaction:
     # ── F3: terminal drop ─────────────────────────────────────────────
 
     def _terminal_drop(self) -> None:
-        """The row is consumed deterministically, the assembled bundle is not."""
+        """The row is consumed deterministically, the assembled bundle is not.
+
+        L6's bookkeeping owner: the row's ledger records are promoted in
+        front of the unlink. A failed promotion keeps the row (the drop is
+        deterministic, so the next re-poll retries it) and the batch.
+        """
         logger.info(
             "terminal drop after the flush consumed the buffer — re-arming "
             "the batch instead of marking it delivered")
-        self._confirm()
+        if not self._confirm():
+            logger.warning(
+                "terminal drop: row bookkeeping not durable — row and batch "
+                "kept for the retry")
+            self._transfer()
+            return
         self._unlink()
         self._rearm()
 
@@ -200,6 +297,7 @@ class InboxTransaction:
             logger.warning(
                 "entry-flush re-arm: thread %r gone — entries stay in the "
                 "flush journal for the restart replay", name)
+            owner._journal_transfer(ctx.get("bid"))
             return
         st = owner._adaptive_state(name)
         merged = _merge_by_euid(
@@ -217,6 +315,9 @@ class InboxTransaction:
             logger.warning(
                 "entry-flush re-arm persist failed for %r — the batch stays "
                 "in the flush journal (sole durable copy)", name)
+            # Ownership transfer (§9.1): the retained batch is resolved by
+            # the thread's next flush attempt or the periodic sweep.
+            owner._journal_transfer(ctx.get("bid"))
 
 
 class FunnelMixin:

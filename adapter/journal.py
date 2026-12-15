@@ -53,6 +53,7 @@ from .quarantine import (
     QuarantineStore,
     identity_key,
 )
+from .state import _merge_by_euid
 
 logger = logging.getLogger("adapter")
 
@@ -72,6 +73,14 @@ def _as_ts(value) -> float:
         return float(value or 0.0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _window_of(batch) -> float:
+    """The re-arm window a batch carries (``DEFAULT_WINDOW`` when unusable)."""
+    try:
+        return float(batch.get("window"))
+    except (AttributeError, TypeError, ValueError):
+        return DEFAULT_WINDOW
 
 
 def _legacy_identity(entry) -> tuple:
@@ -294,6 +303,190 @@ class FlushJournal:
                 logger.warning("%s unlink failed: %s", FILENAME, e)
             return True
         return self._write(p, remaining)
+
+    # ── in-process resolution (no restart) ────────────────────────────
+
+    def resolve(self, name=None, skip=()):
+        """Resolve unresolved UNOWNED batches into the thread state (§9.1).
+
+        The in-process twin of :meth:`replay`: the same euid merge, the same
+        J5 quarantine rule, the same persist-before-pop ordering — but for
+        the batches of ONE thread (the resolution step of that thread's
+        flush attempt) or of every thread in journal order (the periodic
+        resolution sweep), and never for a bid a live attempt still owns.
+
+        ``skip`` are the bids of live owners: a LIVE owned bid is
+        untouchable — not merged, not marked, not popped (§11). Delivered
+        unowned batches are disk hygiene only and are removed.
+
+        An orphaned UNMARKED bid carries no proof that a positive handoff
+        happened, so it is resolved by re-merging its entries into the
+        current state — the mark is NEVER repeated for it (J4/§9.1).
+
+        Returns ``True`` when every scoped batch is gone or covered, and
+        ``False`` as soon as a checked write failed (the batch then stays
+        and the next attempt repeats the same resolution).
+        """
+        skip = {b for b in skip if b}
+        try:
+            batches = self.load()["batches"]
+        except JournalCorrupt as e:
+            logger.warning("Cannot resolve flush journal batches: %s", e)
+            return False
+        p = self.path()
+        if not p:
+            return False
+        scoped = [
+            b for b in batches
+            if b["bid"] not in skip
+            and (name is None or str(b.get("name") or "") == str(name))
+        ]
+        if not scoped:
+            return True
+        delivered = [b for b in scoped if b.get("delivered") is True]
+        pending = [b for b in scoped if b.get("delivered") is not True]
+
+        groups = {}
+        for batch in pending:
+            key = str(batch.get("name") or "")
+            groups.setdefault(key, []).extend(
+                e for e in (batch.get("entries") or []) if isinstance(e, dict))
+
+        # Durable coverage proof: the classic-case no-op is allowed ONLY
+        # when every batch euid already sits in the PERSISTED buffer. RAM
+        # may run ahead of the disk (a re-arm or a flush persist failed),
+        # so the union of the durable buffer and the RAM buffer is installed
+        # before classifying — the batch entries then either really are
+        # durable (no-op) or they are merged and persisted below.
+        before = copy.deepcopy(self._owner._unified_threads)
+        ram_ahead = False
+        read = getattr(self._owner, "_durable_unified_state", None)
+        durable = read() if callable(read) else None
+        if callable(read) and durable is None:
+            return False            # cannot prove coverage → keep the batch
+        if durable is not None:
+            for key in {str(b.get("name") or "") for b in pending}:
+                st = self._owner._adaptive_state(key)
+                thread = durable.get(key)
+                blob = thread.get("_adaptive") if isinstance(thread, dict) else None
+                on_disk = (blob or {}).get("buffer") or []
+                union = _merge_by_euid(on_disk, st.get("buffer") or [])
+                if [e.get("euid") for e in union] != [
+                        e.get("euid") for e in on_disk]:
+                    ram_ahead = True
+                st["buffer"] = union
+
+        store = self.quarantine()
+        merged = {}
+        windows = {}
+        quarantined = []
+        adopted = False
+        for batch in pending:
+            key = str(batch.get("name") or "")
+            st = self._owner._adaptive_state(key)
+            entries, overlap, stamped = self._classify(
+                batch, st.setdefault("buffer", []), groups.get(key, []), key,
+                str(batch.get("bridge") or ""))
+            adopted = adopted or stamped
+            if overlap:
+                quarantined.append((batch, entries, overlap))
+                continue
+            merged.setdefault(key, []).extend(entries)
+            windows[key] = _window_of(batch)
+
+        # JQ record first: a failed write keeps the batch out of both the
+        # state and the quarantine (no silent collapse, no loss).
+        for batch, entries, overlap in quarantined:
+            qid = store.add(batch["bid"], batch.get("name"), entries, overlap)
+            if qid is None:
+                self._rollback(before)
+                logger.warning(
+                    "resolution: quarantine write failed — the batch stays "
+                    "in the journal")
+                return False
+            logger.warning(
+                "resolution: pure-legacy overlap of thread %r quarantined as "
+                "%s — awaiting an operator decision",
+                batch.get("name"), qid)
+
+        now = time.time()
+        for key, entries in merged.items():
+            if not entries:
+                continue
+            st = self._owner._adaptive_state(key)
+            st["buffer"] = _merge_by_euid(st.get("buffer") or [], entries)
+            st["state"] = "digesting"
+            st["digest_until"] = now + (windows.get(key) or DEFAULT_WINDOW)
+            logger.warning(
+                "resolution: re-merged %d journal entr(ies) into %r "
+                "(checked persist next)", len(entries), key)
+
+        if any(merged.values()) or adopted or ram_ahead:
+            if not self._owner._save_unified_threads():
+                self._rollback(before)
+                logger.warning(
+                    "resolution persist failed — the batch stays in the "
+                    "journal (sole durable copy); the next attempt repeats "
+                    "this resolution")
+                return False
+
+        # Every scoped batch is now durably represented: retire them.
+        for batch, _entries, _overlap in quarantined:
+            self.pop(batch["bid"])
+        for batch in pending:
+            self.pop(batch["bid"])
+        for batch in delivered:
+            self.pop(batch["bid"])
+        return True
+
+    def supersede(self, bid, skip=()):
+        """J8: a confirmed delivery retires the batches it fully covers.
+
+        A batch is retired only when its ``euid`` set is a subset of the
+        delivered batch's (uncovered entries are never discarded) and when
+        it is not owned by a live attempt. One checked write.
+        """
+        if not bid:
+            return False
+        try:
+            batches = self.load()["batches"]
+        except JournalCorrupt as e:
+            logger.warning("Cannot supersede journal batches: %s", e)
+            return False
+        delivered = next((b for b in batches if b["bid"] == bid), None)
+        if delivered is None:
+            return True
+        covered = {e.get("euid") for e in delivered.get("entries") or []
+                   if isinstance(e, dict) and e.get("euid")}
+        if not covered:
+            return True
+        skip = {b for b in skip if b} | {bid}
+        victims = []
+        for batch in batches:
+            if batch["bid"] in skip:
+                continue
+            euids = {e.get("euid") for e in batch.get("entries") or []
+                     if isinstance(e, dict) and e.get("euid")}
+            if euids and euids <= covered:
+                victims.append(batch["bid"])
+        if not victims:
+            return True
+        remaining = [b for b in batches if b["bid"] not in victims]
+        p = self.path()
+        if not p:
+            return False
+        if not remaining:
+            if not self._write(p, []):
+                return False
+            self._delete()
+            logger.info(
+                "J8 supersession: %d covered batch(es) retired", len(victims))
+            return True
+        if not self._write(p, remaining):
+            return False
+        logger.info(
+            "J8 supersession: %d covered batch(es) retired", len(victims))
+        return True
 
     # ── replay ────────────────────────────────────────────────────────
 

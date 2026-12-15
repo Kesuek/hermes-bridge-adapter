@@ -156,7 +156,7 @@ class IngressMixin:
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Bad dedup_map.json: %s", e)
 
-    def _record_dispatched_id(self, bridge: str, local_id: str) -> None:
+    def _record_dispatched_id(self, bridge: str, local_id: str) -> bool:
         """Pre-stamp a dispatched inbound message id as PENDING.
 
         Mirrors the reply-map persistence pattern: prune entries older than
@@ -168,43 +168,110 @@ class IngressMixin:
         after the pipeline completed) drops later copies. A crash between
         the pre-stamp and the turn retries the file instead of consuming
         it; loop-breaking still holds because the promotion happens between
-        two sequential poll files."""
+        two sequential poll files.
+
+        Returns ``True`` when the pending record is durable. A failed
+        pre-stamp is reported but not fatal: pending records suppress
+        nothing (L1), so the confirmation write is the one that must land.
+        """
         if not local_id:
-            return
-        self._record_seen_key(self.DEDUP_ID_PENDING_PREFIX + f"{bridge}~{local_id}")
+            return False
+        if not self._record_seen_key(
+                self.DEDUP_ID_PENDING_PREFIX + f"{bridge}~{local_id}"):
+            logger.warning(
+                "dispatched id %s~%s not recorded pending — the ledger is "
+                "the broken surface, the confirmation still has to land",
+                bridge, local_id)
+            return False
+        return True
 
-    def _promote_dispatched_id(self, raw_key: str) -> None:
-        """Confirm a pending dispatched id: handled without exception."""
+    def _promote_dispatched_id(self, raw_key: str) -> bool:
+        """Confirm a pending dispatched id: handled without exception.
+
+        One atomic CHECKED write (W2/L6): on failure the in-memory map rolls
+        back to the pending record, so RAM never claims a confirmation the
+        ledger does not hold. Returns ``True`` when the confirmation is
+        durable.
+        """
         if not raw_key:
-            return
-        self._dedup_map.pop(self.DEDUP_ID_PENDING_PREFIX + raw_key, None)
-        self._record_seen_key(raw_key)
+            return True
+        previous = self._dedup_map
+        self._dedup_map = {
+            k: v for k, v in previous.items()
+            if k != self.DEDUP_ID_PENDING_PREFIX + raw_key}
+        if not self._record_seen_key(raw_key):
+            self._dedup_map = previous
+            logger.warning(
+                "cannot confirm dispatched id %r — the pending record stays "
+                "and the row is kept for the retry", raw_key)
+            return False
+        return True
 
-    def _record_seen_key(self, raw_key: str) -> None:
+    def _record_seen_key(self, raw_key: str) -> bool:
         """Record one seen-dedup key with TTL prune + cap + persist.
 
         Shared ledger writer for both namespaces in ``dedup_map.json``
         (seen ids ``bridge~local_id``; mirror keys ``dk~<dedupe_key>``).
+
+        ONE checked write (W2): the new map is installed in RAM first so a
+        failure can roll it back — RAM never runs ahead of the ledger.
+
+        Retention (L7): pending records (``pk~``/``pi~``) are NEVER pruned
+        by TTL or cap while their row can still be retried, so the TTL
+        filter and the cap only ever evict CONFIRMED records (oldest first
+        under cap pressure). A pending record therefore outlives any TTL
+        horizon and is only ever completed by its own promotion (or
+        released by an abort).
         """
+        previous = self._dedup_map
         now = time.time()
         ttl = self.DEDUP_TTL
         pruned = {
-            k: v for k, v in self._dedup_map.items()
-            if now - float(v.get("ts", 0)) < ttl
+            k: v for k, v in previous.items()
+            if self._is_pending_key(k) or now - self._ledger_ts(v) < ttl
         }
         pruned[raw_key] = {"ts": now}
         cap = self.DEDUP_CAP
         if len(pruned) > cap:
-            kept = sorted(
-                pruned.items(),
-                key=lambda kv: float(kv[1].get("ts", 0)),
+            pending = {k: v for k, v in pruned.items()
+                       if self._is_pending_key(k)}
+            confirmed = sorted(
+                ((k, v) for k, v in pruned.items()
+                 if not self._is_pending_key(k)),
+                key=lambda kv: self._ledger_ts(kv[1]),
                 reverse=True,
-            )[:cap]
-            pruned = dict(kept)
+            )
+            room = max(0, cap - len(pending))
+            pruned = {**dict(confirmed[:room]), **pending}
         self._dedup_map = pruned
-        p = self._dedup_map_path()
-        if p:
-            self._atomic_write_json(p, self._dedup_map)
+        if self._write_ledger():
+            return True
+        self._dedup_map = previous
+        return False
+
+    @staticmethod
+    def _ledger_ts(entry) -> float:
+        """The ``ts`` of one ledger record as a float (0.0 when unusable)."""
+        try:
+            return float((entry or {}).get("ts", 0) or 0)
+        except (AttributeError, TypeError, ValueError):
+            return 0.0
+
+    def _is_pending_key(self, key: str) -> bool:
+        """Is this ledger key an UNCONFIRMED record (``pk~`` / ``pi~``)?"""
+        return key.startswith(self.DEDUP_PENDING_PREFIX) or key.startswith(
+            self.DEDUP_ID_PENDING_PREFIX)
+
+    def _write_ledger(self) -> bool:
+        """Persist the in-memory ledger (checked; the caller rolls back).
+
+        Without a bridge directory there is no durable ledger at all, so
+        there is nothing to check and nothing to lose.
+        """
+        p = self._dedup_map_path() if self._bridge_dir else None
+        if not p:
+            return True
+        return bool(self._atomic_write_json(p, self._dedup_map))
 
     def _is_duplicate(self, bridge: str, data: dict) -> bool:
         """True if this inbound message was already dispatched.
@@ -261,44 +328,78 @@ class IngressMixin:
         """
         return bool(key) and (self.DEDUP_KEY_PREFIX + key) in self._dedup_map
 
-    def _record_dedupe_key(self, key: str) -> None:
+    def _record_dedupe_key(self, key: str) -> bool:
         """Pre-stamp a dedupe_key as PENDING (handled-never-yet).
 
         The pending entry suppresses nothing across a restart: only the
         confirmed ``dk~`` entry (written by :meth:`_promote_dedupe_key`
         when the pipeline completed) drops later copies. Loop-breaking
         still holds, because the promotion happens between two sequential
-        poll files — a same-run loop-back copy sees the confirmed key."""
+        poll files — a same-run loop-back copy sees the confirmed key.
+        """
         if not key:
-            return
-        self._record_seen_key(self.DEDUP_PENDING_PREFIX + key)
+            return False
+        if not self._record_seen_key(self.DEDUP_PENDING_PREFIX + key):
+            logger.warning(
+                "dedupe key %r not recorded pending — the ledger is the "
+                "broken surface, the confirmation still has to land", key)
+            return False
+        return True
 
-    def _promote_dedupe_key(self, key: str) -> None:
-        """Confirm a pending key: handled without exception."""
+    def _promote_dedupe_key(self, key: str) -> bool:
+        """Confirm a pending key: handled without exception.
+
+        One atomic CHECKED write (W2/L6): a failure rolls the in-memory map
+        back to the pending record and returns ``False``, so the funnel can
+        keep the row instead of unlinking a row whose bookkeeping is not
+        durable.
+        """
         if not key:
-            return
-        self._dedup_map.pop(self.DEDUP_PENDING_PREFIX + key, None)
-        self._record_seen_key(self.DEDUP_KEY_PREFIX + key)
+            return True
+        previous = self._dedup_map
+        self._dedup_map = {
+            k: v for k, v in previous.items()
+            if k != self.DEDUP_PENDING_PREFIX + key}
+        if not self._record_seen_key(self.DEDUP_KEY_PREFIX + key):
+            self._dedup_map = previous
+            logger.warning(
+                "cannot confirm dedupe key %r — the pending record stays and "
+                "the row is kept for the retry", key)
+            return False
+        return True
 
-    def _release_pending_dedupe_key(self, key: str) -> None:
+    def _release_pending_dedupe_key(self, key: str) -> bool:
         """Drop a pending key after a pipeline exception: the retry
         re-stamps it (at-least-once across the crash)."""
         if not key:
-            return
-        self._dedup_map.pop(self.DEDUP_PENDING_PREFIX + key, None)
-        p = self._dedup_map_path()
-        if p:
-            self._atomic_write_json(p, self._dedup_map)
+            return True
+        return self._drop_pending(self.DEDUP_PENDING_PREFIX + key)
 
-    def _release_dispatched_id(self, raw_key: str) -> None:
+    def _release_dispatched_id(self, raw_key: str) -> bool:
         """Release a pending dispatched id after a pipeline exception (the
         retry re-stamps it — no-loss mirror of the two-phase dedupe key)."""
         if not raw_key:
-            return
-        self._dedup_map.pop(self.DEDUP_ID_PENDING_PREFIX + raw_key, None)
-        p = self._dedup_map_path()
-        if p:
-            self._atomic_write_json(p, self._dedup_map)
+            return True
+        return self._drop_pending(self.DEDUP_ID_PENDING_PREFIX + raw_key)
+
+    def _drop_pending(self, pending_key: str) -> bool:
+        """Remove ONE pending record with a checked write + RAM rollback.
+
+        A failed release keeps the record in RAM *and* on disk (pending
+        suppresses nothing, so the retry path is unaffected either way).
+        """
+        previous = self._dedup_map
+        if pending_key not in previous:
+            return True
+        self._dedup_map = {k: v for k, v in previous.items()
+                           if k != pending_key}
+        if self._write_ledger():
+            return True
+        self._dedup_map = previous
+        logger.warning(
+            "pending record %r could not be released — it stays pending and "
+            "suppresses nothing", pending_key)
+        return False
 
     # ── Polling ─────────────────────────────────────────────────────
 
