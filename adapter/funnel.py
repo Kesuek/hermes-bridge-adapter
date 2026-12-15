@@ -99,6 +99,9 @@ class InboxTransaction:
         self.pending_ids: "list[str]" = []
         # P1/P2: the rendered batch this call consumed (flush-on-entry).
         self.flush: "dict | None" = None
+        # F02: a /unified command row — its side effects are gated on the
+        # durable confirmation and the funnel owns its unlink.
+        self.command_row: bool = False
 
     # ── P0: pending ledger stamps ─────────────────────────────────────
 
@@ -140,10 +143,17 @@ class InboxTransaction:
         reported as confirmed that the ledger/journal does not hold.
         """
         if receipt is None:
-            # Non-message terminal (reaction, /unified command): its
-            # handler owns the row. Only this call's ledger records are
-            # the funnel's business.
-            self._confirm()
+            # Non-message terminal (reaction, /unified command).
+            if self.command_row:
+                # F02: the command row's unlink belongs to the funnel and
+                # happens only after the durable confirmation landed
+                # (the command gate already promoted or refused earlier).
+                if self._confirm():
+                    self._unlink()
+            else:
+                # its handler owns the row; only this call's ledger
+                # records are the funnel's business
+                self._confirm()
             if self.flush is not None:   # defensive: no bundle without a receipt
                 if self._mark_delivered():
                     self._pop()
@@ -184,6 +194,13 @@ class InboxTransaction:
 
     # ── P5: ordered confirmations ─────────────────────────────────────
 
+    def confirm_now(self) -> bool:
+        """F02: the command gate's explicit confirmation before any side
+        effect (reply, state change). ``True`` = the row's ledger records
+        are durable; ``False`` = the caller must not execute the command
+        and keep the row for the retry."""
+        return self._confirm()
+
     def _confirm(self) -> bool:
         """L6: key first, then the ids — each its own CHECKED write.
 
@@ -194,6 +211,23 @@ class InboxTransaction:
         pending (they suppress nothing, L1) and the caller keeps the row.
         """
         owner = self._owner
+        # F04: every confirmation belonging to this transaction is
+        # protected across the ordered promotion writes — the cap prune
+        # of a later write must not evict the key/id confirmation a
+        # previous write of the same transaction just landed.
+        protected = set()
+        if self.pending_key:
+            protected.add(owner.DEDUP_KEY_PREFIX + self.pending_key)
+        protected.update(self.pending_ids)
+        previous_protected = getattr(owner, "_txn_protected", None)
+        owner._txn_protected = protected
+        try:
+            return self._confirm_steps(owner)
+        finally:
+            owner._txn_protected = previous_protected
+
+    def _confirm_steps(self, owner) -> bool:
+        """The ordered P5 writes behind :meth:`_confirm`."""
         if self.pending_key:
             key = self.pending_key
             if not self._retry_promote(
@@ -363,6 +397,14 @@ class FunnelMixin:
         txn = InboxTransaction(self, bridge, filepath)
         previous = getattr(self, "_active_txn", None)
         self._active_txn = txn
+        if getattr(self, "_unified_state_unreadable", False):
+            # F03: fail before the first side effect — no ledger stamp, no
+            # dispatch, no seen-marker, no row consumption while the state
+            # file is unreadable (the gates would run on an empty thread
+            # map and free the row as a direct message)
+            self._active_txn = previous
+            raise RuntimeError(
+                "unified state unreadable — ingress halted, row stays")
         try:
             try:
                 receipt = await self._process_incoming_impl(

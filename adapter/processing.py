@@ -42,6 +42,7 @@ from .config import (
     _now_iso,
     _qualified_mid,
     _qualified_user_id,
+    _raw_mid,
     _safe_manifest_field,
     read_manifest,
 )
@@ -645,12 +646,23 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             # semantics as the core gateway gate) so ``<bridge>~<sender>``
             # entries only authorize their own bridge.
             sender_id = data.get("sender", "")
+            # F02: the command's durable confirmation comes BEFORE any side
+            # effect (reply, state change) and the row is unlinked only
+            # afterwards — the funnel's settle path owns the unlink for
+            # command rows. A failed confirmation means: command NOT run,
+            # row stays for the retry.
+            txn = getattr(self, "_active_txn", None)
+            if txn is not None:
+                txn.command_row = True
+                if not txn.confirm_now():
+                    raise RuntimeError(
+                        "command confirmation not durable — command not "
+                        "executed, row stays for the retry")
             if not self._is_user_allowed(bridge, _qualified_user_id(bridge, sender_id)):
                 logger.warning(
                     "Rejecting /unified command from unauthorized sender %s "
                     "(bridge=%s)", sender_id, bridge,
                 )
-                self._unlink_inbox_file(filepath)
                 return _UNIFIED_CMD_HANDLED
             await self._handle_unified_command(bridge, data, filepath)
             return _UNIFIED_CMD_HANDLED
@@ -806,9 +818,19 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             # mode=protokoll without /unified protokoll open doesn't
             # silently swallow messages.
             prot = self._unified_threads[unified_name].get("protokoll")
+            if prot is not None and not self._is_user_allowed(
+                    bridge, _qualified_user_id(bridge, sender)):
+                # an unauthorized sender may never contribute to the
+                # protocol: no message append, no collection receipt — the
+                # row falls through to the normal (gateway-gated) dispatch
+                logger.warning(
+                    "protokoll: sender %s is not allowed on %s — "
+                    "contribution refused (no session message, no "
+                    "collection receipt)", sender, bridge)
+                prot = None
             if prot is not None:
                 mid = str(data.get("id") or data.get("message_id") or "")
-                qualified_mid = _qualified_mid(bridge, mid)
+                qualified_mid = _raw_mid(bridge, mid)
                 if qualified_mid and self._mid_evidence(
                         prot.get("messages") or [], qualified_mid,
                         unified_name, bridge):
@@ -916,7 +938,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             return text, None
         st = self._adaptive_state(unified_name)
         mid = str(data.get("id") or data.get("message_id") or "")
-        qualified_mid = _qualified_mid(bridge, mid)
+        qualified_mid = _raw_mid(bridge, mid)
         if self._buffered_mid_evidence(st, qualified_mid, unified_name, bridge):
             # already buffered: the durable buffer entry IS the evidence,
             # so the crash-window retry of the same row drops instead of

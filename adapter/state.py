@@ -172,15 +172,16 @@ def _validate_protocol_entry(entry, where: str) -> None:
 def _validate_adaptive(st, where: str) -> None:
     if not isinstance(st, dict):
         raise StateCorrupt(f"{where}: {ADAPTIVE_KEY} is not an object")
-    state = st.get("state")
-    if state is not None and state not in MACHINE_STATES:
-        raise StateCorrupt(f"{where}: unknown machine state {state!r}")
+    if "state" in st and st["state"] not in MACHINE_STATES:
+        # an explicit null is a wrong type, not a missing field: the
+        # migration fills defaults only for ABSENT legacy fields
+        raise StateCorrupt(f"{where}: unknown machine state {st['state']!r}")
     for key in ("last_msg_ts", "last_inbound_ts", "digest_until",
                 "cooldown_until"):
         if key in st and not _is_number(st[key]):
             raise StateCorrupt(f"{where}: {key} is not numeric")
-    buffer = st.get("buffer")
-    if buffer is not None:
+    if "buffer" in st:
+        buffer = st["buffer"]
         if not isinstance(buffer, list):
             raise StateCorrupt(f"{where}: buffer is not a list")
         for entry in buffer:
@@ -193,13 +194,19 @@ def _validate_thread(name: str, thread: dict) -> None:
         _validate_adaptive(thread[ADAPTIVE_KEY], where)
     if PROTOKOLL_KEY in thread:
         prot = thread[PROTOKOLL_KEY]
-        if not isinstance(prot, dict):
+        if prot is None:
+            # a closed session: the close handler persists ``protokoll:
+            # null`` — that is the documented closed-session form, read
+            # as "no open session" (never as corrupt)
+            pass
+        elif not isinstance(prot, dict):
             raise StateCorrupt(f"{where}: {PROTOKOLL_KEY} is not an object")
-        messages = prot.get("messages")
-        if messages is not None:
-            if not isinstance(messages, list):
+        else:
+            if "messages" in prot and not isinstance(prot["messages"], list):
+                # present-but-not-a-list (null, dict, str) is corrupt: the
+                # absent field is the only accepted "no messages" form
                 raise StateCorrupt(f"{where}: protocol messages is not a list")
-            for entry in messages:
+            for entry in prot.get("messages") or []:
                 _validate_protocol_entry(entry, where)
 
 

@@ -13,6 +13,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -144,17 +145,52 @@ class IngressMixin:
         return self._bridge_dir / "dedup_map.json" if self._bridge_dir else Path()
 
     def _load_dedup_map(self) -> None:
-        """Load seen inbound message ids from ``dedup_map.json`` (best-effort)."""
+        """Load seen inbound message ids from ``dedup_map.json`` (W3).
+
+        A missing file reads as an empty ledger. Unreadable bytes or a
+        schema violation (wrong root type, non-object entry, non-numeric
+        or non-finite ``ts``) mark the ledger CORRUPT: the bytes are
+        preserved, the in-memory map stays empty and every write/unlink
+        path refuses until an operator repairs or removes the file.
+        """
         self._dedup_map: dict[str, dict] = {}
+        self._dedup_corrupt = False
         p = self._dedup_map_path()
         if not p or not p.exists():
             return
         try:
             data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._dedup_map = data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad dedup_map.json: %s", e)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+            self._dedup_corrupt = True
+            logger.error(
+                "dedup_map.json unreadable — ledger writes refused until "
+                "repaired: %s", e)
+            return
+        if not self._ledger_doc_ok(data):
+            self._dedup_corrupt = True
+            logger.error(
+                "dedup_map.json schema mismatch — ledger writes refused "
+                "until repaired")
+            return
+        self._dedup_map = data
+
+    @staticmethod
+    def _ledger_doc_ok(data) -> bool:
+        """The whole ledger document validates before it is adopted (F05)."""
+        if not isinstance(data, dict):
+            return False
+        for key, value in data.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                return False
+            ts = value.get("ts")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                return False
+            try:
+                if not math.isfinite(float(ts)):
+                    return False
+            except (OverflowError, ValueError):
+                return False
+        return True
 
     def _record_dispatched_id(self, bridge: str, local_id: str) -> bool:
         """Pre-stamp a dispatched inbound message id as PENDING.
@@ -223,6 +259,10 @@ class IngressMixin:
         horizon and is only ever completed by its own promotion (or
         released by an abort).
         """
+        if getattr(self, "_dedup_corrupt", False):
+            logger.error(
+                "ledger record %r refused — dedup_map.json is corrupt", raw_key)
+            return False
         previous = self._dedup_map
         now = time.time()
         ttl = self.DEDUP_TTL
@@ -233,11 +273,18 @@ class IngressMixin:
         pruned[raw_key] = {"ts": now}
         cap = self.DEDUP_CAP
         if len(pruned) > cap:
+            # F04: the confirmations of the transaction in flight are
+            # protected like pending records — a cap prune for the second
+            # confirmation must never evict the key confirmation of the
+            # same transaction (the row would be kept while its key
+            # confirmation vanishes from the durable ledger)
+            protected = set(getattr(self, "_txn_protected", ()) or ())
             pending = {k: v for k, v in pruned.items()
-                       if self._is_pending_key(k)}
+                       if self._is_pending_key(k) or k in protected}
             confirmed = sorted(
                 ((k, v) for k, v in pruned.items()
-                 if not self._is_pending_key(k) and k != raw_key),
+                 if not self._is_pending_key(k) and k != raw_key
+                 and k not in protected),
                 key=lambda kv: self._ledger_ts(kv[1]),
                 reverse=True,
             )
@@ -293,6 +340,11 @@ class IngressMixin:
         p = self._dedup_map_path() if self._bridge_dir else None
         if not p:
             return True
+        if getattr(self, "_dedup_corrupt", False):
+            logger.error(
+                "refusing to write dedup_map.json — the existing file is "
+                "unreadable or corrupt; repair or remove it first")
+            return False
         return bool(self._atomic_write_json(p, self._dedup_map))
 
     def _is_duplicate(self, bridge: str, data: dict) -> bool:
@@ -425,6 +477,18 @@ class IngressMixin:
 
     # ── Polling ─────────────────────────────────────────────────────
 
+    def _warn_unreadable_state(self) -> None:
+        """Rate-limited warning for the halted ingress (F03)."""
+        import time as _time
+        now = _time.monotonic()
+        last = getattr(self, "_unreadable_warn_ts", 0.0)
+        if now - last >= 60.0:
+            self._unreadable_warn_ts = now
+            logger.warning(
+                "ingress halted: unified_threads.json is unreadable or "
+                "corrupt — inbox rows stay untouched until the state is "
+                "repaired and reloaded")
+
     def _unlink_inbox_file(self, filepath: Path) -> None:
         """Remove a processed inbox file and its seen-marker.
 
@@ -453,6 +517,15 @@ class IngressMixin:
 
     async def _poll_all(self) -> None:
         """Check each bridge's inbox for new files."""
+        if getattr(self, "_unified_state_unreadable", False):
+            # F03: the unified state file is unreadable — ingress is halted
+            # before any side effect. Processing a row would run the gates
+            # on an empty thread map (direct dispatch instead of the
+            # message's real mode) and then consume the inbox file. The
+            # bytes stay, no seen-marker is written, no receipt is emitted;
+            # only a rate-limited warning reports the halt.
+            self._warn_unreadable_state()
+            return
         for bridge in self._bridges:
             inbox_dir = self._bridge_dir / "inbox" / bridge
             if not inbox_dir.exists():
@@ -506,25 +579,47 @@ class IngressMixin:
                     with os.fdopen(fd, "r", encoding="utf-8") as fh:
                         raw = fh.read()
                     data = json.loads(raw)
-                except (json.JSONDecodeError, OSError) as e:
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
                     # do NOT mark seen — the file may be a torn read
                     # of a concurrent atomic write, or recover
                     # later. Retried on the next poll — up to
                     # PARSE_FAILURE_LIMIT attempts, after which the
                     # file is quarantined as *.corrupt (renamed, not
                     # deleted — content stays available for forensics) so
-                    # the *.json glob no longer picks it up. A permanently
-                    # corrupt file otherwise spams a warning every poll
-                    # (1s) forever.
+                    # the *.json glob no longer picks it up. An invalid
+                    # UTF-8 payload (UnicodeDecodeError) is a decode
+                    # failure like any other: it lands in the same bounded
+                    # retry/quarantine path instead of aborting the whole
+                    # poll cycle before later, valid files are reached.
                     n = self._parse_failures.get(key, 0) + 1
                     if n >= self.PARSE_FAILURE_LIMIT:
                         corrupt = filepath.with_suffix(
                             filepath.suffix + ".corrupt"
                         )
+                        # an existing quarantine file must keep its
+                        # content: pick a free sibling name instead of
+                        # overwriting the previous forensic copy
+                        bump = 1
+                        while corrupt.exists():
+                            corrupt = filepath.with_suffix(
+                                filepath.suffix + f".corrupt.{bump}")
+                            bump += 1
+                        renamed = False
                         try:
                             filepath.rename(corrupt)
+                            renamed = True
                         except OSError:
                             pass  # retried next poll
+                        if not renamed:
+                            # the quota is reached but the rename failed:
+                            # keep the counter and try again next poll —
+                            # the row is NOT marked done before its bytes
+                            # are safely parked
+                            self._parse_failures[key] = n
+                            logger.warning(
+                                "Quarantine rename failed — retrying next "
+                                "poll: %s", filepath)
+                            continue
                         self._parse_failures.pop(key, None)
                         self._seen_files.add(key)
                         logger.error(

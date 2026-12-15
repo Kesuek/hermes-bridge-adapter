@@ -406,9 +406,25 @@ def _qualified_mid(bridge: str, mid: str) -> str:
     id is only unique per bridge, so the buffer state, the protocol
     collection, the flush journal and the dedupe ledger all store and
     compare the qualified form. Idempotent — an already-qualified id and an
-    empty id pass through unchanged.
+    empty id pass through unchanged. This is the STORED-value normaliser
+    (legacy state may already carry a qualified id).
     """
     return _qualified_user_id(bridge, mid)
+
+
+def _raw_mid(bridge: str, raw: str) -> str:
+    """Qualify a RAW wrapper-local message id with its actual bridge.
+
+    Unlike the stored-value normaliser this ALWAYS prefixes the bridge: a
+    raw local id may itself contain ``~`` (e.g. ``part~1``), and
+    "contains a tilde" is no evidence of prior qualification — treating it
+    as qualified would give the same local id on two bridges one shared
+    state identity. An empty id and an empty bridge pass through.
+    """
+    mid = str(raw or "")
+    if not mid or not bridge:
+        return mid
+    return f"{bridge}~{mid}"
 
 
 class BridgeConfig:

@@ -506,8 +506,8 @@ class UnifiedMixin:
         else:
             await self._send_reply(bridge, data, await handler(bridge, data, args))
 
-        # Remove the processed inbox file.
-        self._unlink_inbox_file(filepath)
+        # The funnel's settle path unlinks the command row after the
+        # durable confirmation landed (F02) — the handler never unlinks.
 
     # ── /unified subcommand wrappers ─────────────────────────
     #
@@ -1070,6 +1070,9 @@ class UnifiedMixin:
                 f"Invalid protokoll session name '{raw_sitzung}': name must "
                 f"not escape the protokoll directory."
             )
+        had_prot = "protokoll" in thread
+        previous_prot = thread.get("protokoll")
+        previous_mode = thread.get("mode")
         thread["protokoll"] = {
             "name": sitzung_name,
             "opened_at": _now_iso(),
@@ -1077,7 +1080,21 @@ class UnifiedMixin:
             "messages": [],
         }
         thread["mode"] = "protokoll"
-        self._save_unified_threads()
+        if not self._save_unified_threads():
+            # a failed state write must not report a successful open: roll
+            # the in-RAM mutation back (the disk truth is the old state)
+            if had_prot:
+                thread["protokoll"] = previous_prot
+            else:
+                thread.pop("protokoll", None)
+            if previous_mode is None:
+                thread.pop("mode", None)
+            else:
+                thread["mode"] = previous_mode
+            return (
+                f"Failed to persist protokoll open for '{name}' — the "
+                f"state write failed; the session is NOT open."
+            )
         return (
             f"Protokoll session '{sitzung_name}' opened for '{name}'. "
             f"Incoming messages are collected; close with "
@@ -1160,9 +1177,24 @@ class UnifiedMixin:
         except OSError as e:
             return f"Failed to write protokoll artifact: {e}"
         # Clear the live state and revert to participant mode.
+        previous_prot = prot
+        previous_mode = thread.get("mode")
         thread["protokoll"] = None
         thread["mode"] = "participant"
-        self._save_unified_threads()
+        if not self._save_unified_threads():
+            # the artifact landed, but the state write did not: report the
+            # failure instead of a successful close and keep the session
+            # open in RAM (the disk truth is still the open session)
+            thread["protokoll"] = previous_prot
+            if previous_mode is None:
+                thread.pop("mode", None)
+            else:
+                thread["mode"] = previous_mode
+            return (
+                f"Failed to persist protokoll close for '{name}' — the "
+                f"state write failed; the session is still open (artifact "
+                f"was written to {artifact})."
+            )
         return (
             f"Protokoll session '{sitzung_name}' closed. "
             f"Artifact: {artifact}"

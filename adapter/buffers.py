@@ -619,6 +619,10 @@ class BuffersMixin:
         never touched.
         """
         self._resolution_sweep()
+        if getattr(self, "_unified_state_unreadable", False):
+            # F03: no dispatch work against an unreadable state (the
+            # emptied buffer could never be persisted; the row stays)
+            return
         for name, thread in list(self._unified_threads.items()):
             if thread.get("mode") != "silent":
                 continue
@@ -690,9 +694,11 @@ class BuffersMixin:
                 # At-least-once: put the bundle entries back into the
                 # state, re-arm the window and persist — the next timer
                 # pass retries after the new deadline instead of losing
-                # the bundle to a failed dispatch.
+                # the bundle to a failed dispatch. One thread's dispatch
+                # failure must not end the sweep: the remaining due
+                # threads of this pass still dispatch (F18).
                 self._silent_rearm(st, name, due[1], p_always, bid)
-                return
+                continue
             if not delivered:
                 # No thread/recipient/handler is NOT a positive handoff
                 # (§9.2/§9.4 row 18): the batch re-arms with a warning
