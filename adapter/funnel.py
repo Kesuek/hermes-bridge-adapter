@@ -41,7 +41,8 @@ import logging
 import time
 from pathlib import Path
 
-from .journal import DEFAULT_WINDOW, _full_identity
+from .journal import DEFAULT_WINDOW
+from .state import _merge_by_euid
 
 logger = logging.getLogger("adapter")
 
@@ -187,7 +188,8 @@ class InboxTransaction:
         content is durably represented elsewhere — here by the successfully
         persisted re-arm. A failed persist keeps the batch: it is then the
         sole durable copy (J7 empty-state case) and the next resolution
-        owner merges it again.
+        owner merges it again. The merge is by ``euid`` only (I2/J11): a
+        same-content entry is a distinct occurrence, never a copy.
         """
         ctx, self.flush = self.flush, None
         if not ctx:
@@ -200,15 +202,9 @@ class InboxTransaction:
                 "flush journal for the restart replay", name)
             return
         st = owner._adaptive_state(name)
-        existing = {
-            _full_identity(e) for e in (st.get("buffer") or [])
-            if isinstance(e, dict)
-        }
-        merged = [
-            dict(e) for e in (ctx.get("entries") or [])
-            if isinstance(e, dict) and _full_identity(e) not in existing
-        ]
-        st.setdefault("buffer", [])[:0] = merged
+        merged = _merge_by_euid(
+            st.get("buffer") or [], ctx.get("entries") or [])
+        st["buffer"] = merged
         st["state"] = "digesting"
         st["digest_until"] = time.time() + float(
             ctx.get("window") or DEFAULT_WINDOW)

@@ -57,7 +57,7 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
     from gateway.config import PlatformConfig
 
     bridge_dir = tmp_path / "bridge"
-    bridge_dir.mkdir()
+    bridge_dir.mkdir(exist_ok=True)
     cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir)})
     return BridgeAdapter(cfg)
 
@@ -76,6 +76,14 @@ def _jpath(tmp_path: Path) -> Path:
 
 def _journal_doc(tmp_path: Path) -> dict:
     return json.loads(_jpath(tmp_path).read_text("utf-8"))
+
+
+def _qpath(tmp_path: Path) -> Path:
+    return tmp_path / "bridge" / "unified_flush_journal_quarantine.json"
+
+
+def _qdoc(tmp_path: Path) -> dict:
+    return json.loads(_qpath(tmp_path).read_text("utf-8"))
 
 
 class _WriteGate:
@@ -264,20 +272,242 @@ def test_replay_preserves_dispatched_ledger_copy(tmp_path):
     assert st["buffer"] == []                            # pruned at render
 
 
-def test_replay_dedupes_full_identity_including_timestamp(tmp_path):
-    """Same sender+text at a new timestamp is a distinct occurrence; the
-    exact same identity is the already-held copy."""
+def test_replay_keeps_two_occurrences_with_distinct_euids(tmp_path):
+    """Identity is the durable ``euid``, never the content: two occurrences
+    with identical sender/text/timestamp stay two messages."""
     a = _make_adapter(tmp_path)
-    _seed_thread(a, buffer=[_entry("same", ts=1.0)])
-    a._journal_flush("team", [
-        _entry("same", ts=1.0),   # already in the state → skip
-        _entry("same", ts=2.0),   # new occurrence → keep
-    ], 25.0, "imsg")
+    _seed_thread(a, buffer=[_entry("same", ts=1.0, euid="EU-A")])
+    a._journal_flush("team", [_entry("same", ts=1.0, euid="EU-B")], 25.0, "imsg")
     a._load_unified_threads()
-    pairs = [(e["text"], e["ts"]) for e in
+    euids = [e.get("euid") for e in
              a._unified_threads["team"]["_adaptive"]["buffer"]]
-    assert pairs.count(("same", 1.0)) == 1
-    assert pairs.count(("same", 2.0)) == 1
+    assert sorted(euids) == ["EU-A", "EU-B"]
+    assert not _jpath(tmp_path).exists()
+
+
+def test_replay_quarantines_the_pure_legacy_overlap(tmp_path):
+    """An id-less batch entry that shares its exact legacy identity with the
+    buffer is NOT resolvable from disk: the whole batch goes to the
+    quarantine sidecar (both copies kept, state untouched) instead of
+    collapsing one of them."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+
+    state = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [(e["text"], e["ts"]) for e in state] == [("same", 1.0)]
+    assert not _jpath(tmp_path).exists()          # popped after the JQ write
+    records = _qdoc(tmp_path)["quarantined"]
+    assert len(records) == 1
+    record = records[0]
+    assert record["name"] == "team" and record["decision"] is None
+    assert len(record["entries"]) == 1
+    assert record["entries"][0]["euid"]           # stamped AT quarantine time
+    assert record["entries"][0]["text"] == "same"
+    assert record["overlap"] == [[json.dumps(["text", "u1", "same", "1.0"]),
+                                 1, 1]]
+
+
+def test_replay_quarantines_at_every_multiplicity(tmp_path):
+    """ANY multiplicity qualifies, not only 1:1 (two batch copies of one
+    state-side occurrence are two genuine occurrences or two copies — the
+    disk cannot tell)."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy), dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+    assert len(a._unified_threads["team"]["_adaptive"]["buffer"]) == 1
+    record = _qdoc(tmp_path)["quarantined"][0]
+    assert len(record["entries"]) == 2
+    assert len({e["euid"] for e in record["entries"]}) == 2
+    assert record["overlap"] == [[json.dumps(["text", "u1", "same", "1.0"]),
+                                 2, 1]]
+
+
+def test_two_identical_batches_quarantine_as_two_records(tmp_path):
+    """The qid embeds the batch id: two DIFFERENT batches with identical
+    content quarantine as two records (no cross-batch collapse)."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+    records = _qdoc(tmp_path)["quarantined"]
+    assert len(records) == 2
+    assert len({r["qid"] for r in records}) == 2
+    assert len({r["bid"] for r in records}) == 2
+    assert not _jpath(tmp_path).exists()
+    assert len(a._unified_threads["team"]["_adaptive"]["buffer"]) == 1
+
+
+def test_quarantine_write_failure_keeps_the_batch_and_the_state(tmp_path):
+    """A failed JQ write leaves the batch in the journal and does not touch
+    the thread state: the bytes of both stay as they were."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    bid = a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    before = _jpath(tmp_path).read_bytes()
+    a._atomic_write_json = _WriteGate(["unified_flush_journal_quarantine"])
+    assert a._journal().replay() is False
+    assert _jpath(tmp_path).read_bytes() == before        # batch retained
+    assert [b["bid"] for b in _journal_doc(tmp_path)["batches"]] == [bid]
+    assert not _qpath(tmp_path).exists()
+    assert len(a._unified_threads["team"]["_adaptive"]["buffer"]) == 1
+
+
+def test_quarantine_record_kept_when_the_batch_pop_never_landed(tmp_path):
+    """Crash between the JQ persist and the batch pop: the re-run derives the
+    SAME qid, finds its record (no second record) and retires the batch —
+    one record, ever."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    bid = a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    overlap = [["key", 1, 1]]
+    qid = a._journal_quarantine().add(bid, "team", [dict(legacy)], overlap)
+    assert qid and _jpath(tmp_path).exists()      # the pop did not happen
+    a._journal().replay()
+    records = _qdoc(tmp_path)["quarantined"]
+    assert [r["qid"] for r in records] == [qid]   # no duplicate record
+    assert not _jpath(tmp_path).exists()          # batch retired
+    assert len(a._unified_threads["team"]["_adaptive"]["buffer"]) == 1
+    a._journal().replay()                         # nothing left to do
+    assert [r["qid"] for r in _qdoc(tmp_path)["quarantined"]] == [qid]
+
+
+def test_quarantine_deliver_decision_applies_both_occurrences(tmp_path):
+    """``deliver`` merges the record's entries as distinct occurrences with
+    the euids stamped at quarantine time, then retires the record."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+    record = _qdoc(tmp_path)["quarantined"][0]
+    euid = record["entries"][0]["euid"]
+    assert a._journal_quarantine_decide(record["qid"], "deliver",
+                                        "operator: keep both") is True
+    # a recorded decision changes nothing by itself
+    assert len(a._unified_threads["team"]["_adaptive"]["buffer"]) == 1
+    a._load_unified_threads()
+    state = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("text") for e in state].count("same") == 2
+    assert euid in [e.get("euid") for e in state]
+    assert len({e.get("euid") for e in state}) == 2
+    assert not _qpath(tmp_path).exists()               # retired
+    on_disk = json.loads((tmp_path / "bridge" / "unified_threads.json")
+                         .read_text("utf-8"))
+    assert len(on_disk["team"]["_adaptive"]["buffer"]) == 2
+
+
+def test_quarantine_deliver_is_restart_idempotent(tmp_path):
+    """Crash between the apply persist and the retire: the next replay
+    re-applies (every euid already present → no-op) and then retires — no
+    new euid, no re-added content."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+    record = _qdoc(tmp_path)["quarantined"][0]
+    euid = record["entries"][0]["euid"]
+    a._journal_quarantine_decide(record["qid"], "deliver", "keep")
+    real = a._atomic_write_json
+    a._atomic_write_json = _WriteGate(["unified_flush_journal_quarantine"])
+    assert a._journal().replay() is False              # apply ok, retire not
+    assert len(a._journal_quarantine_records()) == 1
+    a._atomic_write_json = real
+    a._load_unified_threads()
+    state = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("text") for e in state].count("same") == 2
+    assert [e.get("euid") for e in state].count(euid) == 1
+    assert not _qpath(tmp_path).exists()
+
+
+def test_quarantine_adopt_as_duplicate_retires_without_state_change(tmp_path):
+    """``adopt_as_duplicate`` is the explicit loss decision: the recorded
+    operator act is the whole content decision, nothing is merged."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+    record = _qdoc(tmp_path)["quarantined"][0]
+    a._journal_quarantine_decide(record["qid"], "adopt_as_duplicate", "copy")
+    a._load_unified_threads()
+    assert [e.get("text") for e in
+            a._unified_threads["team"]["_adaptive"]["buffer"]] == ["same"]
+    assert not _qpath(tmp_path).exists()
+
+
+def test_undecided_quarantine_is_never_delivered_or_dropped(tmp_path):
+    """An undecided record survives every replay: no merge, no loss, and it
+    keeps the file present (operator-visible)."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    for _ in range(2):
+        a._load_unified_threads()
+    assert [e.get("text") for e in
+            a._unified_threads["team"]["_adaptive"]["buffer"]] == ["same"]
+    assert len(_qdoc(tmp_path)["quarantined"]) == 1
+    assert _qdoc(tmp_path)["quarantined"][0]["decision"] is None
+
+
+def test_replay_stamps_the_euid_of_a_legacy_batch_entry(tmp_path):
+    """A pre-revision batch entry has no id: the replay merges it as a new
+    occurrence and the persist writes its ``euid`` into the state (I4), so a
+    second replay of the same bytes is a proven-coverage no-op."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[])
+    a._journal_flush("team", [_entry("OLD", ts=5.0)], 25.0, "imsg")
+    a._load_unified_threads()
+    state = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("text") for e in state] == ["OLD"]
+    euid = state[0]["euid"]
+    assert euid
+    on_disk = json.loads((tmp_path / "bridge" / "unified_threads.json")
+                         .read_text("utf-8"))
+    assert on_disk["team"]["_adaptive"]["buffer"][0]["euid"] == euid
+
+
+def test_state_copy_adopts_the_batch_euid_instead_of_duplicating(tmp_path):
+    """Replay crashed after stamping J but before persisting S: the one
+    ``(mid, sender, ts)`` candidate is the same occurrence, so the state copy
+    adopts the batch's ``euid`` and nothing is duplicated."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[_entry("held", ts=2.0, mid="imsg~m9")])
+    a._journal_flush("team", [_entry("held", ts=2.0, mid="imsg~m9",
+                                     euid="EU-9")], 25.0, "imsg")
+    a._load_unified_threads()
+    state = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert len(state) == 1
+    assert state[0]["euid"] == "EU-9"
+    on_disk = json.loads((tmp_path / "bridge" / "unified_threads.json")
+                         .read_text("utf-8"))
+    assert on_disk["team"]["_adaptive"]["buffer"][0]["euid"] == "EU-9"
+    assert not _jpath(tmp_path).exists()
+
+
+def test_ambiguous_mid_candidates_are_not_adopted(tmp_path):
+    """Two state copies with the same legacy mid identity make the adoption
+    ambiguous: no id is transferred (a wrong adoption would merge two genuine
+    occurrences)."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[_entry("held", ts=2.0, mid="imsg~m9"),
+                            _entry("held", ts=2.0, mid="imsg~m9")])
+    a._journal_flush("team", [_entry("held", ts=2.0, mid="imsg~m9",
+                                     euid="EU-9")], 25.0, "imsg")
+    a._load_unified_threads()
+    state = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert len(state) == 3
+    assert "EU-9" in [e.get("euid") for e in state]
 
 
 def test_replay_prepends_batches_in_journal_order(tmp_path):
@@ -305,18 +535,20 @@ def test_replay_runs_without_a_state_file(tmp_path):
 
 
 def test_replay_noop_when_state_already_covers_every_entry(tmp_path):
-    """Proven coverage is a no-op: the file is redundant and goes, without
-    re-arming a window over content the state already holds."""
+    """Proven coverage is a no-op: a batch whose every euid already sits in
+    the state needs neither a merge nor a re-armed window, and the file is
+    redundant disk hygiene."""
     a = _make_adapter(tmp_path)
-    _seed_thread(a, buffer=[_entry("OLD", ts=1.0)])
+    _seed_thread(a, buffer=[_entry("OLD", ts=1.0, euid="EU-OLD")])
     a._unified_threads["team"]["_adaptive"]["state"] = "active"
     a._save_unified_threads()
-    a._journal_flush("team", [_entry("OLD", ts=1.0)], 25.0, "imsg")
+    a._journal_flush("team", [_entry("OLD", ts=1.0, euid="EU-OLD")], 25.0, "imsg")
     a._load_unified_threads()
     st = a._unified_threads["team"]["_adaptive"]
     assert [e["text"] for e in st["buffer"]] == ["OLD"]
     assert st["state"] == "active"      # not re-armed by a covered batch
     assert not _jpath(tmp_path).exists()
+    assert not _qpath(tmp_path).exists()   # covered ≠ ambiguous: no quarantine
 
 
 # ── timer path: state-save failure and no-recipient ───────────────────
@@ -415,3 +647,55 @@ def test_participant_persist_failure_rolls_back_and_keeps_the_row(tmp_path):
     # RAM == disk again: the half-applied transition is rolled back
     ram = a._unified_threads["team"]["_adaptive"]
     assert [e.get("text") for e in ram["buffer"]] == ["OLD"]
+
+
+def test_quarantine_decision_applies_on_a_fresh_adapter(tmp_path):
+    """The operator act is a file edit on the quarantine record; a later
+    process (fresh adapter) applies it — the restart variant of the
+    decision lifecycle."""
+    a = _make_adapter(tmp_path)
+    legacy = _entry("same", ts=1.0)
+    _seed_thread(a, buffer=[dict(legacy)])
+    a._journal_flush("team", [dict(legacy)], 25.0, "imsg")
+    a._load_unified_threads()
+    record = _qdoc(tmp_path)["quarantined"][0]
+    # the operator decides by editing the record on disk
+    doc = _qdoc(tmp_path)
+    doc["quarantined"][0]["decision"] = {
+        "outcome": "deliver", "note": "keep both", "ts": 1.0}
+    _qpath(tmp_path).write_text(json.dumps(doc), encoding="utf-8")
+
+    b = _make_adapter(tmp_path)
+    b._load_unified_threads()
+    state = b._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("text") for e in state] == ["same", "same"]
+    assert record["entries"][0]["euid"] in [e.get("euid") for e in state]
+    assert not _qpath(tmp_path).exists()
+
+
+def test_a_corrupt_quarantine_file_blocks_the_replay(tmp_path):
+    """JQ is schema-strict on read (W3): corrupt bytes are kept, the replay
+    aborts and the journal batches stay put."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[])
+    a._journal_flush("team", [_entry("J", ts=5.0, euid="EU-J")], 25.0, "imsg")
+    raw = b"{ not json"
+    _qpath(tmp_path).write_bytes(raw)
+    assert a._journal().replay() is False
+    assert _qpath(tmp_path).read_bytes() == raw
+    assert _jpath(tmp_path).exists()
+    assert a._unified_threads["team"]["_adaptive"]["buffer"] == []
+
+
+def test_the_journal_keeps_the_entry_euid(tmp_path):
+    """The identity rides the journal unchanged, so a replay after a crash
+    re-merges the SAME occurrence instead of minting a second one."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, buffer=[], mode="silent")
+    st["digest_until"] = 0.0
+    a._buffer_note(st, "u1", "bundled", a._buffer_profile_always("imsg"))
+    euid = st["buffer"][0]["euid"]
+    bid = a._journal_flush("team", [dict(st["buffer"][0])], 25.0, "imsg")
+    assert bid
+    stored = _journal_doc(tmp_path)["batches"][0]["entries"][0]
+    assert stored["euid"] == euid

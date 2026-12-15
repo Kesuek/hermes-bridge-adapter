@@ -151,6 +151,10 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
 
         # Unified threads : {name → thread dict} loaded from disk.
         self._unified_threads: dict[str, dict] = {}
+        # W3 fail-closed marker: the state file on disk is unreadable or
+        # corrupt. Its bytes are preserved and every write that would
+        # mutate it is refused until an operator repairs or removes it.
+        self._unified_state_unreadable = False
 
         # Reply map : gateway_msg_id → {bridge, local_msg_id}.
         # Lets reply chains resolve across bridges (the gateway msg id is
@@ -771,9 +775,9 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             if prot is not None:
                 mid = str(data.get("id") or data.get("message_id") or "")
                 qualified_mid = _qualified_mid(bridge, mid)
-                if qualified_mid and any(
-                        m.get("mid") == qualified_mid
-                        for m in prot.get("messages") or []):
+                if qualified_mid and self._mid_evidence(
+                        prot.get("messages") or [], qualified_mid,
+                        unified_name, bridge):
                     # already collected (crash between save and unlink) —
                     # confirm + drop, never double-log
                     self._record_dispatched_id(bridge, mid)
@@ -790,6 +794,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                     "sender_name": data.get("sender_name") or sender,
                     "text": text,
                     "mid": qualified_mid,
+                    "euid": uuid.uuid4().hex,
                 })
                 if not self._save_unified_threads():
                     # failed persist rolls the in-RAM append back + raise
@@ -876,7 +881,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         st = self._adaptive_state(unified_name)
         mid = str(data.get("id") or data.get("message_id") or "")
         qualified_mid = _qualified_mid(bridge, mid)
-        if self._buffered_mid_evidence(st, qualified_mid):
+        if self._buffered_mid_evidence(st, qualified_mid, unified_name, bridge):
             # already buffered: the durable buffer entry IS the evidence,
             # so the crash-window retry of the same row drops instead of
             # buffering it a second time

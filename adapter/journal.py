@@ -23,6 +23,23 @@ The object owns the schema and the fail-closed rules; the owning adapter
 provides the file path, the checked atomic writer and the thread-state
 accessors, resolved per call so a monkeypatched instance attribute (fault
 injection) takes effect.
+
+Replay identity
+---------------
+The replay merges by the durable occurrence id (``euid``) only. Content is
+never an identity for resolution: two occurrences with identical
+sender/text/timestamp are two messages. Two migration-only exceptions
+exist and both live here, where the one-time legacy data is read:
+
+* one-sided legacy identity adoption — an entry without a ``euid`` folds
+  into the state copy with the same ``(mid, sender, ts)`` when that match
+  is unambiguous;
+* pure-legacy overlap — an id-less batch entry that shares its exact
+  ``(sender, text, ts)`` identity with the thread's buffer, at ANY
+  multiplicity, is not resolvable from disk. The whole batch is moved to
+  the quarantine sidecar (JQ) instead of being collapsed: no content is
+  lost, no duplicate is delivered, and a recorded operator decision is
+  applied by the next replay.
 """
 
 import copy
@@ -30,6 +47,12 @@ import json
 import logging
 import time
 import uuid
+
+from .quarantine import (
+    QuarantineCorrupt,
+    QuarantineStore,
+    identity_key,
+)
 
 logger = logging.getLogger("adapter")
 
@@ -44,21 +67,47 @@ class JournalCorrupt(RuntimeError):
     """The journal does not satisfy its schema; the bytes stay untouched."""
 
 
-def _full_identity(entry):
-    """Full occurrence identity used when no durable ``euid`` exists.
-
-    ``(sender, text, ts)`` — the same text at a different timestamp is a
-    different message and must survive as a separate occurrence. Content
-    alone never identifies an occurrence.
-    """
+def _as_ts(value) -> float:
     try:
-        ts = float(entry.get("ts") or 0.0)
+        return float(value or 0.0)
     except (TypeError, ValueError):
-        ts = 0.0
+        return 0.0
+
+
+def _legacy_identity(entry) -> tuple:
+    """Exact legacy identity ``(sender, text, ts)`` of ONE entry.
+
+    Used ONLY by the overlap DETECTION of the migration window (it is
+    written into the quarantine record for the operator) — never as an
+    identity for merging.
+    """
     return (
         str(entry.get("sender") or ""),
         str(entry.get("text") or ""),
-        repr(ts),
+        repr(_as_ts(entry.get("ts"))),
+    )
+
+
+def _mid_identity(entry, owner: str):
+    """Exact legacy identity ``(mid, sender, ts)``, or ``None``.
+
+    A bare (pre-revision) mid is qualified with its attributing bridge
+    ``owner``; without an attribution the identity is unknown and no
+    adoption may happen on it.
+    """
+    mid = entry.get("mid")
+    if not isinstance(mid, str) or not mid:
+        return None
+    if "~" in mid:
+        qualified = mid
+    elif owner:
+        qualified = f"{owner}~{mid}"
+    else:
+        return None
+    return (
+        qualified,
+        str(entry.get("sender") or ""),
+        repr(_as_ts(entry.get("ts"))),
     )
 
 
@@ -67,6 +116,7 @@ class FlushJournal:
 
     def __init__(self, owner):
         self._owner = owner
+        self._quarantine = QuarantineStore(owner)
 
     # ── path and reads ────────────────────────────────────────────────
 
@@ -76,6 +126,10 @@ class FlushJournal:
             return None
         base = self._owner._unified_path()
         return base.with_name(FILENAME) if base else None
+
+    def quarantine(self) -> QuarantineStore:
+        """The JQ sidecar of the migration-window overlap."""
+        return self._quarantine
 
     def load(self):
         """Read and schema-validate the journal.
@@ -244,73 +298,85 @@ class FlushJournal:
     # ── replay ────────────────────────────────────────────────────────
 
     def replay(self):
-        """Merge pending batches into the thread state, then clear the file.
+        """Apply recorded decisions, then merge pending batches (J5/J10).
 
-        Order is: merge every non-``delivered`` batch into its thread's
-        buffer, persist the state under a checked write, and ONLY then
-        remove the journal — a failed persist keeps the file for the next
-        replay. ``delivered`` batches are handed-off content whose record
-        is already disk hygiene; they are removed, never restored. Dedupe
-        is by the durable ``euid`` when present and by full identity
-        ``(sender, text, ts)`` otherwise, so a re-run is a no-op and a
-        same-text entry at a new timestamp is a distinct occurrence.
+        Order: recorded quarantine decisions (apply-then-retire, per
+        record) → quarantine the batches of the pure-legacy overlap (JQ
+        write first, batch popped only after it) → merge every remaining
+        batch by ``euid`` → persist the state under a checked write → and
+        ONLY then remove the journal. A failed persist keeps the file for
+        the next replay. ``delivered`` batches are handed-off content whose
+        record is already disk hygiene; they are removed, never restored.
         """
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
             logger.warning("Refusing to replay a corrupt %s: %s", FILENAME, e)
             return False
-        if not batches:
-            self._delete()
-            return True
+        store = self.quarantine()
+        try:
+            records = store.load()["quarantined"]
+        except QuarantineCorrupt as e:
+            logger.warning(
+                "Refusing to replay with a corrupt quarantine file: %s", e)
+            return False
+        if not self._apply_decisions(store, records):
+            return False
+
         pending = [b for b in batches if b.get("delivered") is not True]
         if not pending:
             self._delete()
             return True
 
-        restored = {}
-        windows = {}
-        indexes = {}
+        before = copy.deepcopy(self._owner._unified_threads)
+        groups = {}
         for batch in pending:
             name = str(batch.get("name") or "")
+            groups.setdefault(name, []).extend(
+                e for e in (batch.get("entries") or []) if isinstance(e, dict))
+
+        merged = {}
+        windows = {}
+        quarantined = []
+        adopted = False
+        for batch in pending:
+            name = str(batch.get("name") or "")
+            bridge = str(batch.get("bridge") or "")
             st = self._owner._adaptive_state(name)
-            if name not in indexes:
-                buffer = st.setdefault("buffer", [])
-                indexes[name] = (
-                    {e.get("euid") for e in buffer
-                     if isinstance(e, dict) and isinstance(e.get("euid"), str)
-                     and e.get("euid")},
-                    {_full_identity(e) for e in buffer if isinstance(e, dict)},
-                )
-                restored[name] = []
-            euids, identities = indexes[name]
-            for entry in batch.get("entries") or []:
-                if not isinstance(entry, dict):
-                    continue
-                euid = entry.get("euid")
-                if isinstance(euid, str) and euid and euid in euids:
-                    continue
-                if _full_identity(entry) in identities:
-                    continue
-                copy_entry = dict(entry)
-                restored[name].append(copy_entry)
-                if isinstance(euid, str) and euid:
-                    euids.add(euid)
-                identities.add(_full_identity(copy_entry))
+            buffer = st.setdefault("buffer", [])
+            entries, overlap, stamped = self._classify(
+                batch, buffer, groups.get(name, []), name, bridge)
+            adopted = adopted or stamped
+            if overlap:
+                quarantined.append((batch, entries, overlap))
+                continue
+            merged.setdefault(name, []).extend(entries)
             try:
                 windows[name] = float(batch.get("window"))
             except (TypeError, ValueError):
                 windows[name] = DEFAULT_WINDOW
 
-        if not any(restored.values()):
-            # Proven coverage: every entry already lives in the persisted
-            # state. The replay is a no-op and the records are redundant.
-            self._delete()
-            return True
+        # 1) JQ record first: a failed write keeps the batch in J and the
+        #    thread state untouched by this batch.
+        for batch, entries, overlap in quarantined:
+            qid = store.add(batch["bid"], batch.get("name"), entries, overlap)
+            if qid is None:
+                self._rollback(before)
+                logger.warning(
+                    "flush journal replay: quarantine write failed — "
+                    "the batch stays in the journal")
+                return False
+            logger.warning(
+                "flush journal replay: pure-legacy overlap of thread %r "
+                "quarantined as %s (%d entries) — awaiting an operator "
+                "decision", batch.get("name"), qid, len(entries))
+        # 2) only then drop those batches from J (the record is durable).
+        for batch, _entries, _overlap in quarantined:
+            self.pop(batch["bid"])
 
-        before = copy.deepcopy(self._owner._unified_threads)
+        # 3) restage the mergeable entries and persist before clearing J.
         now = time.time()
-        for name, entries in restored.items():
+        for name, entries in merged.items():
             if not entries:
                 continue
             st = self._owner._adaptive_state(name)
@@ -320,17 +386,173 @@ class FlushJournal:
             logger.info(
                 "flush journal replay: %d entries restaged for %r",
                 len(entries), name)
-        if not self._owner._save_unified_threads():
-            # RAM must not run ahead of the durable state the journal still
-            # guards; the next replay starts from the same bytes again.
-            self._owner._unified_threads.clear()
-            self._owner._unified_threads.update(before)
-            logger.warning(
-                "flush journal replay persist failed — journal kept for the "
-                "next replay")
-            return False
+
+        if any(merged.values()) or adopted:
+            if not self._owner._save_unified_threads():
+                # RAM must not run ahead of the durable state the journal
+                # still guards; the next replay starts from the same bytes.
+                self._rollback(before)
+                logger.warning(
+                    "flush journal replay persist failed — journal kept for "
+                    "the next replay")
+                return False
         self._delete()
         return True
+
+    # ── replay: quarantine decisions (record → apply → retire) ────────
+
+    def _apply_decisions(self, store, records) -> bool:
+        """Apply every RECORDED decision per record, then retire it.
+
+        An undecided record is never applied (it is operator-pending) and
+        only reported: the overlap sits durably on disk with no content
+        loss and no duplicate delivery.
+        """
+        undecided = [r for r in records if r.get("decision") is None]
+        if undecided:
+            logger.warning(
+                "%d quarantined legacy batch(es) await an operator decision "
+                "in %s: %s", len(undecided), store.path(),
+                ", ".join(str(r.get("qid")) for r in undecided))
+        for record in [r for r in records if r.get("decision") is not None]:
+            outcome = (record.get("decision") or {}).get("outcome")
+            if outcome == "deliver":
+                if not self._apply_deliver(record):
+                    return False
+            # adopt_as_duplicate writes nothing: the recorded operator act
+            # is the entire content decision. Retire either way, and only
+            # after the deliver apply persisted.
+            if not store.pop(record.get("qid")):
+                logger.warning(
+                    "quarantine record %s could not be retired — the next "
+                    "replay re-applies it", record.get("qid"))
+                return False
+        return True
+
+    def _apply_deliver(self, record) -> bool:
+        """A2: merge one decided record into S by its PERSISTED euids."""
+        before = copy.deepcopy(self._owner._unified_threads)
+        name = str(record.get("name") or "")
+        st = self._owner._adaptive_state(name)
+        buffer = st.setdefault("buffer", [])
+        known = {e.get("euid") for e in buffer if isinstance(e, dict)}
+        additions = [dict(e) for e in record.get("entries") or []
+                     if isinstance(e, dict) and e.get("euid") not in known]
+        if not additions:
+            return True                 # every euid present: proven coverage
+        buffer[:0] = additions
+        st["state"] = "digesting"
+        st["digest_until"] = time.time() + DEFAULT_WINDOW
+        if not self._owner._save_unified_threads():
+            self._rollback(before)
+            logger.warning(
+                "quarantine decision apply persist failed for %r — the "
+                "record and its euids stay the sole copy", name)
+            return False
+        logger.info(
+            "quarantine decision applied: %d entries delivered for %r",
+            len(additions), name)
+        return True
+
+    # ── replay: classification ────────────────────────────────────────
+
+    def _classify(self, batch, buffer, group, name, bridge):
+        """Split ONE batch into mergeable entries or a quarantine verdict.
+
+        Returns ``(entries, overlap, adopted)``: ``overlap`` non-empty
+        means the WHOLE batch is quarantined (nothing of it is merged);
+        ``adopted`` reports a state copy that adopted the batch's ``euid``
+        and therefore needs its own persist.
+        """
+        entries = [e for e in (batch.get("entries") or [])
+                   if isinstance(e, dict)]
+        to_merge = []
+        overlap = {}
+        stamps = []
+        for entry in entries:
+            covered, stamp = self._covered(entry, buffer, group, name, bridge)
+            if stamp is not None:
+                stamps.append(stamp)
+            if covered:
+                continue
+            if not entry.get("euid"):
+                row = self._overlap_row(entry, buffer, entries)
+                if row is not None:
+                    overlap[row[0]] = row
+                    continue
+            copy_entry = dict(entry)
+            if not copy_entry.get("euid"):
+                # First persist this occurrence takes part in (I4).
+                copy_entry["euid"] = uuid.uuid4().hex
+            to_merge.append(copy_entry)
+        if overlap:
+            # Nothing of a quarantined batch is merged: the ambiguity is
+            # the whole batch's, and no euid is minted for it here.
+            return entries, list(overlap.values()), False
+        for state_copy, euid in stamps:
+            state_copy["euid"] = euid
+        return to_merge, [], bool(stamps)
+
+    def _covered(self, entry, buffer, group, name, bridge):
+        """Is this batch entry already represented in the state?
+
+        Returns ``(covered, stamp)``. ``stamp`` is ``(state_copy, euid)``
+        when the state copy still lacks the identity the batch copy
+        carries (a replay that crashed after stamping J): the state copy
+        adopts it at the replay persist instead of duplicating the
+        occurrence.
+        """
+        euid = entry.get("euid")
+        if isinstance(euid, str) and euid and any(
+                isinstance(other.get("euid"), str)
+                and other.get("euid") == euid for other in buffer):
+            return True, None            # rule 1: euid identity match
+        identity = _mid_identity(entry, bridge)
+        if identity is None:
+            return False, None
+        batch_matches = [other for other in group
+                         if _mid_identity(other, bridge) == identity]
+        state_matches = [
+            other for other in buffer
+            if _mid_identity(other, self._state_mid_owner(name, other))
+            == identity]
+        if len(batch_matches) != 1 or len(state_matches) != 1:
+            return False, None           # ambiguous → no adoption
+        state_copy = state_matches[0]
+        batch_euid = euid if isinstance(euid, str) and euid else ""
+        state_euid = state_copy.get("euid")
+        state_euid = state_euid if isinstance(state_euid, str) else ""
+        if batch_euid and state_euid and batch_euid != state_euid:
+            # Two persisted identities: two occurrences (I2), never a
+            # content decision.
+            return False, None
+        if batch_euid and not state_euid:
+            return True, (state_copy, batch_euid)
+        return True, None
+
+    def _overlap_row(self, entry, buffer, entries):
+        """The exact ``(sender, text, ts)`` overlap row, or ``None``."""
+        identity = _legacy_identity(entry)
+        state_count = sum(1 for other in buffer
+                          if _legacy_identity(other) == identity)
+        if not state_count:
+            return None
+        batch_count = sum(1 for other in entries
+                          if _legacy_identity(other) == identity)
+        return [identity_key(entry, with_mid=False), batch_count, state_count]
+
+    def _state_mid_owner(self, name, entry) -> str:
+        """The bridge a bare state-carried mid can be attributed to."""
+        resolve = getattr(self._owner, "_legacy_mid_bridge", None)
+        if resolve is None:
+            return ""
+        return str(resolve(name, entry.get("sender") or "") or "")
+
+    # ── housekeeping ──────────────────────────────────────────────────
+
+    def _rollback(self, before) -> None:
+        self._owner._unified_threads.clear()
+        self._owner._unified_threads.update(before)
 
     def _delete(self):
         p = self.path()

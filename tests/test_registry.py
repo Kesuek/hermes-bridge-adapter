@@ -1390,9 +1390,30 @@ def test_parallel_flushes_keep_separate_batches(tmp_path):
     assert not (tmp_path / "bridge" / "unified_flush_journal.json").exists()
 
 
-def test_replay_uses_full_identity_not_content(tmp_path):
-    """Replay/re-arm dedupe compares FULL identity (ts included): the same
-    sender+text with a different timestamp is a legitimate NEW message."""
+def test_replay_uses_euid_identity_not_content(tmp_path):
+    """Replay dedupe compares the durable occurrence id: the same
+    sender+text at a new timestamp is a legitimate NEW message, and so is an
+    identical timestamp carrying a different euid."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    st = a._unified_threads["team"]["_adaptive"]
+    st["buffer"] = [{"ts": 1000000000.0, "sender": "u1", "text": "same",
+                     "euid": "EU-OLD"}]
+    a._save_unified_threads()
+    a._journal_flush("team", [
+        {"ts": 1000000000.0, "sender": "u1", "text": "same", "euid": "EU-OLD"},
+        {"ts": 1000000001.0, "sender": "u1", "text": "same", "euid": "EU-NEW"},
+    ], 25.0, "imsg")
+    a._load_unified_threads()
+    back = a._unified_threads["team"]["_adaptive"]
+    euids = sorted(e.get("euid") for e in back.get("buffer") or [])
+    assert euids == ["EU-NEW", "EU-OLD"]
+
+
+def test_replay_quarantines_a_pure_legacy_overlap(tmp_path):
+    """An id-less batch entry sharing its exact legacy identity with the
+    buffer is quarantined for an operator decision — never collapsed into
+    one occurrence (both copies stay on disk)."""
     a = _make_adapter(tmp_path)
     _seed_thread(a, mode="participant")
     st = a._unified_threads["team"]["_adaptive"]
@@ -1400,13 +1421,16 @@ def test_replay_uses_full_identity_not_content(tmp_path):
     a._save_unified_threads()
     a._journal_flush("team", [
         {"ts": 1000000000.0, "sender": "u1", "text": "same"},
-        {"ts": 1000000001.0, "sender": "u1", "text": "same"},
     ], 25.0, "imsg")
     a._load_unified_threads()
     back = a._unified_threads["team"]["_adaptive"]
-    texts_ts = [(e.get("text"), e.get("ts")) for e in back.get("buffer") or []]
-    assert sum(1 for t, ts in texts_ts if t == "same" and ts == 1000000001.0) == 1
-    assert sum(1 for t, ts in texts_ts if t == "same" and ts == 1000000000.0) == 1
+    assert [(e.get("text"), e.get("ts")) for e in back.get("buffer") or []] \
+        == [("same", 1000000000.0)]
+    qpath = tmp_path / "bridge" / "unified_flush_journal_quarantine.json"
+    records = json.loads(qpath.read_text("utf-8"))["quarantined"]
+    assert len(records) == 1
+    assert records[0]["entries"][0]["text"] == "same"
+    assert records[0]["entries"][0]["euid"]
 
 
 def test_timer_dispatch_success_confirms_journal(tmp_path):

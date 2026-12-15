@@ -11,11 +11,12 @@ import asyncio
 import logging
 import math
 import time
+import uuid
 from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from .config import BridgeConfig, _qualified_user_id
-from .state import _adaptive_restore, _adaptive_snapshot
+from .state import _adaptive_restore, _adaptive_snapshot, _merge_by_euid
 
 
 
@@ -67,22 +68,94 @@ class BuffersMixin:
         })
         return st
 
-    def _buffered_mid_evidence(self, st: dict, qualified_mid: str) -> bool:
+    def _buffered_mid_evidence(self, st: dict, qualified_mid: str,
+                               name: str = "", bridge: str = "") -> bool:
         """Is this qualified message id carried by a LIVE buffer entry?
 
         The already-buffered probe (G2) matches the state-carried
-        bridge-qualified id only: the buffer entry is the durable evidence
-        of a message that was buffered but not yet delivered. Ledger copies
+        bridge-qualified id: the buffer entry is the durable evidence of a
+        message that was buffered but not yet delivered. Ledger copies
         (``dispatched: true``) are messages the agent already received as
         single turns — they never make a retry look already-buffered (L5).
         """
+        return self._mid_evidence(
+            st.get("buffer") or [], qualified_mid, name, bridge)
+
+    def _mid_evidence(self, entries, qualified_mid: str, name: str = "",
+                      bridge: str = "") -> bool:
+        """Is ``qualified_mid`` carried by one of these durable entries?
+
+        The stored id is compared in its bridge-qualified form (I1). An
+        entry that still carries a pre-revision BARE id is adopted only
+        when that id is attributable to ``bridge`` unambiguously: a local
+        id is unique per bridge, so a thread that spans bridges makes the
+        bare id ambiguous — and an ambiguous id is never suppression
+        evidence (a wrong drop would lose a message, a missed drop only
+        repeats one).
+        """
         if not qualified_mid:
             return False
-        return any(
-            entry.get("mid") == qualified_mid
-            and entry.get("dispatched") is not True
-            for entry in (st.get("buffer") or [])
-        )
+        local = qualified_mid.rpartition("~")[2] if "~" in qualified_mid else ""
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("dispatched") is True:
+                continue
+            stored = entry.get("mid")
+            if not isinstance(stored, str) or not stored:
+                continue
+            if stored == qualified_mid:
+                return True
+            if ("~" not in stored and local and stored == local
+                    and self._legacy_mid_bridge(
+                        name, entry.get("sender") or "") == bridge):
+                return True
+        return False
+
+    def _legacy_mid_bridge(self, name: str, sender: str) -> str:
+        """The ONE bridge an unqualified legacy mid can be attributed to.
+
+        Returns ``""`` when the attribution is ambiguous (a unified thread
+        spans bridges and a local id is only unique per bridge, I1). The
+        sender's own member entry is the primary evidence; a single-bridge
+        thread needs none.
+        """
+        thread = self._unified_threads.get(name) or {}
+        members = [m for m in (thread.get("members") or {}).values()
+                   if isinstance(m, dict)]
+        bridges = {str(m.get("bridge") or "") for m in members}
+        bridges.discard("")
+        if len(bridges) == 1:
+            return next(iter(bridges))
+        sender_bridges = {
+            str(m.get("bridge") or "") for m in members
+            if str(m.get("user_id") or "") == str(sender)
+        }
+        sender_bridges.discard("")
+        return next(iter(sender_bridges)) if len(sender_bridges) == 1 else ""
+
+    def _migrate_legacy_mids(self) -> None:
+        """Qualify pre-revision bare buffer/protocol ids (I1 migration).
+
+        Only attributable ids are rewritten; an ambiguous one stays bare
+        (and stays non-evidence). The rewrite is persisted with the next
+        state write.
+        """
+        for name, thread in self._unified_threads.items():
+            buckets = []
+            st = thread.get("_adaptive") if isinstance(thread, dict) else None
+            if isinstance(st, dict):
+                buckets.append(st.get("buffer") or [])
+            prot = thread.get("protokoll") if isinstance(thread, dict) else None
+            if isinstance(prot, dict):
+                buckets.append(prot.get("messages") or [])
+            for entries in buckets:
+                for entry in entries:
+                    mid = entry.get("mid") if isinstance(entry, dict) else None
+                    if not isinstance(mid, str) or not mid or "~" in mid:
+                        continue
+                    owner = self._legacy_mid_bridge(
+                        name, entry.get("sender") or "")
+                    if owner:
+                        entry["mid"] = f"{owner}~{mid}"
 
     # ── Generic adaptive buffer machine ───────────────────────────────
     #
@@ -237,7 +310,12 @@ class BuffersMixin:
         prev_ts = float(st.get(p["ts_key"], 0.0) or 0.0)
         st["last_msg_ts"] = now
         st["last_inbound_ts"] = now
-        entry = {"ts": now, "sender": sender, "text": text}
+        # The durable occurrence id is assigned HERE, before the entry is
+        # ever acknowledged, persisted or journalled (I2): two occurrences
+        # with identical sender/text/timestamp stay two messages, and the
+        # identity survives the state, the journal and every replay.
+        entry = {"ts": now, "sender": sender, "text": text,
+                 "euid": uuid.uuid4().hex}
         if mid:
             # bridge-qualified state-carried id (the crash-window dedupe
             # probe compares the same qualified form)
@@ -417,6 +495,19 @@ class BuffersMixin:
         """Durably mark a handed-off batch before its record is removed."""
         return self._journal().mark_delivered(bid)
 
+    def _journal_quarantine(self):
+        """The JQ sidecar of the legacy-overlap quarantine."""
+        return self._journal().quarantine()
+
+    def _journal_quarantine_decide(self, qid: str, outcome: str,
+                                   note: str = "") -> bool:
+        """Record one operator decision (applied by the next replay)."""
+        return self._journal_quarantine().decide(qid, outcome, note)
+
+    def _journal_quarantine_records(self) -> list:
+        """The quarantine records on disk (diagnostics/tests)."""
+        return self._journal_quarantine().read().get("quarantined") or []
+
     def _replay_flush_journal(self) -> None:
         """Restart replay: merge pending batches, persist, then clear."""
         self._journal().replay()
@@ -502,13 +593,14 @@ class BuffersMixin:
     def _silent_rearm(self, st: dict, name: str, entries: list, p: dict,
                       bid: str = "") -> None:
         """At-least-once for a rendered silent batch: entries back into the
-        state (merge, in-flight buffering carries the same right), window
-        re-armed and persisted; the journal batch clears ONLY after a
-        confirmed persist — a failed save keeps it for the restart replay."""
+        state (merge by ``euid``, in-flight buffering carries the same
+        right), window re-armed and persisted; the journal batch clears
+        ONLY after a confirmed persist — a failed save keeps it for the
+        restart replay."""
         logger.warning(
             "Silent digest dispatch failed for %r — re-arming %d entries",
             name, len(entries), exc_info=True)
-        st["buffer"] = list(entries) + list(st.get("buffer") or [])
+        st["buffer"] = _merge_by_euid(st.get("buffer") or [], entries)
         st["state"] = "digesting"
         st["digest_until"] = time.time() + float(p["digest_window"])
         if self._save_unified_threads():

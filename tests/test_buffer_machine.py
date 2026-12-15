@@ -691,3 +691,86 @@ def test_timer_flush_uses_per_bridge_cooldown(tmp_path):
     st = a._unified_threads[name]["_adaptive"]
     assert st["state"] == "active" and st["buffer"] == []
     assert st["cooldown_until"] - time.time() >= 100  # 120 s cooldown, not 10
+
+
+# ── durable occurrence ids (I2/I4) ───────────────────────────────────
+
+
+def test_buffer_note_assigns_a_durable_occurrence_id(tmp_path):
+    """Every buffered occurrence carries its ``euid`` from the moment it is
+    noted — before any acknowledgement, persist or journal write."""
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    a._buffer_note(st, "ronny", "hi", a._buffer_profile_always("imsg"),
+                   mid="imsg~m1")
+    entry = st["buffer"][-1]
+    assert isinstance(entry["euid"], str) and len(entry["euid"]) == 32
+    assert entry["mid"] == "imsg~m1"
+
+
+def test_two_identical_occurrences_get_distinct_ids(tmp_path, monkeypatch):
+    """Two genuine occurrences with identical sender/text/timestamp are two
+    messages: distinct ids, and the bundle renders both."""
+    fixed = 1700000000.0
+    monkeypatch.setattr(time, "time", lambda: fixed)
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    p = a._buffer_profile_always("imsg")
+    a._buffer_note(st, "ronny", "same", p)
+    a._buffer_note(st, "ronny", "same", p)
+    euids = [e["euid"] for e in st["buffer"]]
+    assert len(set(euids)) == 2
+    text, entries = a._buffer_render(st, p)
+    assert [e["text"] for e in entries] == ["same", "same"]
+    assert text.count("[ronny] same") == 2
+
+
+def test_euid_survives_persist_and_restart(tmp_path):
+    """The id is persisted with the entry and re-read unchanged: it is the
+    identity the replay and the re-arm merge on."""
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    a._buffer_note(st, "ronny", "hi", a._buffer_profile_always("imsg"))
+    euid = st["buffer"][-1]["euid"]
+    a._unified_threads["t1"]["mode"] = "silent"
+    a._unified_threads["t1"]["members"] = {
+        "imsg:u1": {"bridge": "imsg", "user_id": "ronny"}}
+    assert a._save_unified_threads() is True
+    b = _make_adapter(tmp_path)
+    b._load_unified_threads()
+    assert b._unified_threads["t1"]["_adaptive"]["buffer"][-1]["euid"] == euid
+
+
+def test_timer_rearm_merges_by_euid_not_content(tmp_path):
+    """TF re-arm: two buffered occurrences with identical content but
+    distinct ids both come back after a failed dispatch — and a repeated
+    failure does not duplicate them."""
+    a = _make_adapter(tmp_path)
+    now = time.time()
+    st = {
+        "state": "digesting",
+        "buffer": [
+            {"ts": now - 120.0, "sender": "ronny", "text": "same",
+             "euid": "EU-1"},
+            {"ts": now - 120.0, "sender": "ronny", "text": "same",
+             "euid": "EU-2"},
+        ],
+        "digest_until": now - 30.0,
+        "cooldown_until": 0.0,
+        "last_msg_ts": now - 120.0,
+        "last_inbound_ts": now - 120.0,
+    }
+    a._unified_threads["t1"] = {
+        "created_by": "ronny", "mode": "silent",
+        "members": {"imsg:u1": {"bridge": "imsg", "user_id": "ronny"}},
+        "_adaptive": st,
+    }
+    a.handle_message = AsyncMock(side_effect=RuntimeError("session down"))
+    asyncio.run(a._flush_due_silent_digests())
+    after = a._unified_threads["t1"]["_adaptive"]
+    assert sorted(e["euid"] for e in after["buffer"]) == ["EU-1", "EU-2"]
+    # a second failed pass re-arms the same two occurrences, never four
+    after["digest_until"] = time.time() - 1.0
+    asyncio.run(a._flush_due_silent_digests())
+    assert sorted(e["euid"] for e in after["buffer"]) == ["EU-1", "EU-2"]
+    assert [e["text"] for e in after["buffer"]] == ["same", "same"]

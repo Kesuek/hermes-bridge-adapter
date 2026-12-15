@@ -360,6 +360,65 @@ def test_terminal_drop_completes_the_row_and_rearms_the_batch(tmp_path):
     assert "dk~dk-drop" in a._dedup_map            # the drop is an outcome
 
 
+# ── F2/F3: the re-arm merges on the occurrence id, never on content ──
+
+
+def test_rearm_keeps_two_identical_occurrences(tmp_path):
+    """Two genuine occurrences with identical sender/text/ts and distinct
+    ``euid``s re-arm as TWO entries — a content match is not a copy."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, buffer=[], mode="participant")
+    now = time.time() - 5.0
+    twin = {"ts": now, "sender": "u1", "text": "same"}
+    bid = a._journal_flush("team", [
+        {**twin, "euid": "EU-1"}, {**twin, "euid": "EU-2"},
+    ], 25.0, "imsg")
+    txn = InboxTransaction(a, "imsg", tmp_path / "row.json")
+    txn.flush = {"name": "team", "bid": bid,
+                 "entries": [{**twin, "euid": "EU-1"},
+                             {**twin, "euid": "EU-2"}],
+                 "window": 25.0}
+    txn.abort()
+    euids = [e.get("euid") for e in st["buffer"]]
+    assert sorted(euids) == ["EU-1", "EU-2"]
+    assert not _jpath(tmp_path).exists()          # the re-arm persisted
+    assert len(_disk_state(tmp_path)["team"]["_adaptive"]["buffer"]) == 2
+
+
+def test_rearm_is_idempotent_on_a_repeated_abort(tmp_path):
+    """A repeated re-arm of the same batch adds nothing: the persisted euids
+    already sit in the state (I2/J10 idempotence)."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, buffer=[], mode="participant")
+    now = time.time() - 5.0
+    entries = [{"ts": now, "sender": "u1", "text": "same", "euid": "EU-1"},
+               {"ts": now, "sender": "u1", "text": "same", "euid": "EU-2"}]
+    bid = a._journal_flush("team", entries, 25.0, "imsg")
+    for _ in range(2):
+        txn = InboxTransaction(a, "imsg", tmp_path / "row.json")
+        txn.flush = {"name": "team", "bid": bid, "entries": entries,
+                     "window": 25.0}
+        txn.abort()
+    assert [e.get("euid") for e in st["buffer"]] == ["EU-1", "EU-2"]
+
+
+def test_rearm_stamps_the_id_of_a_pre_revision_entry(tmp_path):
+    """A pre-revision batch entry carries no id: the re-arm assigns one and
+    the persist writes it into the state (I4)."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, buffer=[], mode="participant")
+    bid = a._journal_flush("team", [{"ts": 1.0, "sender": "u1",
+                                     "text": "OLD"}], 25.0, "imsg")
+    txn = InboxTransaction(a, "imsg", tmp_path / "row.json")
+    txn.flush = {"name": "team", "bid": bid,
+                 "entries": [{"ts": 1.0, "sender": "u1", "text": "OLD"}],
+                 "window": 25.0}
+    txn.abort()
+    assert st["buffer"][0]["euid"]
+    on_disk = _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]
+    assert on_disk[0]["euid"] == st["buffer"][0]["euid"]
+
+
 # ── a failing journal write never blocks the row's bookkeeping ───────
 
 

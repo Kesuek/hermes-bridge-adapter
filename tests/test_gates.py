@@ -61,7 +61,7 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
     from gateway.config import PlatformConfig
 
     bridge_dir = tmp_path / "bridge"
-    bridge_dir.mkdir()
+    bridge_dir.mkdir(exist_ok=True)
     cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir)})
     return BridgeAdapter(cfg)
 
@@ -245,12 +245,38 @@ def test_dispatched_ledger_copy_is_not_already_buffered_evidence(tmp_path):
     assert not row.exists()
 
 
-def test_buffered_entry_probe_needs_the_qualified_form(tmp_path):
-    """The probe compares the qualified id only: a bare (pre-revision) id is
-    NOT state evidence — the durable ledger still covers the retry."""
+def test_legacy_bare_mid_is_attributed_evidence(tmp_path):
+    """A pre-revision BARE state id is adopted when it is attributable: the
+    single-bridge thread makes ``m501`` unambiguously ``imsg~m501``, so the
+    crash-window retry is dropped as already-buffered instead of buffered a
+    second time (the state-carried id is the durable evidence, I1/L4)."""
     a = _make_adapter(tmp_path)
     st = _seed_thread(a, mode="silent")
-    st["digest_until"] = time.time() + 3600.0   # window open → buffers
+    st["digest_until"] = time.time() + 3600.0   # window open → would buffer
+    st["buffer"] = [_entry("already held", mid="m501")]
+    a._save_unified_threads()
+    a.handle_message = AsyncMock()
+    data, row = _row(a, "m501")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec["drop_reason"] == "already_buffered"
+    assert not row.exists()
+    buffer = _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]
+    assert [e.get("mid") for e in buffer] == ["m501"]     # no second copy
+    a.handle_message.assert_not_awaited()
+
+
+def test_bare_mid_is_not_evidence_when_its_bridge_is_ambiguous(tmp_path):
+    """A thread that spans bridges cannot attribute a bare local id (a local
+    id is unique per bridge only, I1): the retry is NOT dropped — a wrong
+    drop would lose the message, a repeated one is the bounded duplicate
+    window."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, mode="silent")
+    a._unified_threads["team"]["members"] = {
+        "imsg:tc": {"bridge": "imsg", "user_id": "u1"},
+        "telegram:tc": {"bridge": "telegram", "user_id": "u1"},
+    }
+    st["digest_until"] = time.time() + 3600.0
     st["buffer"] = [_entry("already held", mid="m501")]
     a._save_unified_threads()
     a.handle_message = AsyncMock()
@@ -259,6 +285,23 @@ def test_buffered_entry_probe_needs_the_qualified_form(tmp_path):
     assert rec["drop_reason"] == "silent_buffered"
     buffer = _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]
     assert "imsg~m501" in [e.get("mid") for e in buffer]
+    assert "m501" in [e.get("mid") for e in buffer]        # legacy kept
+
+
+def test_restart_qualifies_the_bare_legacy_mid(tmp_path):
+    """The load migration rewrites an attributable bare id into its
+    qualified form on the next persist, so the file converges on the
+    current schema (I1)."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, mode="silent")
+    st["buffer"] = [_entry("already held", mid="m510")]
+    a._save_unified_threads()
+    a._load_unified_threads()
+    assert a._unified_threads["team"]["_adaptive"]["buffer"][0]["mid"] == \
+        "imsg~m510"
+    a._save_unified_threads()
+    buffer = _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]
+    assert [e.get("mid") for e in buffer] == ["imsg~m510"]
 
 
 # ── protocol collection: qualified id + unified restore ──────────────
@@ -378,3 +421,55 @@ def test_timer_journal_failure_restores_the_complete_blob(tmp_path):
     assert a._unified_threads["team"]["_adaptive"] == before
     a.handle_message.assert_not_awaited()
     assert not _jpath(tmp_path).exists()
+
+
+def test_legacy_state_id_dedupes_the_retry_after_a_real_restart(tmp_path):
+    """Crash after the state write, before the ledger confirm, on a REAL
+    pre-revision state file: the restart re-reads the bare id, qualifies it
+    and drops the retry — no second buffer entry, no ledger entry needed."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    legacy = {
+        "team": {
+            "mode": "silent",
+            "created_by": "u1",
+            "members": {"imsg:tc": {"bridge": "imsg", "user_id": "u1"}},
+            "_adaptive": {
+                "state": "digesting",
+                "buffer": [{"ts": time.time() - 5.0, "sender": "u1",
+                            "text": "old", "mid": "m3"}],
+                "last_msg_ts": time.time() - 5.0,
+                "digest_until": time.time() + 3600.0,
+                "cooldown_until": 0.0,
+            },
+        },
+    }
+    (bridge_dir / "unified_threads.json").write_text(
+        json.dumps(legacy), encoding="utf-8")
+    a = _make_adapter(tmp_path)
+    a._is_user_allowed = lambda bridge, uid: True
+    a._load_unified_threads()                  # the restart
+    a.handle_message = AsyncMock()
+    assert a._dedup_map == {}                  # the confirm never landed
+    data, row = _row(a, "m3")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec["drop_reason"] == "already_buffered"
+    buffer = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e.get("mid") for e in buffer] == ["imsg~m3"]
+
+
+def test_identical_occurrences_are_not_collapsed_by_the_gate(tmp_path):
+    """Two rows that look identical (same sender/text/ts) are two messages:
+    each buffered occurrence carries its own id (I2)."""
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, mode="silent")
+    st["digest_until"] = time.time() + 3600.0
+    a._save_unified_threads()
+    a.handle_message = AsyncMock()
+    for mid in ("m801", "m802"):
+        data, row = _row(a, mid, text="same")
+        rec = asyncio.run(a._process_incoming("imsg", data, row))
+        assert rec["drop_reason"] == "silent_buffered"
+    buffer = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e["text"] for e in buffer] == ["same", "same"]
+    assert len({e["euid"] for e in buffer}) == 2

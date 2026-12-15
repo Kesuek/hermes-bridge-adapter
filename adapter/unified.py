@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from .config import _mkdir_private, _now_iso
+from .state import StateCorrupt, _migrate_unified_state, load_unified_state
 
 
 
@@ -33,24 +34,46 @@ class UnifiedMixin:
         return self._bridge_dir / "unified_threads.json" if self._bridge_dir else Path()
 
     def _load_unified_threads(self) -> None:
-        """Load unified threads from ``unified_threads.json`` (best-effort).
+        """Load unified threads from ``unified_threads.json`` (W3, fail closed).
 
-        Missing or unreadable files reset ``_unified_threads`` to an empty
-        dict so the adapter keeps running instead of crashing on a bad file.
-        The flush-journal replay runs afterwards either way: a crash that
-        left a batch behind must converge even when the state file itself
-        was never written (the journal is then the sole durable copy).
+        A missing file reads as "no state". Unreadable bytes (I/O error,
+        invalid encoding) and schema violations are NOT a fresh start: the
+        file's bytes are preserved, no state is derived from the journal in
+        their place, and every later state write is refused until an
+        operator repairs or removes the file — otherwise a corrupt state
+        would be silently replaced by a journal-only reconstruction.
+
+        Accepted legacy content is migrated in memory (durable occurrence
+        ids, bridge-qualified ids, typed protocol timestamps) and written
+        back with the file's next successful persist. The flush-journal
+        replay runs afterwards: a crash that left a batch behind must
+        converge even when the state file itself was never written (the
+        journal is then the sole durable copy).
         """
         self._unified_threads = {}
-        p = self._unified_path()
-        if p and p.exists():
-            try:
-                data = json.loads(p.read_text("utf-8"))
-                if isinstance(data, dict):
-                    self._unified_threads = data
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning("Bad unified_threads.json: %s", e)
+        self._unified_state_unreadable = False
+        p = self._unified_path() if self._bridge_dir else None
+        try:
+            self._unified_threads = load_unified_state(p)
+        except StateCorrupt as e:
+            self._unified_state_unreadable = True
+            logger.error(
+                "unified_threads.json is unreadable or corrupt — bytes kept "
+                "untouched, state writes refused, journal replay skipped: %s",
+                e)
+            return
+        self._migrate_legacy_mids()
+        # The replay still needs the pre-revision entries of BOTH sides
+        # (its migration-window rules match on them), so the durable ids
+        # are stamped afterwards — at the first persist they take part in.
         self._replay_flush_journal()  # restart replay (crash-safe pending batch)
+        try:
+            _migrate_unified_state(self._unified_threads)
+        except StateCorrupt as e:
+            self._unified_state_unreadable = True
+            logger.error(
+                "unified_threads.json cannot be migrated to the current "
+                "schema — state writes refused: %s", e)
 
     def _save_unified_threads(self) -> bool:
         """Persist unified threads to ``unified_threads.json``.
@@ -63,7 +86,13 @@ class UnifiedMixin:
 
         Returns the write outcome (round-10): buffering callers MUST check
         it — acking a buffered message whose state was not persisted would
-        consume the row while only the in-memory copy exists."""
+        consume the row while only the in-memory copy exists. A state file
+        that failed its schema-strict read is never overwritten (W3)."""
+        if self._unified_state_unreadable:
+            logger.error(
+                "refusing to write unified_threads.json — the existing file "
+                "is unreadable or corrupt; repair or remove it first")
+            return False
         p = self._unified_path()
         if not p:
             return False
