@@ -57,6 +57,7 @@ class UnifiedMixin:
         """
         self._unified_threads = {}
         self._unified_state_unreadable = False
+        self._migration_stamped_euids = set()
         p = self._unified_path() if self._bridge_dir else None
         try:
             self._unified_threads = load_unified_state(p)
@@ -90,8 +91,11 @@ class UnifiedMixin:
             self._replay_flush_journal()  # restart replay (crash-safe pending batch)
         finally:
             self._unified_migrate_on_save = False
+        self._migration_stamped_euids = set()
         try:
-            _migrate_unified_state(self._unified_threads)
+            _migrate_unified_state(
+                self._unified_threads,
+                new_euids=self._migration_stamped_euids)
         except StateCorrupt as e:
             self._unified_state_unreadable = True
             logger.error(
@@ -413,7 +417,7 @@ class UnifiedMixin:
     async def _relay_to_other_members(
         self, unified_name: str, source_bridge: str, sender_name: str, text: str,
         dedupe_key: str = "", progress_key: str = "",
-    ) -> None:
+    ) -> bool:
         """Mirror an inbound unified-thread message to the OTHER member bridges.
 
         Every member bridge except the source gets a copy prefixed with the
@@ -434,7 +438,7 @@ class UnifiedMixin:
         """
         thread = self._unified_threads.get(unified_name)
         if not thread:
-            return
+            return False
         members = thread.get("members", {})
         # Collect the target addresses: every member bridge except the
         # source. Each member contributes its primary (bridge, chat_id) plus
@@ -448,7 +452,7 @@ class UnifiedMixin:
                 if mb and mc and mb != source_bridge:
                     targets.add((mb, mc))
         if not targets:
-            return
+            return False
         relay_text = f"[{sender_name}] {text}"
         meta = {"dedupe_key": dedupe_key} if dedupe_key else None
         # F10: per-target relay progress, keyed by the logical message
@@ -460,6 +464,7 @@ class UnifiedMixin:
         done = set(
             (self._relay_progress_load().get(pkey) or []) if pkey else []
         )
+        failed = False
         for mb, mc in targets:
             target = f"{mb}~{mc}"
             if pkey and target in done:
@@ -467,15 +472,21 @@ class UnifiedMixin:
             result = await self._write_outbox(
                 mb, target, text=relay_text, metadata=meta,
             )
-            if pkey:
-                # only a successful outbox write marks the target as served
-                ok = getattr(result, "success", result)
-                if ok is True:
-                    self._relay_progress_note(pkey, target)
-                else:
-                    logger.warning(
-                        "relay mirror to %s: outbox write failed — target "
-                        "stays unserved for the retry", target)
+            ok = getattr(result, "success", result)
+            if ok is not True:
+                logger.warning(
+                    "relay mirror to %s: outbox write failed — target "
+                    "stays unserved for the retry", target)
+                failed = True
+                continue
+            if pkey and not self._relay_progress_note(pkey, target):
+                # the mirror went out but the progress note is not durable:
+                # a retry would mirror it a second time — surface it so the
+                # caller keeps the row instead of acking the occurrence
+                logger.warning(
+                    "relay progress note for %s/%s not durable", pkey, target)
+                failed = True
+        return failed
 
     RELAY_PROGRESS_FILE = "relay_progress.json"
 
@@ -704,6 +715,11 @@ class UnifiedMixin:
             # create adopts the thread: the recovered content stays in its
             # buffer and the creator's membership makes it reachable again.
             member = self._unified_member_record(bridge, data)
+            # F19: keep the pre-adoption shape so a failed persist rolls the
+            # in-RAM membership back (the disk truth stays adopted=False)
+            previous = {k: (k in existing, existing.get(k))
+                        for k in ("name", "created_at", "created_by",
+                                  "members", "aliases", "mode")}
             existing.setdefault("name", name)
             existing.setdefault("created_at", _now_iso())
             existing.setdefault("created_by", data.get("sender", ""))
@@ -712,6 +728,11 @@ class UnifiedMixin:
             existing.setdefault("aliases", [])
             existing.setdefault("mode", "participant")
             if not self._save_unified_threads():
+                for key, (was_there, old_value) in previous.items():
+                    if was_there:
+                        existing[key] = old_value
+                    else:
+                        existing.pop(key, None)
                 return f"Failed to persist adopted unified thread '{name}'."
             return (
                 f"Adopted recovered unified thread '{name}' — you are the "

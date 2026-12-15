@@ -99,12 +99,19 @@ def _parse_node_yaml_cli(text: str) -> str:
     if value and value[0] in "\"'":
         quote = value[0]
         end = value.find(quote, 1)
-        if end != -1:
-            return value[1:end]
-        return ""  # unterminated quote -> unusable
+        if end == -1:
+            return ""  # unterminated quote -> unusable
+        rest = value[end + 1:].strip()
+        if rest and not rest.startswith("#"):
+            return ""  # trailing junk after the quoted scalar -> corrupt
+        return value[1:end]
     # unquoted: everything up to ' #' is the value
     value = value.split(" #", 1)[0].strip()
     if not value:
+        return ""
+    # YAML scalar typing: an unquoted null/bool scalar is NOT a path token
+    if value.lower() in {"null", "~", "true", "false", "yes", "no",
+                         "on", "off"}:
         return ""
     # A binary reference is a single token: an absolute path (``/...``), a
     # home-relative path (``~/...``), a relative path (``./bin/...``) or a

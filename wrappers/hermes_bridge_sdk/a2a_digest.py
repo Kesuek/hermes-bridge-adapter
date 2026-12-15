@@ -1238,12 +1238,16 @@ class A2aDigest:
         if not records:
             return set(), set()
         states = self._all_states()
-        if getattr(self, "_state_unreadable", False):
-            # F17: the state file is unreadable, so the loaded "empty"
-            # state is NOT truth — an empty buffer would make every record
-            # look obsolete and retire the only readable copy of the
-            # bundle entries. Keep the ledger byte-identical and block the
-            # affected peers until the state is repaired.
+        state_missing = (self._state_path is not None
+                         and not self._state_path.exists())
+        if getattr(self, "_state_unreadable", False) or (
+                state_missing and not states):
+            # F17: the state file is unreadable OR the ledger holds
+            # emissions while the state file is absent altogether — the
+            # loaded "empty" state is NOT truth, and an empty buffer would
+            # make every record look obsolete and retire the only readable
+            # copy of the bundle entries. Keep the ledger byte-identical
+            # and block the affected peers until the state is repaired.
             logger.warning(
                 "a2a digest: state file unreadable — emission records kept "
                 "unchanged, affected peers blocked until repaired")

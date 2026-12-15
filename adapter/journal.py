@@ -139,24 +139,24 @@ def _dedupe_new_entries(entries, seen) -> list:
     return out
 
 
-def _union_durable(ram, on_disk) -> list:
+def _union_durable(ram, on_disk, migration_euids=None) -> list:
     """Union of the persisted buffer and the RAM buffer for the coverage proof.
 
-    euids identify. An ID-LESS disk entry whose legacy identity
-    ``(sender, text, ts)`` has a RAM twin carrying a durable euid is the
-    SAME occurrence whose first-persist migration never landed — keeping
-    both would duplicate it (the startup replay stamped the euid in RAM
-    while the disk copy stayed unstamped). The RAM twin (with its euid)
-    represents it; disk-only euids and unstamped entries without a twin
-    are kept (multiplicity preserved).
+    euids identify. An ID-LESS disk entry is the twin of a RAM entry ONLY
+    when that RAM entry's euid was stamped by the startup MIGRATION
+    (``migration_euids`` — the loader assigns it to an entry that still
+    had none on disk): same occurrence, migration not yet persisted. An
+    independent RAM entry with the same ``(sender, text, ts)`` is a
+    DIFFERENT occurrence and never removes the disk entry.
     """
     ram = [e for e in (ram or []) if isinstance(e, dict)]
+    migration_euids = set(migration_euids or ())
     ram_euids = {e.get("euid") for e in ram
                  if isinstance(e.get("euid"), str) and e.get("euid")}
     legacy_counts = {}
     for e in ram:
         euid = e.get("euid")
-        if isinstance(euid, str) and euid:
+        if isinstance(euid, str) and euid and euid in migration_euids:
             key = _legacy_identity(e)
             legacy_counts[key] = legacy_counts.get(key, 0) + 1
     kept_disk = []
@@ -463,7 +463,9 @@ class FlushJournal:
                 thread = durable.get(key)
                 blob = thread.get("_adaptive") if isinstance(thread, dict) else None
                 on_disk = (blob or {}).get("buffer") or []
-                union = _union_durable(st.get("buffer") or [], on_disk)
+                union = _union_durable(
+                    st.get("buffer") or [], on_disk,
+                    getattr(self._owner, "_migration_stamped_euids", None))
                 if [e.get("euid") for e in union] != [
                         e.get("euid") for e in on_disk]:
                     ram_ahead = True

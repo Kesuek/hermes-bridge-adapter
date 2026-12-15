@@ -402,6 +402,34 @@ class IngressMixin:
         """
         return bool(key) and (self.DEDUP_KEY_PREFIX + key) in self._dedup_map
 
+    COMMAND_EXEC_PREFIX = "cx~"
+
+    def _command_exec_marker(self, bridge: str, filepath, data: dict) -> str:
+        """Durable occurrence identity for a ``/unified`` command row.
+
+        The dedupe_key when the sender supplied one; else a hash over the
+        row identity (bridge, inbox filename, sender, raw text) — stable
+        across retries of the same row, distinct for a new message that
+        happens to reuse the filename.
+        """
+        key = self._inbound_dedupe_key(data)
+        if key:
+            return key
+        basis = "\x00".join([bridge, getattr(filepath, "name", ""),
+                              str(data.get("sender") or ""),
+                              str(data.get("text") or "")])
+        return "row-" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
+
+    def _command_executed(self, marker: str) -> bool:
+        """True if this command's effect already happened durably."""
+        return bool(marker) and (self.COMMAND_EXEC_PREFIX + marker) in self._dedup_map
+
+    def _mark_command_executed(self, marker: str) -> bool:
+        """Durably record that the command's side effects have run."""
+        if not marker:
+            return False
+        return self._record_seen_key(self.COMMAND_EXEC_PREFIX + marker)
+
     def _record_dedupe_key(self, key: str) -> bool:
         """Pre-stamp a dedupe_key as PENDING (handled-never-yet).
 
@@ -517,8 +545,10 @@ class IngressMixin:
 
     async def _poll_all(self) -> None:
         """Check each bridge's inbox for new files."""
-        if getattr(self, "_unified_state_unreadable", False):
-            # F03: the unified state file is unreadable — ingress is halted
+        if (getattr(self, "_unified_state_unreadable", False)
+                or getattr(self, "_unified_replay_failed", False)):
+            # F03: the unified state file is unreadable (or a failed replay
+            # left the journal unconverged) — ingress is halted
             # before any side effect. Processing a row would run the gates
             # on an empty thread map (direct dispatch instead of the
             # message's real mode) and then consume the inbox file. The

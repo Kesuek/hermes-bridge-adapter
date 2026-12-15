@@ -647,27 +647,77 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             # semantics as the core gateway gate) so ``<bridge>~<sender>``
             # entries only authorize their own bridge.
             sender_id = data.get("sender", "")
-            # F02: the command's durable confirmation comes BEFORE any side
-            # effect (reply, state change) and the row is unlinked only
-            # afterwards — the funnel's settle path owns the unlink for
-            # command rows. A failed confirmation means: command NOT run,
-            # row stays for the retry.
             txn = getattr(self, "_active_txn", None)
             if txn is not None:
                 txn.command_row = True
-                if not txn.confirm_now():
-                    raise RuntimeError(
-                        "command confirmation not durable — command not "
-                        "executed, row stays for the retry")
-            if not self._is_user_allowed(bridge, _qualified_user_id(bridge, sender_id)):
+            allowed = self._is_user_allowed(
+                bridge, _qualified_user_id(bridge, sender_id))
+            if not allowed:
                 logger.warning(
                     "Rejecting /unified command from unauthorized sender %s "
                     "(bridge=%s)", sender_id, bridge,
                 )
+                # F02 key poisoning: a refused command must NOT confirm its
+                # dedupe key durably (a later allowed message with the same
+                # key would be dropped as seen) — drop the pending record
+                # and let the command settle unlink the row
+                if txn is not None:
+                    txn.abandon_pending()
                 return _UNIFIED_CMD_HANDLED
-            await self._handle_unified_command(bridge, data, filepath)
+            # F02: durable execution status. The command's occurrence
+            # identity (dedupe_key or row hash) is marked EXECUTED right
+            # after the handler ran and BEFORE the durable confirmation:
+            #  * failure before the effect -> no marker, retry re-executes
+            #    (no lost command — the key is never confirmed upfront)
+            #  * failure after the effect -> retry sees the marker and only
+            #    confirms, no duplicate effect
+            marker = self._command_exec_marker(bridge, filepath, data)
+            if self._command_executed(marker):
+                logger.info(
+                    "command %r already executed durably — confirming only",
+                    marker)
+            else:
+                await self._handle_unified_command(bridge, data, filepath)
+                if marker and not self._mark_command_executed(marker):
+                    logger.warning(
+                        "command execution marker %r not durable — a retry "
+                        "after a confirmation failure could repeat the effect",
+                        marker)
+            if txn is not None and not txn.confirm_now():
+                raise RuntimeError(
+                    "command confirmation not durable — row stays for the "
+                    "retry (effect marker recorded)")
             return _UNIFIED_CMD_HANDLED
         return None
+
+    def _retry_pending_dispatch_undos(self) -> None:
+        """F11: retry undo writes that failed after an aborted turn.
+
+        Without this a retry would append a second ``dispatched: true``
+        ledger copy while the failed turn's copy still sits in the buffer.
+        """
+        pending = getattr(self, "_pending_dispatch_undos", None)
+        if not pending:
+            return
+        remaining = []
+        for name, euid in pending:
+            if name not in self._unified_threads:
+                continue
+            st = self._adaptive_state(name)
+            buf = st.get("buffer") or []
+            keep = [
+                m for m in buf
+                if not (isinstance(m, dict) and m.get("euid") == euid
+                        and m.get("dispatched") is True)
+            ]
+            if len(keep) == len(buf):
+                continue
+            st["buffer"] = keep
+            if self._save_unified_threads():
+                continue
+            st["buffer"] = buf
+            remaining.append((name, euid))
+        self._pending_dispatch_undos = remaining
 
     def _pi_resolve_unified_target(
         self, bridge: str, sender: str, chat_id: str
@@ -767,11 +817,24 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         # targets it already mirrored
         relay_progress_key = inbound_dedupe_key or (
             "row-" + hashlib.sha256(
-                f"{bridge}|{filepath}".encode("utf-8")).hexdigest()[:16])
-        await self._relay_to_other_members(
-            unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
-            progress_key=relay_progress_key,
-        )
+                f"{bridge}|{filepath.name}|{sender}|{text}"
+                .encode("utf-8")).hexdigest()[:16])
+        if self._is_user_allowed(bridge, _qualified_user_id(bridge, sender)):
+            relay_failed = await self._relay_to_other_members(
+                unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
+                progress_key=relay_progress_key,
+            )
+            if relay_failed:
+                raise RuntimeError(
+                    f"relay mirror incomplete for {unified_name!r} — row "
+                    "kept for retry (served targets are skipped)")
+        else:
+            # F09: an unauthorized sender must not reach the other members
+            # through the relay either — authorization comes BEFORE the
+            # human mirror, not only before the protocol collection
+            logger.warning(
+                "relay skipped: sender %s is not allowed on %s",
+                sender, bridge)
         # Unified thread modes : the thread's ``mode`` field controls
         # the dispatch behavior of all member messages. ``participant`` (the
         # default) falls through to the normal dispatch path below — the
@@ -945,6 +1008,13 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                 "(falls through to the gateway gate)", label, sender, bridge,
             )
             return text, None
+        if self._quarantine_blocks_flush(unified_name):
+            # F08: a decided quarantine record still owns the thread's
+            # entries — the entry-driven flush path is blocked exactly
+            # like the timer path until the decision is settled
+            raise RuntimeError(
+                f"quarantine decision pending for {unified_name!r} — "
+                "flush path blocked, row stays for retry")
         st = self._adaptive_state(unified_name)
         mid = str(data.get("id") or data.get("message_id") or "")
         qualified_mid = _raw_mid(bridge, mid)
@@ -972,6 +1042,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             raise RuntimeError(
                 f"unified resolution failed ({unified_name}) — "
                 "row stays for retry")
+        self._retry_pending_dispatch_undos()
         st = self._adaptive_state(unified_name)
         pre = _adaptive_snapshot(st)
         act, detail = self._buffer_note(

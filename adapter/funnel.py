@@ -224,11 +224,25 @@ class InboxTransaction:
         st["buffer"] = remaining
         if not owner._save_unified_threads():
             st["buffer"] = buf
+            pending = getattr(owner, "_pending_dispatch_undos", None)
+            if pending is None:
+                pending = owner._pending_dispatch_undos = []
+            if (name, euid) not in pending:
+                pending.append((name, euid))
             logger.warning(
-                "frequency ledger copy %s could not be taken back — the "
-                "retry keeps its durable record", euid)
+                "frequency ledger copy %s could not be taken back — "
+                "retried before the next attempt", euid)
 
     # ── P5: ordered confirmations ─────────────────────────────────────
+
+    def abandon_pending(self) -> None:
+        """F02: release this row's pending records WITHOUT confirming them.
+
+        Used when the command is refused (unauthorized): the pending dedupe
+        key must not become a durable confirmation — a later allowed
+        message carrying the same key would be dropped as "seen".
+        """
+        self._release()
 
     def confirm_now(self) -> bool:
         """F02: the command gate's explicit confirmation before any side
@@ -433,14 +447,22 @@ class FunnelMixin:
         txn = InboxTransaction(self, bridge, filepath)
         previous = getattr(self, "_active_txn", None)
         self._active_txn = txn
-        if getattr(self, "_unified_state_unreadable", False):
+        if (getattr(self, "_unified_state_unreadable", False)
+                or getattr(self, "_unified_replay_failed", False)):
             # F03: fail before the first side effect — no ledger stamp, no
             # dispatch, no seen-marker, no row consumption while the state
-            # file is unreadable (the gates would run on an empty thread
-            # map and free the row as a direct message)
+            # file is unreadable or the journal has not converged (the
+            # gates would run on an empty thread map and free the row)
             self._active_txn = previous
             raise RuntimeError(
                 "unified state unreadable — ingress halted, row stays")
+        if getattr(self, "_dedup_corrupt", False):
+            # F05: a corrupt dedupe ledger blocks ALL dependent deliveries
+            # before the first effect — nothing dispatches or gets acked
+            # while the ledger cannot record what happened
+            self._active_txn = previous
+            raise RuntimeError(
+                "dedup ledger corrupt — ingress halted, row stays")
         try:
             try:
                 receipt = await self._process_incoming_impl(

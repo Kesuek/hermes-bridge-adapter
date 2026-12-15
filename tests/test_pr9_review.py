@@ -48,7 +48,10 @@ def test_f02_command_confirm(a, allowed):
         process(a, pair)
     except RuntimeError:
         pass
-    assert pair[1].exists(), a._dedup_map
+    # an allowed command stays (confirmation failed); a refused one is
+    # consumed WITHOUT its dedupe key ever being confirmed (F02 poisoning)
+    assert pair[1].exists() == allowed, a._dedup_map
+    assert "dk~K" not in a._dedup_map
 
 
 def test_f03_unreadable_state(a):

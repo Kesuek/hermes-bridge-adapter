@@ -96,7 +96,11 @@ class BuffersMixin:
         """
         if not qualified_mid:
             return False
-        local = qualified_mid.rpartition("~")[2] if "~" in qualified_mid else ""
+        # the local id is what follows the FIRST bridge separator (the
+        # local id may contain '~': ``imsg~part~1`` has local ``part~1``;
+        # rpartition would compare only ``1`` and a legacy bare ``1`` would
+        # suppress an unrelated new message)
+        local = qualified_mid.split("~", 1)[1] if "~" in qualified_mid else ""
         for entry in entries:
             if not isinstance(entry, dict) or entry.get("dispatched") is True:
                 continue
@@ -587,7 +591,10 @@ class BuffersMixin:
 
     def _resolution_sweep(self) -> bool:
         """First duty of the buffer-flush tick (§9.1): converge orphans."""
-        return self._resolve_unowned_batches(None)
+        ok = self._resolve_unowned_batches(None)
+        if ok:
+            self._unified_replay_failed = False
+        return ok
 
     def _journal_quarantine(self):
         """The JQ sidecar of the legacy-overlap quarantine."""
@@ -623,9 +630,22 @@ class BuffersMixin:
         remaining = journal.pending_decided_records(name)
         return remaining is None or bool(remaining)
 
-    def _replay_flush_journal(self) -> None:
-        """Restart replay: merge pending batches, persist, then clear."""
-        self._journal().replay()
+    def _replay_flush_journal(self) -> bool:
+        """Restart replay: merge pending batches, persist, then clear.
+
+        Returns the replay outcome; a failed replay keeps the ingress/timer
+        gates closed (``_unified_replay_failed``) until the journal
+        converges (a successful replay or resolution sweep clears it).
+        """
+        ok = bool(self._journal().replay())
+        if ok:
+            self._unified_replay_failed = False
+        else:
+            self._unified_replay_failed = True
+            logger.warning(
+                "flush-journal replay did not complete — ingress and timer "
+                "stay halted until it converges")
+        return ok
 
 
     async def _flush_due_silent_digests(self) -> None:
@@ -640,7 +660,8 @@ class BuffersMixin:
         never touched.
         """
         self._resolution_sweep()
-        if getattr(self, "_unified_state_unreadable", False):
+        if (getattr(self, "_unified_state_unreadable", False)
+                or getattr(self, "_unified_replay_failed", False)):
             # F03: no dispatch work against an unreadable state (the
             # emptied buffer could never be persisted; the row stays)
             return

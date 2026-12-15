@@ -250,7 +250,7 @@ def _migrated_copy(data: dict) -> dict:
     return _migrate_unified_state(copy.deepcopy(data))
 
 
-def _migrate_unified_state(data: dict) -> dict:
+def _migrate_unified_state(data: dict, new_euids=None) -> dict:
     """Bring an accepted (current or legacy) document to the target schema.
 
     Stamps the durable occurrence id (``euid``) of every buffered and
@@ -277,6 +277,8 @@ def _migrate_unified_state(data: dict) -> dict:
             for entry in st.get("buffer") or []:
                 if isinstance(entry, dict) and not entry.get("euid"):
                     entry["euid"] = uuid.uuid4().hex
+                    if new_euids is not None:
+                        new_euids.add(entry["euid"])
         prot = thread.get(PROTOKOLL_KEY)
         if isinstance(prot, dict):
             for entry in prot.get("messages") or []:
@@ -288,6 +290,8 @@ def _migrate_unified_state(data: dict) -> dict:
                 entry.setdefault("mid", "")
                 if not entry.get("euid"):
                     entry["euid"] = uuid.uuid4().hex
+                    if new_euids is not None:
+                        new_euids.add(entry["euid"])
     return _validate_unified_state(data)
 
 
