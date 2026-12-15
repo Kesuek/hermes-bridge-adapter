@@ -909,11 +909,23 @@ class A2aDigest:
         overwriting that other occurrence.
         """
         inbox_dir = (self._bridge_dir or Path()) / "inbox" / self._bridge
-        legacy_id = f"{_RECOVERED_PREFIX}{_legacy_file_safe(entry_id)}"
-        legacy_path = inbox_dir / f"{legacy_id}.json"
-        if (legacy_path.exists()
-                and self._inbox_payload_matches(legacy_path, legacy_id,
-                                                peer, text)):
+        legacy_stem = _legacy_file_safe(entry_id)
+        legacy_id = f"{_RECOVERED_PREFIX}{legacy_stem}"
+        # Ambiguity screen: another known recovery identity may collapse
+        # onto the SAME lossy stem (``a:b`` / ``a_b``). Then neither may
+        # claim the legacy file — a payload match cannot tell them apart
+        # when their texts are equal — so both take the injective stem.
+        known = self._recovery_identities()
+        ambiguous = any(
+            other != entry_id and _legacy_file_safe(other) == legacy_stem
+            for other in known)
+        if not ambiguous and self._legacy_name_fits(legacy_id):
+            # Upgrade-stable identity: a pre-revision run wrote every
+            # recovery entry under its lossy stem, so the legacy id is the
+            # dedupe key that may already sit in the core ledger. Adopting
+            # it for the (unambiguous) identity — whether or not the
+            # pre-upgrade inbox file still exists — keeps the key stable
+            # across the upgrade, including after the file was consumed.
             return legacy_id
         stem = _file_safe(entry_id)
         msg_id = f"{_RECOVERED_PREFIX}{stem}"
@@ -926,6 +938,36 @@ class A2aDigest:
                             + hashlib.sha256(entry_id.encode("utf-8")).hexdigest())
             msg_id = f"{_RECOVERED_PREFIX}{alt_stem}"
         return msg_id
+
+    def _recovery_identities(self) -> set:
+        """All recovery identities reachable in the pending sources.
+
+        Used by the ambiguity screen of the legacy-stem adoption: two
+        identities that share one lossy stem may never collapse onto one
+        inbox file (equal texts hide which one a payload match belongs to).
+        """
+        ids = set()
+        if self._bridge_dir is None:
+            return ids
+        main, tomb = self._pending_paths()
+        for path, scope in ((main, MAIN_SCOPE), (tomb, TOMB_SCOPE)):
+            if not path.exists():
+                continue
+            doc = self._read_pending_doc(path, scope)
+            if not doc:
+                continue
+            for ordinal, bundle in enumerate(doc.get("bundles") or [], 1):
+                if isinstance(bundle, dict):
+                    ident = _entry_identity(bundle, scope, ordinal)
+                    if ident:
+                        ids.add(ident)
+        return ids
+
+    @staticmethod
+    def _legacy_name_fits(legacy_id: str) -> bool:
+        """True when the legacy id leaves room for the tmp suffix."""
+        full = f"{legacy_id}.json." + "0" * 32 + ".tmp"
+        return len(full.encode("utf-8")) < 256
 
     @staticmethod
     def _inbox_payload_matches(path: Path, msg_id: str, peer: str,

@@ -112,9 +112,11 @@ def test_colliding_legacy_ids_write_distinct_files_and_ids(tmp_path):
 
 
 def test_synthetic_identity_stem_is_escaped_and_stable(tmp_path):
-    """A colon-carrying synthetic identity is escaped, not folded onto an
-    underscore id — and the stem stays stable across restarts, so a re-write
-    after a crash lands on the same file and the same core id."""
+    """A colon-carrying synthetic identity adopts its upgrade-stable legacy
+    stem while no other identity shares that lossy stem — the same id, the
+    same file and the same core dedupe key across restarts, whether or not a
+    pre-upgrade inbox file still exists. A colliding pair (``syn:...`` and
+    its underscore twin) is ambiguous: both take escaped, distinct stems."""
     d = _bridge(tmp_path)
     main, tomb = _pending_docs(A2aDigest(d))
     main.parent.mkdir(parents=True, exist_ok=True)
@@ -124,11 +126,31 @@ def test_synthetic_identity_stem_is_escaped_and_stable(tmp_path):
     row = engine.take_legacy_pending()[0]
     assert row["id"].startswith("syn:")
     path = engine.write_legacy_bundle(row)
-    assert path.stem == f"a2a_digest_recovered_{_file_safe(row['id'])}"
-    assert path.stem.startswith("a2a_digest_recovered_~")
+    legacy_stem = "".join(c if (c.isalnum() or c in "-_.")
+                          else "_" for c in row["id"])
+    assert path.stem == f"a2a_digest_recovered_{legacy_stem}"
     restarted = A2aDigest(d)
     again = restarted.write_legacy_bundle(row)
     assert again.name == path.name                # same id, collapses in core
+
+    # the ambiguous twin pair never shares a file, an id or a dedupe key
+    twin = tmp_path / "twin"
+    twin.mkdir(parents=True, exist_ok=True)
+    d2 = _bridge(twin)
+    main2, _tomb2 = _pending_docs(A2aDigest(d2))
+    main2.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main2, json.dumps([
+        {"id": "x:1", "peer": "P1", "text": "same"},
+        {"id": "x_1", "peer": "P1", "text": "same"},
+    ], ensure_ascii=False))
+    engine2 = A2aDigest(d2)
+    rows2 = engine2.take_legacy_pending()
+    paths2 = [engine2.write_legacy_bundle(r) for r in rows2]
+    assert len({p.name for p in paths2}) == 2
+    assert any(p.stem.startswith("a2a_digest_recovered_~") for p in paths2)
+    payloads2 = [json.loads(p.read_text("utf-8")) for p in paths2]
+    assert len({m["id"] for m in payloads2}) == 2
+    assert sorted(m["text"] for m in payloads2) == ["same", "same"]
 
 
 # ── durable recovery progress (no RAM confirmation, no ring) ─────────
@@ -560,6 +582,31 @@ def test_upgrade_rewrite_reuses_the_preupgrade_bundle_id(tmp_path):
     assert json.loads(path.read_text("utf-8"))["id"] == legacy_id
     assert len(_inbox_files(d)) == 1          # no second deliverable file
     assert _fresh_child(_TAKE_CHILD, d) == []
+
+
+def test_upgrade_id_survives_a_consumed_preupgrade_file(tmp_path):
+    """The pre-upgrade inbox file may already be consumed (deleted) when the
+    upgraded engine re-offers an unconfirmed entry whose progress write
+    failed. The identity is then still the legacy stem — the same dedupe key
+    the core ledger may already hold — never a second deliverable file."""
+    d = _bridge(tmp_path)
+    entry = {"peer": "P1", "text": "already published"}
+    syn = _syn_identity("tomb", 1, entry)
+    legacy_id = "a2a_digest_recovered_" + _legacy_lossy(syn)
+    old_path = _preupgrade_inbox_file(d, legacy_id, "P1", entry["text"])
+    old_path.unlink()                          # the adapter consumed it
+    _main, tomb = _pending_docs(A2aDigest(d))
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps({
+        "bundles": [{**entry, "id": syn}], "recovered": []},
+        ensure_ascii=False))
+    engine = A2aDigest(d)
+    offered = engine.take_legacy_pending()
+    assert [e["id"] for e in offered] == [syn]
+    path = engine.write_legacy_bundle(offered[0])
+    assert path.name == f"{legacy_id}.json"
+    assert json.loads(path.read_text("utf-8"))["id"] == legacy_id
+    assert len(_inbox_files(d)) == 1
 
 
 def test_upgrade_rewrite_reuses_preupgrade_long_unicode_bundle_id(tmp_path):
