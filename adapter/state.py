@@ -27,7 +27,9 @@ the legacy read schema is accepted and migrated in memory; the migration
 is persisted with the file's next successful write.
 """
 
+import copy
 import json
+import math
 import uuid
 from datetime import datetime, timezone
 
@@ -106,6 +108,26 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_finite_number(value) -> bool:
+    if not _is_number(value):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def _is_iso_with_offset(value) -> bool:
+    """Is ``value`` the current protocol timestamp form (ISO-8601 + offset)?"""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
 def _validate_buffer_entry(entry, where: str) -> None:
     if not isinstance(entry, dict):
         raise StateCorrupt(f"{where}: buffer entry is not an object")
@@ -127,9 +149,17 @@ def _validate_protocol_entry(entry, where: str) -> None:
         raise StateCorrupt(f"{where}: protocol entry is not an object")
     ts = entry.get("ts")
     # A numeric ts is the legacy read form (migrated on first write); the
-    # current form is an ISO-8601 string with offset.
+    # current form is an ISO-8601 string with offset. Anything else is
+    # corrupt — read-time (W3), before a replay can persist it.
     if isinstance(ts, bool) or not isinstance(ts, (str, int, float)):
         raise StateCorrupt(f"{where}: protocol entry carries no timestamp")
+    if isinstance(ts, str):
+        if not _is_iso_with_offset(ts):
+            raise StateCorrupt(
+                f"{where}: protocol timestamp is not an ISO-8601 string "
+                f"with offset: {ts!r}")
+    elif not _is_finite_number(ts):
+        raise StateCorrupt(f"{where}: protocol timestamp is not finite")
     if not isinstance(entry.get("sender"), str):
         raise StateCorrupt(f"{where}: protocol entry carries no sender")
     if not isinstance(entry.get("text"), str):
@@ -190,8 +220,27 @@ def _validate_unified_state(data) -> dict:
 
 
 def _iso_from_epoch(value) -> str:
-    """Legacy numeric protocol timestamp → ISO-8601 string with offset."""
-    return datetime.fromtimestamp(float(value), timezone.utc).astimezone().isoformat()
+    """Legacy numeric protocol timestamp → ISO-8601 string with offset.
+
+    Raises :class:`StateCorrupt` when the value cannot be represented (an
+    out-of-range epoch): the migration must abort before any persist.
+    """
+    try:
+        return datetime.fromtimestamp(
+            float(value), timezone.utc).astimezone().isoformat()
+    except (OverflowError, OSError, ValueError) as e:
+        raise StateCorrupt(
+            f"protocol timestamp cannot be converted: {value!r}") from e
+
+
+def _migrated_copy(data: dict) -> dict:
+    """Migrate and target-validate a deep COPY of ``data`` (W3, N7).
+
+    The input document is never touched: callers validate the migration
+    on the copy before any state or journal mutation and abort on
+    :class:`StateCorrupt` with the original bytes intact.
+    """
+    return _migrate_unified_state(copy.deepcopy(data))
 
 
 def _migrate_unified_state(data: dict) -> dict:

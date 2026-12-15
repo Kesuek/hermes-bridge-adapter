@@ -15,7 +15,12 @@ import time
 import uuid
 from pathlib import Path
 from .config import _mkdir_private, _now_iso
-from .state import StateCorrupt, _migrate_unified_state, load_unified_state
+from .state import (
+    StateCorrupt,
+    _migrate_unified_state,
+    _migrated_copy,
+    load_unified_state,
+)
 
 
 
@@ -62,11 +67,29 @@ class UnifiedMixin:
                 "untouched, state writes refused, journal replay skipped: %s",
                 e)
             return
-        self._migrate_legacy_mids()
         # The replay still needs the pre-revision entries of BOTH sides
         # (its migration-window rules match on them), so the durable ids
-        # are stamped afterwards — at the first persist they take part in.
-        self._replay_flush_journal()  # restart replay (crash-safe pending batch)
+        # are stamped when the replay persists (and again below for the
+        # no-replay path). That first persist must ALREADY carry the
+        # migrated target schema — and a migration that cannot produce a
+        # valid document must fail BEFORE any state or journal mutation
+        # (W3 / N7): validate the full migration on a copy first.
+        try:
+            _migrated_copy(self._unified_threads)
+        except StateCorrupt as e:
+            self._unified_state_unreadable = True
+            logger.error(
+                "unified_threads.json cannot be migrated to the current "
+                "schema — state writes refused: %s", e)
+            return
+        self._migrate_legacy_mids()
+        # The replay's own state write is the file's first persist in this
+        # path: it must already store the migrated target schema (N7).
+        self._unified_migrate_on_save = True
+        try:
+            self._replay_flush_journal()  # restart replay (crash-safe pending batch)
+        finally:
+            self._unified_migrate_on_save = False
         try:
             _migrate_unified_state(self._unified_threads)
         except StateCorrupt as e:
@@ -111,6 +134,17 @@ class UnifiedMixin:
                 "refusing to write unified_threads.json — the existing file "
                 "is unreadable or corrupt; repair or remove it first")
             return False
+        if getattr(self, "_unified_migrate_on_save", False):
+            # Replay path (N7): the first persist stores the migrated
+            # target schema while the journal's classification still
+            # works on the pre-revision entries.
+            try:
+                _migrate_unified_state(self._unified_threads)
+            except StateCorrupt as e:
+                logger.error(
+                    "refusing to write unified_threads.json — the migration "
+                    "to the current schema failed: %s", e)
+                return False
         p = self._unified_path()
         if not p:
             return False

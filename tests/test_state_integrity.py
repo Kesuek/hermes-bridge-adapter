@@ -277,6 +277,83 @@ def test_legacy_thread_without_an_adaptive_blob_is_accepted(tmp_path):
     assert "_adaptive" not in a._unified_threads["plain"]
 
 
+def _legacy_with_protocol(protocol_ts):
+    return {
+        "team": {
+            "mode": "silent",
+            "members": {"imsg:tc": {"bridge": "imsg", "user_id": "u1"}},
+            "_adaptive": {
+                "state": "digesting",
+                "buffer": [_entry("legacy", ts=123.0)],
+                "last_msg_ts": 123.0,
+                "digest_until": 0.0,
+                "cooldown_until": 0.0,
+            },
+            "protokoll": {"messages": [
+                {"ts": protocol_ts, "sender": "u1", "text": "protocol"}]},
+        },
+    }
+
+
+def _pending_batch(tmp_path):
+    _jpath(tmp_path).write_text(json.dumps({"batches": [{
+        "bid": "b1", "name": "team", "window": 25.0, "bridge": "imsg",
+        "ts": 123.0,
+        "entries": [{"ts": 1.0, "sender": "u1", "text": "other",
+                     "euid": "new"}],
+    }]}), encoding="utf-8")
+
+
+def test_first_replay_persist_writes_the_fully_migrated_state(tmp_path):
+    """N7: the replay persist is a state write — it must store the target
+    schema (euid stamped, protocol ts ISO, protocol defaults), not the
+    legacy read form."""
+    _write_state(tmp_path, _legacy_with_protocol(123.0))
+    _pending_batch(tmp_path)
+    a = _make_adapter(tmp_path)
+    a._load_unified_threads()
+    on_disk = json.loads(_state_path(tmp_path).read_text("utf-8"))
+    disk_buffer = on_disk["team"]["_adaptive"]["buffer"]
+    assert [e["text"] for e in disk_buffer] == ["other", "legacy"]
+    assert all(isinstance(e.get("euid"), str) and e["euid"]
+               for e in disk_buffer)
+    message = on_disk["team"]["protokoll"]["messages"][0]
+    assert isinstance(message["ts"], str) and "T" in message["ts"]
+    assert message["sender_name"] == "u1"
+    assert message["mid"] == ""
+    assert message.get("euid")
+    assert not _jpath(tmp_path).exists()
+    ram_buffer = a._unified_threads["team"]["_adaptive"]["buffer"]
+    assert [e["euid"] for e in ram_buffer] == \
+        [e["euid"] for e in disk_buffer]
+
+
+def test_invalid_protocol_iso_fails_before_any_mutation(tmp_path):
+    """N7: a non-ISO protocol timestamp aborts the load BEFORE the replay
+    persist or the journal delete: both files stay byte-identical."""
+    raw = _write_state(tmp_path, _legacy_with_protocol("definitely-not-iso"))
+    _pending_batch(tmp_path)
+    a = _make_adapter(tmp_path)
+    a._load_unified_threads()
+    assert _state_path(tmp_path).read_bytes() == raw
+    assert _jpath(tmp_path).exists()
+    assert a._unified_state_unreadable is True
+    assert a._save_unified_threads() is False
+
+
+def test_out_of_range_protocol_ts_fails_before_any_mutation(tmp_path):
+    """N7: a numeric timestamp that cannot be converted (OverflowError)
+    aborts the migration on a copy, before S is overwritten or J removed."""
+    raw = _write_state(tmp_path, _legacy_with_protocol(1e100))
+    _pending_batch(tmp_path)
+    a = _make_adapter(tmp_path)
+    a._load_unified_threads()          # must not raise
+    assert _state_path(tmp_path).read_bytes() == raw
+    assert _jpath(tmp_path).exists()
+    assert a._unified_state_unreadable is True
+    assert a._save_unified_threads() is False
+
+
 def test_migrated_document_is_validated_before_the_persist():
     """The target-schema validation is the gate the migration must pass."""
     data = {"t": {"_adaptive": {"state": "active", "buffer": [
