@@ -40,6 +40,7 @@ from .config import (
     REGISTRY_DIR_NAME,
     _mkdir_private,
     _now_iso,
+    _qualified_mid,
     _qualified_user_id,
     _safe_manifest_field,
     read_manifest,
@@ -64,32 +65,13 @@ from .ingress import IngressMixin
 from .buffers import BuffersMixin
 from .unified import UnifiedMixin
 from .delivery import DeliveryMixin
+from .state import (
+    _adaptive_restore,
+    _adaptive_snapshot,
+    _messages_restore,
+    _messages_snapshot,
+)
 
-
-
-def _adaptive_snapshot(st: dict) -> dict:
-    """Deep-enough copy of an adaptive state dict for a persist-failure
-    rollback (buffer lists and scalar knobs)."""
-    snap = {}
-    for k, v in st.items():
-        if isinstance(v, list):
-            snap[k] = [dict(e) if isinstance(e, dict) else e for e in v]
-        elif isinstance(v, dict):
-            snap[k] = dict(v)
-        else:
-            snap[k] = v
-    return snap
-
-def _adaptive_restore(st: dict, snap: dict) -> None:
-    """Restore an adaptive state dict from a snapshot (RAM == disk again)."""
-    st.clear()
-    for k, v in snap.items():
-        if isinstance(v, list):
-            st[k] = [dict(e) if isinstance(e, dict) else e for e in v]
-        elif isinstance(v, dict):
-            st[k] = dict(v)
-        else:
-            st[k] = v
 
 class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, BasePlatformAdapter):
     """Gateway platform adapter that polls JSON files from a bridge directory.
@@ -800,104 +782,19 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             # under high frequency), silent always buffers — it's a mute
             # switch, not a load-shedder. (Distinct from `off`, which
             # drops messages entirely.)
-            # silent mode runs on the ONE generic buffer
-            # machine (trigger="always", marker marks each flushed
-            # bundle read-only). Unauthorized traffic is never
-            # buffered (machine-wide rule, v2.0.1): it falls through
-            # to the normal path where the core gate decides.
-            sender_qualified = _qualified_user_id(bridge, sender)
-            if not self._is_user_allowed(bridge, sender_qualified):
-                logger.info(
-                    "silent digest: unauthorized sender %s on %s — skipping "
-                    "buffer (falls through to the gateway gate)", sender, bridge,
-                )
-            else:
-                st = self._adaptive_state(unified_name)
-                _mid_probe = str(data.get("id") or data.get("message_id") or "")
-                if _mid_probe and any(
-                        e.get("mid") == _mid_probe for e in (st.get("buffer") or [])):
-                    self._record_dispatched_id(bridge, _mid_probe)
-                    self._promote_dispatched_id(f"{bridge}~{_mid_probe}")
-                    self._unlink_inbox_file(filepath)
-                    terminal = self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=False,
-                        reason="already_buffered",
-                    )
-                    return source, routing_ctx, receipt_key, text, terminal
-                pre = _adaptive_snapshot(st)
-                act, detail = self._buffer_note(
-                    st, sender, text, self._buffer_profile_always(bridge),
-                    peer=unified_name, mid=_mid_probe,
-                )
-                bid = None
-                if act == "flush":
-                    # Journal BEFORE the persist (round-8 review): a crash
-                    # leaves either disk-old-buffer (save not happened) or
-                    # an empty state + journal entry — the restart replay
-                    # merges both without duplication. A failed write blocks
-                    # the commit (rollback + raise, round-9 review).
-                    bid = self._journal_flush(
-                        unified_name,
-                        [dict(e) for e in (pre.get("buffer") or [])],
-                        float(self._buffer_profile_always(bridge)["digest_window"]),
-                        bridge,
-                    )
-                    if bid is None:
-                        _adaptive_restore(st, pre)
-                        raise RuntimeError(
-                            "flush journal write failed — buffered batch "
-                            "stays in state for retry")
-                if not self._save_unified_threads():
-                    # Persist failed: acking a buffered message whose only
-                    # copy lives in RAM would consume the row — and falling
-                    # through would dispatch the RAW text, breaking the
-                    # silent read-only contract. Roll the state back to the
-                    # disk truth and RAISE: the poll loop un-sees the row
-                    # and retries once the disk heals (round-8 review).
-                    _adaptive_restore(st, pre)
-                    self._journal_pop(bid)
-                    logger.warning(
-                        "unified state persist failed — %r stays un-buffered "
-                        "(row saved for retry)", unified_name,
-                    )
-                    raise RuntimeError(
-                        f"unified state persist failed ({unified_name}) — "
-                        "row stays for retry")
-                if act == "buffer":
-                    # Crash-safety: the stable id must be recorded
-                    # BEFORE the row is unlinked. The save + unlink
-                    # pair below is not transactional — a crash
-                    # between the two would re-poll the same row
-                    # after restart and buffer it a second time.
-                    # Recording the id first turns that re-poll into
-                    # a duplicate drop instead of a double turn.
-                    _mid = str(data.get("id") or data.get("message_id") or "")
-                    self._record_dispatched_id(bridge, _mid)
-                    # the buffered copy is DURABLE once this save succeeded
-                    # — confirm immediately so a crash between the save and
-                    # the unlink reads as a duplicate, not a double-buffer
-                    if _mid:
-                        self._promote_dispatched_id(f"{bridge}~{_mid}")
-                    self._unlink_inbox_file(filepath)
-                    # Silence-guard: buffered, no turn yet.
-                    terminal = self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=False,
-                        reason="silent_buffered",
-                    )
-                    return source, routing_ctx, receipt_key, text, terminal
-                # Flush-on-entry: the bundle (including THIS message
-                # and the read-only marker) rides the current
-                # message's dispatch = ONE turn.
-                # Re-arm context: the PREVIOUS buffer content only — the
-                # current row's own retry re-delivers its text (no double
-                # counting, round-8 review); the journal carries it.
-                self._entry_flush_context = {
-                    "name": unified_name,
-                    "bid": bid,
-                    "entries": [dict(e) for e in (pre.get("buffer") or [])],
-                    "window": float(self._buffer_profile_always(bridge)["digest_window"]),
-                }
-                text = detail
+            # silent mode runs on the ONE generic buffer machine
+            # (trigger="always", marker marks each flushed bundle
+            # read-only). The gate handles the unauthorized case (never
+            # buffered — machine-wide rule, v2.0.1) by falling through to
+            # the normal path where the core gate decides.
+            text, terminal = self._pi_buffer_gate(
+                bridge, data, sender, text, unified_name, filepath,
+                self._buffer_profile_always(bridge),
+                label="silent digest",
+                buffered_reason=lambda detail: "silent_buffered",
+            )
+            if terminal:
+                return source, routing_ctx, receipt_key, text, terminal
             # Fall through to dispatch (the agent reads the digest but
             # is instructed not to reply).
         if mode == "protokoll":
@@ -908,39 +805,40 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
             # silently swallow messages.
             prot = self._unified_threads[unified_name].get("protokoll")
             if prot is not None:
-                _mid = str(data.get("id") or data.get("message_id") or "")
-                if _mid and any(
-                        m.get("mid") == _mid for m in prot.get("messages") or []):
+                mid = str(data.get("id") or data.get("message_id") or "")
+                qualified_mid = _qualified_mid(bridge, mid)
+                if qualified_mid and any(
+                        m.get("mid") == qualified_mid
+                        for m in prot.get("messages") or []):
                     # already collected (crash between save and unlink) —
                     # confirm + drop, never double-log
-                    self._record_dispatched_id(bridge, _mid)
-                    self._promote_dispatched_id(f"{bridge}~{_mid}")
+                    self._record_dispatched_id(bridge, mid)
+                    self._promote_dispatched_id(qualified_mid)
                     self._unlink_inbox_file(filepath)
                     terminal = self._write_delivery_receipt(
                         bridge, data, filepath, delivered=False,
                         reason="protokoll_collected",
                     )
                     return source, routing_ctx, receipt_key, text, terminal
-                pre_messages = list(prot.get("messages") or [])
-                prot["messages"].append({
+                pre_messages = _messages_snapshot(prot)
+                prot.setdefault("messages", []).append({
                     "ts": _now_iso(),
                     "sender": sender,
                     "sender_name": data.get("sender_name") or sender,
                     "text": text,
-                    "mid": _mid,
+                    "mid": qualified_mid,
                 })
                 if not self._save_unified_threads():
                     # failed persist rolls the in-RAM append back + raise
                     # so the poll loop un-sees the row for a retry — the
-                    # state stays clean for the retry (round-9 review)
-                    prot["messages"] = pre_messages
+                    # state stays clean for the retry
+                    _messages_restore(prot, pre_messages)
                     raise RuntimeError(
                         f"protokoll state persist failed ({unified_name}) — "
                         "row stays for retry")
-                self._record_dispatched_id(bridge, _mid)
+                self._record_dispatched_id(bridge, mid)
                 # the collected entry is durable — confirm immediately
-                if _mid:
-                    self._promote_dispatched_id(f"{bridge}~{_mid}")
+                self._promote_dispatched_id(qualified_mid)
                 self._unlink_inbox_file(filepath)
                 terminal = self._write_delivery_receipt(
                     bridge, data, filepath, delivered=False,
@@ -961,113 +859,130 @@ class BridgeAdapter(IngressMixin, BuffersMixin, UnifiedMixin, DeliveryMixin, Bas
         # separate turn.
         #
         # this runs on the ONE generic buffer machine
-        # (trigger="frequency"). Unauthorized traffic is never buffered
-        # (machine-wide rule, v2.0.1): it falls through to the normal
-        # path where the gateway gate decides.
+        # (trigger="frequency"). The gate handles the unauthorized case
+        # (never buffered — machine-wide rule, v2.0.1): it falls through to
+        # the normal path where the gateway gate decides.
         if mode == "participant":
-            sender_qualified = _qualified_user_id(bridge, sender)
-            if not self._is_user_allowed(bridge, sender_qualified):
-                logger.info(
-                    "adaptive digest: unauthorized sender %s on %s — skipping "
-                    "buffer (falls through to the gateway gate)", sender, bridge,
-                )
-            else:
-                st = self._adaptive_state(unified_name)
-                _mid_probe = str(data.get("id") or data.get("message_id") or "")
-                if _mid_probe and any(
-                        e.get("mid") == _mid_probe for e in (st.get("buffer") or [])):
-                    self._record_dispatched_id(bridge, _mid_probe)
-                    self._promote_dispatched_id(f"{bridge}~{_mid_probe}")
-                    self._unlink_inbox_file(filepath)
-                    terminal = self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=False,
-                        reason="already_buffered",
-                    )
-                    return source, routing_ctx, receipt_key, text, terminal
-                pre = _adaptive_snapshot(st)
-                act, detail = self._buffer_note(
-                    st, sender, text, self._buffer_profile_frequency(bridge),
-                    peer=unified_name, mid=_mid_probe,
-                )
-                bid = None
-                if act == "flush":
-                    # durable pending batch BEFORE the (emptying) persist:
-                    # crash windows resolve through the replay/merge rules.
-                    # A FAILED journal write blocks the commit (rollback +
-                    # raise) — saving the emptied state without its journal
-                    # would strand the batch on a crash (round-9 review).
-                    bid = self._journal_flush(
-                        unified_name,
-                        [dict(e) for e in (pre.get("buffer") or [])],
-                        float(self._buffer_profile_frequency(bridge)["digest_window"]),
-                        bridge,
-                    )
-                    if bid is None:
-                        _adaptive_restore(st, pre)
-                        raise RuntimeError(
-                            "flush journal write failed — buffered batch "
-                            "stays in state for retry")
-                saved_ok = self._save_unified_threads()
-                if not saved_ok:
-                    # Persist failed: acking here would consume the row
-                    # while only the in-memory copy exists. Roll the state
-                    # back to the disk truth and dispatch the row normally.
-                    # The disk state was never modified, so the journaled
-                    # batch is redundant evidence — drop it instead of
-                    # stranding it until the next restart.
-                    _adaptive_restore(st, pre)
-                    if bid:
-                        self._journal_pop(bid)
-                    logger.warning(
-                        "unified state persist failed — %r falls through "
-                        "to a normal dispatch instead of buffering",
-                        unified_name,
-                    )
-                    return source, routing_ctx, receipt_key, text, None
-                if act == "flush":
-                    # Flush-on-entry: the bundle (including THIS
-                    # message) rides the current dispatch = ONE turn.
-                    # Swap the message text for the bundle and let the
-                    # normal dispatch path build the event + routing ctx.
-                    # Failure re-arm: the flushed OLD buffer goes into the
-                    # funnel's recovery context AND the journal — the
-                    # current row's own retry re-delivers its text (no
-                    # double counting, round-8 review).
-                    self._entry_flush_context = {
-                        "name": unified_name,
-                        "bid": bid,
-                        "entries": [dict(e) for e in (pre.get("buffer") or [])],
-                        "window": float(self._buffer_profile_frequency(bridge)["digest_window"]),
-                    }
-                    text = detail
-                elif act == "buffer":
-                    # "flip": the message opened the window (threshold
-                    # met); "wait"/"cool": the window was already open
-                    # (deferred — cooldown or unelapsed window).
-                    reason = (
-                        "adaptive_frequency_buffered"
-                        if detail == "flip"
-                        else "adaptive_digest_buffered"
-                    )
-                    # Crash-safety: same pre-stamp as the silent path —
-                    # record the stable id BEFORE the unlink so a crash
-                    # between the save and the unlink turns the restart
-                    # re-poll into a duplicate drop, not a double buffer.
-                    _mid = str(data.get("id") or data.get("message_id") or "")
-                    self._record_dispatched_id(bridge, _mid)
-                    # the buffered state is durable (save checked above) —
-                    # confirm now so a crash before the unlink drops the
-                    # re-poll instead of double-buffering
-                    if _mid:
-                        self._promote_dispatched_id(f"{bridge}~{_mid}")
-                    self._unlink_inbox_file(filepath)
-                    terminal = self._write_delivery_receipt(
-                        bridge, data, filepath, delivered=False,
-                        reason=reason,
-                    )
-                    return source, routing_ctx, receipt_key, text, terminal
-                # act == "dispatch": fall through to the normal path.
+            text, terminal = self._pi_buffer_gate(
+                bridge, data, sender, text, unified_name, filepath,
+                self._buffer_profile_frequency(bridge),
+                label="adaptive digest",
+                # "flip": the message opened the window (threshold met);
+                # "wait"/"cool": the window was already open (deferred —
+                # cooldown or unelapsed window).
+                buffered_reason=lambda detail: (
+                    "adaptive_frequency_buffered"
+                    if detail == "flip"
+                    else "adaptive_digest_buffered"
+                ),
+            )
+            if terminal:
+                return source, routing_ctx, receipt_key, text, terminal
+            # act == "dispatch": fall through to the normal path.
         return source, routing_ctx, receipt_key, text, None
+
+    def _pi_buffer_gate(
+        self, bridge: str, data: dict, sender: str, text: str,
+        unified_name: str, filepath: Path, profile: dict,
+        label: str, buffered_reason: callable,
+    ) -> tuple:
+        """THE buffered gate shared by the silent and participant modes.
+
+        One ordered sequence instead of per-mode copies: authorization →
+        already-buffered probe (state-carried qualified mid) → buffer note →
+        journal (only on a flush) → checked state persist → consume the row.
+
+        Returns ``(text, terminal)``: ``terminal`` is the delivery receipt
+        when this gate consumed the row (buffered, or dropped as
+        already-buffered); ``None`` means the caller continues on the normal
+        dispatch path, with ``text`` carrying the bundle on a
+        flush-on-entry.
+
+        Every abort path rolls the in-RAM transition back to the disk truth
+        (``_adaptive_restore``) before it raises: the row stays for the
+        retry and the disk state is the authoritative copy. A journal batch
+        queued by the aborted transition is redundant evidence then and is
+        dropped instead of being stranded until the next restart.
+        """
+        sender_qualified = _qualified_user_id(bridge, sender)
+        if not self._is_user_allowed(bridge, sender_qualified):
+            logger.info(
+                "%s: unauthorized sender %s on %s — skipping buffer "
+                "(falls through to the gateway gate)", label, sender, bridge,
+            )
+            return text, None
+        st = self._adaptive_state(unified_name)
+        mid = str(data.get("id") or data.get("message_id") or "")
+        qualified_mid = _qualified_mid(bridge, mid)
+        if self._buffered_mid_evidence(st, qualified_mid):
+            # already buffered: the durable buffer entry IS the evidence,
+            # so the crash-window retry of the same row drops instead of
+            # buffering it a second time
+            self._record_dispatched_id(bridge, mid)
+            self._promote_dispatched_id(qualified_mid)
+            self._unlink_inbox_file(filepath)
+            return text, self._write_delivery_receipt(
+                bridge, data, filepath, delivered=False,
+                reason="already_buffered",
+            )
+        pre = _adaptive_snapshot(st)
+        act, detail = self._buffer_note(
+            st, sender, text, profile, peer=unified_name, mid=qualified_mid,
+        )
+        bid = None
+        if act == "flush":
+            # Journal BEFORE the (emptying) persist: a crash leaves either
+            # the disk-old buffer (save not happened) or an empty state plus
+            # a pending batch — the restart replay merges both without
+            # duplication. A failed journal write blocks the commit.
+            bid = self._journal_flush(
+                unified_name,
+                [dict(e) for e in (pre.get("buffer") or [])],
+                float(profile["digest_window"]),
+                bridge,
+            )
+            if bid is None:
+                _adaptive_restore(st, pre)
+                raise RuntimeError(
+                    "flush journal write failed — buffered batch "
+                    "stays in state for retry")
+        if not self._save_unified_threads():
+            # The disk state was never modified, so it stays authoritative
+            # with its entries: restore RAM to it, drop the now-redundant
+            # batch and raise so the poll loop un-sees the row and retries
+            # once the disk heals. Never ack a buffered message whose only
+            # copy lives in RAM, and never dispatch the raw text from a
+            # buffering mode (silent is a read-only contract).
+            _adaptive_restore(st, pre)
+            self._journal_pop(bid)
+            logger.warning(
+                "unified state persist failed — %r stays un-buffered "
+                "(row saved for retry)", unified_name)
+            raise RuntimeError(
+                f"unified state persist failed ({unified_name}) — "
+                "row stays for retry")
+        if act == "flush":
+            # Flush-on-entry: the bundle (including THIS message) rides the
+            # current dispatch = ONE turn, so the message text is swapped
+            # for the bundle. The re-arm context (and the journal batch)
+            # carries the PRE-note buffer only — the current row's own retry
+            # re-delivers its text, never twice through the bundle.
+            self._arm_entry_flush(
+                unified_name, bid, pre, profile["digest_window"])
+            return detail, None
+        if act == "dispatch":
+            return text, None
+        # act == "buffer": the buffered copy is DURABLE once this checked
+        # persist succeeded — record and confirm the id in front of the
+        # unlink, so a crash in between reads as a duplicate drop instead
+        # of a double buffer.
+        self._record_dispatched_id(bridge, mid)
+        self._promote_dispatched_id(qualified_mid)
+        self._unlink_inbox_file(filepath)
+        return text, self._write_delivery_receipt(
+            bridge, data, filepath, delivered=False,
+            reason=buffered_reason(detail),
+        )
 
     def _pi_direct_phase(
         self, bridge: str, data: dict, sender: str, chat_id: str,

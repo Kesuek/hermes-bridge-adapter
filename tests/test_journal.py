@@ -384,9 +384,11 @@ def test_timer_success_marks_then_removes_the_batch(tmp_path):
 # ── participant path: failed persist drops the redundant batch ────────
 
 
-def test_participant_persist_failure_drops_redundant_batch(tmp_path):
-    """The journaled batch is redundant evidence when the emptying persist
-    failed (disk state unchanged); it must not be stranded for a restart."""
+def test_participant_persist_failure_rolls_back_and_keeps_the_row(tmp_path):
+    """A failed emptying persist takes the UNIFIED abort (both buffering
+    modes): RAM rolls back to the disk truth, the journaled batch is
+    redundant evidence and is dropped, and the row stays for the retry — a
+    buffering mode never falls through to a raw dispatch."""
     a = _make_adapter(tmp_path)
     reg = a._bridge_dir / "registry"
     reg.mkdir()
@@ -397,11 +399,19 @@ def test_participant_persist_failure_drops_redundant_batch(tmp_path):
     a.handle_message = AsyncMock()
     data, row = _row(a, "m200")
     a._atomic_write_json = _WriteGate(["unified_threads"])
+    raised = False
     try:
         asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
     finally:
         a.__dict__.pop("_atomic_write_json", None)
-    a.handle_message.assert_awaited_once()    # falls through to raw dispatch
+    assert raised
+    assert row.exists()                        # retry owner: the next re-poll
+    a.handle_message.assert_not_awaited()      # never a raw-text dispatch
     assert not _jpath(tmp_path).exists()       # no stranded batch
     on_disk = json.loads((tmp_path / "bridge" / "unified_threads.json").read_text("utf-8"))
     assert "OLD" in [e.get("text") for e in on_disk["team"]["_adaptive"]["buffer"]]
+    # RAM == disk again: the half-applied transition is rolled back
+    ram = a._unified_threads["team"]["_adaptive"]
+    assert [e.get("text") for e in ram["buffer"]] == ["OLD"]

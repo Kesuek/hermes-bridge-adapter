@@ -1420,9 +1420,9 @@ def test_timer_dispatch_success_confirms_journal(tmp_path):
 
 
 def test_buffered_mid_in_state_prevents_double_buffer(tmp_path):
-    """The message id rides the buffer entry (one atomic state write): a
-    crash-window retry of the SAME row is recognized as already-buffered
-    (unlinked + confirmed), never buffered twice."""
+    """The bridge-qualified message id rides the buffer entry (one atomic
+    state write): a crash-window retry of the SAME row is recognized as
+    already-buffered (unlinked + confirmed), never buffered twice."""
     a = _make_adapter(tmp_path)
     reg = a._bridge_dir / "registry"; reg.mkdir()
     (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
@@ -1431,7 +1431,7 @@ def test_buffered_mid_in_state_prevents_double_buffer(tmp_path):
     st = a._adaptive_state("team")
     st["digest_until"] = 9e12  # far future — machine buffers, no flush
     st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": "new",
-                     "mid": "m120"}]
+                     "mid": "imsg~m120"}]
     a._save_unified_threads()
     data, row = _row(a, "m120")
     rec = asyncio.run(a._process_incoming("imsg", data, row))

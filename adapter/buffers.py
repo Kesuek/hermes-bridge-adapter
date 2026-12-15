@@ -15,6 +15,7 @@ from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from .config import BridgeConfig, _qualified_user_id
+from .state import _adaptive_restore, _adaptive_snapshot
 
 
 
@@ -65,6 +66,23 @@ class BuffersMixin:
             "cooldown_until": 0.0,
         })
         return st
+
+    def _buffered_mid_evidence(self, st: dict, qualified_mid: str) -> bool:
+        """Is this qualified message id carried by a LIVE buffer entry?
+
+        The already-buffered probe (G2) matches the state-carried
+        bridge-qualified id only: the buffer entry is the durable evidence
+        of a message that was buffered but not yet delivered. Ledger copies
+        (``dispatched: true``) are messages the agent already received as
+        single turns — they never make a retry look already-buffered (L5).
+        """
+        if not qualified_mid:
+            return False
+        return any(
+            entry.get("mid") == qualified_mid
+            and entry.get("dispatched") is not True
+            for entry in (st.get("buffer") or [])
+        )
 
     # ── Generic adaptive buffer machine ───────────────────────────────
     #
@@ -221,7 +239,9 @@ class BuffersMixin:
         st["last_inbound_ts"] = now
         entry = {"ts": now, "sender": sender, "text": text}
         if mid:
-            entry["mid"] = mid  # state-carried id (crash-window dedupe)
+            # bridge-qualified state-carried id (the crash-window dedupe
+            # probe compares the same qualified form)
+            entry["mid"] = mid
         buffer = st.setdefault("buffer", [])
         if st.get("state") != "digesting":
             open_window = False
@@ -417,24 +437,13 @@ class BuffersMixin:
             first_member = next(iter(thread.get("members", {}).values()), {}) or {}
             member_bridge = str(first_member.get("bridge") or "")
             p_always = self._buffer_profile_always(member_bridge)
-            # Snapshot the fields the flush mutates so every abort path can
-            # restore the exact pre-flush state (ledger copies included —
-            # render prunes them with the rest of the buffer).
-            before = (
-                list(st.get("buffer") or []),
-                st.get("state"),
-                st.get("digest_until"),
-                st.get("cooldown_until"),
-            )
+            # Snapshot the whole machine blob so every abort path restores
+            # the exact pre-flush state (ledger copies included — render
+            # prunes them with the rest of the buffer).
+            pre = _adaptive_snapshot(st)
             due = self._buffer_flush(st, p_always)
             if due is None:
                 continue
-
-            def _restore_pre_flush() -> None:
-                st["buffer"] = list(before[0])
-                st["state"] = before[1]
-                st["digest_until"] = before[2]
-                st["cooldown_until"] = before[3]
 
             # Journal BEFORE the (emptying) state persist: a crash after the
             # journal leaves disk-truth old buffer + pending batch — the
@@ -445,19 +454,19 @@ class BuffersMixin:
             if due[0]:
                 bid = self._journal_flush(name, due[1], p_always["digest_window"], member_bridge)
                 if bid is None:
-                    _restore_pre_flush()
+                    _adaptive_restore(st, pre)
                     continue
             if not self._save_unified_threads():
                 # The emptying persist failed: the disk state was never
                 # modified and remains the authoritative copy with the
                 # entries. Restore RAM to it, drop the now-redundant batch
                 # and retry on a later tick.
+                _adaptive_restore(st, pre)
                 if bid:
-                    _restore_pre_flush()
                     self._journal_pop(bid)
-                    logger.warning(
-                        "silent digest persist failed for %r — pass skipped, "
-                        "buffer kept on disk", name)
+                logger.warning(
+                    "silent digest persist failed for %r — pass skipped, "
+                    "buffer kept on disk", name)
                 continue
             if not due[0]:
                 continue

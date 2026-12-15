@@ -399,6 +399,18 @@ def _qualified_user_id(bridge: str, user_id: str) -> str:
     return f"{bridge}~{uid}"
 
 
+def _qualified_mid(bridge: str, mid: str) -> str:
+    """Return the bridge-qualified message id (``<bridge>~<mid>``).
+
+    Same identity convention as :func:`_qualified_user_id`: a wrapper-local
+    id is only unique per bridge, so the buffer state, the protocol
+    collection, the flush journal and the dedupe ledger all store and
+    compare the qualified form. Idempotent — an already-qualified id and an
+    empty id pass through unchanged.
+    """
+    return _qualified_user_id(bridge, mid)
+
+
 class BridgeConfig:
     """Per-bridge configuration, with fallback to global defaults.
 

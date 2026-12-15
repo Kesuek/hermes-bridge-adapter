@@ -317,6 +317,23 @@ class IngressMixin:
             self._release_dispatched_id(key)
         self._active_pending_ids.clear()
 
+    def _arm_entry_flush(self, name: str, bid, pre: dict, window: float) -> None:
+        """Stage the flush-on-entry re-arm context (PRE-note buffer only).
+
+        The current row rides the bundle text and its own row-based ledger
+        record, so it is never part of the re-arm content — its retry
+        re-delivers its own text exactly once (no double counting). The
+        entries are the same ones the journal batch carries; the funnel
+        pops that batch once the re-arm persist succeeded, and the journal
+        covers it across a crash until then.
+        """
+        self._entry_flush_context = {
+            "name": name,
+            "bid": bid,
+            "entries": [dict(e) for e in (pre.get("buffer") or [])],
+            "window": float(window),
+        }
+
     def _rearm_entry_flush(self) -> None:
         """At-least-once for the flush-on-entry path: a consumed bundle that
         never reached the agent re-arms its ORIGINAL buffer content as an
