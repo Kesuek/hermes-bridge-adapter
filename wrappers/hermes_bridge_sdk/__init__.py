@@ -1,6 +1,6 @@
 """hermes_bridge_sdk — shared infrastructure for Bridge Adapter wrappers.
 
-Extracted from imsg-wrapper / talk-wrapper (T-090). Wrappers provide only
+Extracted from imsg-wrapper / talk-wrapper. Wrappers provide only
 platform-specific logic (build_inbox_msg, is_own, send, transport); the SDK
 owns the bridge file contract: registry manifest, status heartbeat, last_seen
 dedup state, inbox writer (atomic 0600), outbox loop (separator strip,
@@ -13,7 +13,7 @@ Contract (unchanged from the wrappers — adapter.py sees no difference):
     <bridge_dir>/status/<name>/status.json
     <bridge_dir>/state/<name>/last_seen.json
 
-Bridge-target separator is ``~`` (T-056); the SDK strips a leading
+Bridge-target separator is ``~``; the SDK strips a leading
 ``<bridge>~`` / legacy ``<bridge>:`` prefix so wrappers stay agnostic.
 """
 

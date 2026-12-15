@@ -1,11 +1,11 @@
-"""Hygiene & cleanup tests (T-071/072/078/079/080).
+"""Hygiene & cleanup tests (0600 writes, TTL prune, unique temp names).
 
 Covers:
-- T-071: wrapper state/status/manifest/inbox files are written with 0600 perms
-- T-078: reply_map prunes entries older than the TTL on save
-- T-079: _atomic_write_json uses a unique (uuid) temp name per write
-- T-080: cooldown_until is enforced (blocks a flush during cooldown)
-- T-072: adversarial file tests (symlink in inbox, manifest path traversal)
+- wrapper state/status/manifest/inbox files are written with 0600 perms
+- reply_map prunes entries older than the TTL on save
+- _atomic_write_json uses a unique (uuid) temp name per write
+- cooldown_until is enforced (blocks a flush during cooldown)
+- adversarial file tests (symlink in inbox, manifest path traversal)
 
 These tests run against the ``adapter`` module directly (mirroring
 test_unified.py / test_registry.py) and the wrapper scripts via
@@ -79,7 +79,7 @@ def _load_wrapper_module(path: Path, name: str):
     return mod
 
 
-# ── T-071: wrapper state files are 0600 ──────────────────────────────
+# ── wrapper state files are 0600 ─────────────────────────────────────
 
 
 def _load_imsg_wrapper(tmp_path, monkeypatch):
@@ -102,7 +102,7 @@ def _load_talk_wrapper(tmp_path, monkeypatch):
 
 
 def test_imsg_wrapper_status_file_is_0600(tmp_path, monkeypatch):
-    """T-071: imsg wrapper status heartbeat must produce a 0600 status.json."""
+    """imsg wrapper status heartbeat must produce a 0600 status.json."""
     w = _load_imsg_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -112,7 +112,7 @@ def test_imsg_wrapper_status_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_imsg_wrapper_state_file_is_0600(tmp_path, monkeypatch):
-    """T-071: imsg-wrapper.save_last_seen must produce a 0600 last_seen.json."""
+    """imsg-wrapper.save_last_seen must produce a 0600 last_seen.json."""
     w = _load_imsg_wrapper(tmp_path, monkeypatch)
     w.save_last_seen({"chat1": 100}, w.STATE_FILE)
     mode = w.STATE_FILE.stat().st_mode & 0o777
@@ -120,7 +120,7 @@ def test_imsg_wrapper_state_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_imsg_wrapper_manifest_file_is_0600(tmp_path, monkeypatch):
-    """T-071: BridgeRunner.register must produce a 0600 manifest."""
+    """BridgeRunner.register must produce a 0600 manifest."""
     w = _load_imsg_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -134,7 +134,7 @@ def test_imsg_wrapper_manifest_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_imsg_wrapper_inbox_file_is_0600(tmp_path, monkeypatch):
-    """T-071: write_inbox_private must produce a 0600 inbox file."""
+    """write_inbox_private must produce a 0600 inbox file."""
     _load_imsg_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -147,7 +147,7 @@ def test_imsg_wrapper_inbox_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_talk_wrapper_status_file_is_0600(tmp_path, monkeypatch):
-    """T-071: talk wrapper status heartbeat must produce a 0600 status.json."""
+    """talk wrapper status heartbeat must produce a 0600 status.json."""
     _load_talk_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -157,7 +157,7 @@ def test_talk_wrapper_status_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_talk_wrapper_state_file_is_0600(tmp_path, monkeypatch):
-    """T-071: save_last_seen must produce a 0600 last_seen.json."""
+    """save_last_seen must produce a 0600 last_seen.json."""
     _load_talk_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -167,7 +167,7 @@ def test_talk_wrapper_state_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_talk_wrapper_manifest_file_is_0600(tmp_path, monkeypatch):
-    """T-071: write_manifest must produce a 0600 manifest."""
+    """write_manifest must produce a 0600 manifest."""
     _load_talk_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -181,7 +181,7 @@ def test_talk_wrapper_manifest_file_is_0600(tmp_path, monkeypatch):
 
 
 def test_talk_wrapper_inbox_file_is_0600(tmp_path, monkeypatch):
-    """T-071: write_inbox_private must produce a 0600 inbox file."""
+    """write_inbox_private must produce a 0600 inbox file."""
     _load_talk_wrapper(tmp_path, monkeypatch)
     import hermes_bridge_sdk.files as sdk_files
     monkeypatch.setattr(sdk_files, "bridge_dir", lambda: tmp_path / "bridge")
@@ -192,11 +192,11 @@ def test_talk_wrapper_inbox_file_is_0600(tmp_path, monkeypatch):
     assert mode == 0o600, f"inbox file must be 0600, got {oct(mode)}"
 
 
-# ── T-078: reply_map cap + prune ─────────────────────────────────────
+# ── reply_map cap + prune ────────────────────────────────────────────
 
 
 def test_reply_map_prunes_old_entries(tmp_path):
-    """T-078: _save_reply_map must drop entries older than REPLY_MAP_TTL."""
+    """_save_reply_map must drop entries older than REPLY_MAP_TTL."""
     a = _make_adapter(tmp_path)
     a._reply_map = {
         "old1": {"bridge": "imsg", "local_msg_id": "m1",
@@ -210,7 +210,7 @@ def test_reply_map_prunes_old_entries(tmp_path):
 
 
 def test_reply_map_entry_has_ts_when_registered(tmp_path):
-    """T-078: registering an inbound adds a ts field for the prune logic."""
+    """Registering an inbound adds a ts field for the prune logic."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_reply_map()
@@ -218,7 +218,7 @@ def test_reply_map_entry_has_ts_when_registered(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "Hallo", "id": "msg_abc",
+            "sender": "alex", "text": "Hallo", "id": "msg_abc",
             "chat": {"id": "u1", "type": "direct"},
         }, tmp_path / "x.json")
 
@@ -228,7 +228,7 @@ def test_reply_map_entry_has_ts_when_registered(tmp_path):
 
 
 def test_reply_map_cap_drops_oldest(tmp_path):
-    """T-078: a reply_map beyond REPLY_MAP_CAP drops the oldest entries."""
+    """A reply_map beyond REPLY_MAP_CAP drops the oldest entries."""
     a = _make_adapter(tmp_path)
     cap = getattr(a, "REPLY_MAP_CAP", 5000)
     base = time.time() - 2 * cap  # ensure distinct, ordered ts
@@ -242,11 +242,11 @@ def test_reply_map_cap_drops_oldest(tmp_path):
         f"reply_map must be capped at {cap}, got {len(a._reply_map)}"
 
 
-# ── T-079: _atomic_write_json unique temp name ───────────────────────
+# ── _atomic_write_json unique temp name ──────────────────────────────
 
 
 def test_atomic_write_uses_unique_tmp_name(tmp_path):
-    """T-079: two atomic writes must not collide on a shared .tmp path."""
+    """Two atomic writes must not collide on a shared ``.tmp`` path."""
     a = _make_adapter(tmp_path)
     p = tmp_path / "data.json"
     a._atomic_write_json(p, {"a": 1})
@@ -258,7 +258,7 @@ def test_atomic_write_uses_unique_tmp_name(tmp_path):
 
 
 def test_atomic_write_tmp_name_contains_uuid_component(tmp_path, monkeypatch):
-    """T-079: the temp name must include a uuid component (not a fixed
+    """The temp name must include a uuid component (not a fixed
     suffix), so two concurrent bridges can't collide on the same path."""
     a = _make_adapter(tmp_path)
     captured = []
@@ -284,11 +284,11 @@ def test_atomic_write_tmp_name_contains_uuid_component(tmp_path, monkeypatch):
     assert m, f"temp name must contain a uuid hex: {tmp_name!r}"
 
 
-# ── T-080: cooldown_until blocks flush ───────────────────────────────
+# ── cooldown_until blocks flush ──────────────────────────────────────
 
 
 def test_adaptive_cooldown_blocks_immediate_flush(tmp_path):
-    """T-080: a digest flush must be blocked while cooldown_until is in
+    """A digest flush must be blocked while cooldown_until is in
     the future.
 
     Pre-fix the adapter set ``cooldown_until`` after a flush but never
@@ -299,14 +299,14 @@ def test_adaptive_cooldown_blocks_immediate_flush(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     # Force the thread into digesting with the digest window elapsed
     # (flush is due) BUT a cooldown still active.
     st = a._adaptive_state("projekt")
     st["state"] = "digesting"
-    st["buffer"] = [{"ts": time.time() - 5, "sender": "ronny", "text": "msg 0"}]
+    st["buffer"] = [{"ts": time.time() - 5, "sender": "alex", "text": "msg 0"}]
     st["digest_until"] = time.time() - 1  # flush is due
     st["cooldown_until"] = time.time() + 100  # but in cooldown
     a._save_unified_threads()
@@ -317,7 +317,7 @@ def test_adaptive_cooldown_blocks_immediate_flush(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "msg 1",
+            "sender": "alex", "text": "msg 1",
             "chat": {"id": "u1", "type": "direct"},
         }, inbox_file)
 
@@ -332,17 +332,17 @@ def test_adaptive_cooldown_blocks_immediate_flush(tmp_path):
 
 
 def test_adaptive_flushes_after_cooldown_elapsed(tmp_path):
-    """T-080 regression: once the cooldown has elapsed, a due flush dispatches
+    """Regression: once the cooldown has elapsed, a due flush dispatches
     normally — the cooldown must only block while active, not permanently."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, "projekt")
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
     st = a._adaptive_state("projekt")
     st["state"] = "digesting"
-    st["buffer"] = [{"ts": time.time() - 5, "sender": "ronny", "text": "msg 0"}]
+    st["buffer"] = [{"ts": time.time() - 5, "sender": "alex", "text": "msg 0"}]
     st["digest_until"] = time.time() - 1  # flush is due
     st["cooldown_until"] = time.time() - 1  # cooldown elapsed
     a._save_unified_threads()
@@ -353,7 +353,7 @@ def test_adaptive_flushes_after_cooldown_elapsed(tmp_path):
 
     async def run():
         await a._process_incoming("imsg", {
-            "sender": "ronny", "text": "msg 1",
+            "sender": "alex", "text": "msg 1",
             "chat": {"id": "u1", "type": "direct"},
         }, inbox_file)
 
@@ -363,11 +363,11 @@ def test_adaptive_flushes_after_cooldown_elapsed(tmp_path):
     assert "[System:" in event.text
 
 
-# ── T-072: adversarial file tests ────────────────────────────────────
+# ── adversarial file tests ───────────────────────────────────────────
 
 
 def test_symlink_in_inbox_rejected(tmp_path):
-    """T-072a: a symlink in the inbox must not be read through — the adapter
+    """A symlink in the inbox must not be read through — the adapter
     must reject (not process) a symlinked inbox file."""
     a = _make_adapter(tmp_path)
     reg = a._bridge_dir / "registry"
@@ -395,7 +395,7 @@ def test_symlink_in_inbox_rejected(tmp_path):
 
 
 def test_symlink_race_after_check_is_not_followed(tmp_path, monkeypatch):
-    """S-F4: the T-072 is_symlink() check races the read (TOCTOU). A wrapper
+    """S-F4: the is_symlink() check races the read (TOCTOU). A wrapper
     with inbox write access can swap a symlink into the path between the
     check and the open; the O_NOFOLLOW inbox open must refuse the swap-in
     instead of following the link. ``is_symlink`` is patched to False to
@@ -425,14 +425,14 @@ def test_symlink_race_after_check_is_not_followed(tmp_path, monkeypatch):
 
     asyncio.run(a._poll_all())
     a.handle_message.assert_not_awaited()
-    # Rejected + marked seen (same semantics as the T-072 reject): no
+    # Rejected + marked seen (same semantics as the symlink reject): no
     # infinite retry, and the link is not followed or unlinked.
     assert str(f.absolute()) in a._seen_files
     assert target.exists(), "target of the symlink must not be deleted"
 
 
 def test_manifest_path_traversal_rejected(tmp_path):
-    """T-072b: a manifest with a ``service`` field that contains path
+    """A manifest with a ``service`` field that contains path
     traversal must be rejected at registry reconcile — the evil bridge must
     not be registered."""
     a = _make_adapter(tmp_path)
@@ -447,11 +447,11 @@ def test_manifest_path_traversal_rejected(tmp_path):
         "manifest with traversal in service must be rejected"
 
 
-# ── T-089: seen-file discard + claim expiry sweep ────────────────────
+# ── seen-file discard + claim expiry sweep ───────────────────────────
 
 
 def test_seen_files_discarded_on_unlink(tmp_path):
-    """T-089a: a processed inbox file must be removed from _seen_files.
+    """A processed inbox file must be removed from _seen_files.
 
     Previously the adapter only ever added to _seen_files, so entries
     accumulated for the whole process lifetime even though the corresponding
@@ -483,7 +483,7 @@ def test_seen_files_discarded_on_unlink(tmp_path):
 
 
 def test_run_cleanup_purges_expired_claims(tmp_path):
-    """T-089b: _run_cleanup proactively deletes expired pending claims from
+    """_run_cleanup proactively deletes expired pending claims from
     the in-memory dict AND the persisted pending_claims.json, instead of
     leaving them to linger until the next confirm attempt touches them.
     """
@@ -495,8 +495,8 @@ def test_run_cleanup_purges_expired_claims(tmp_path):
     expired_id = "deadbeef"
     a._pending_claims[expired_id] = {
         "code": "123456",
-        "source": "imsg:ronny",
-        "target": "talk~ronny",
+        "source": "imsg:alex",
+        "target": "talk~alex",
         "expires": time.time() - 10,  # already expired
         "attempts": 0,
     }
@@ -512,7 +512,7 @@ def test_run_cleanup_purges_expired_claims(tmp_path):
 
 
 def test_run_cleanup_runs_via_to_thread(tmp_path, monkeypatch):
-    """T-088: the blocking media/outbox sweep must run through
+    """The blocking media/outbox sweep must run through
     asyncio.to_thread(self._run_cleanup_sync), not inline in the event loop.
     """
     a = _make_adapter(tmp_path)

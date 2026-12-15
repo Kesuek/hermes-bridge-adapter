@@ -63,7 +63,7 @@ def _register_platform():
     # Leave registry as found; Hermes manages it at runtime.
 
 
-# ── Task 1: Manifest loader ─────────────────────────────────────────
+# ── Manifest loader ─────────────────────────────────────────────────
 
 
 def test_load_manifest_valid():
@@ -154,12 +154,12 @@ def test_read_manifest_empty_file(tmp_path):
         read_manifest(p)
 
 
-# ── Task 1/3: accepts_target ─────────────────────────────────────────
+# ── accepts_target ──────────────────────────────────────────────────
 
 
 def test_accepts_target_no_constraint_accepts_anything():
     m = BridgeManifest(name="x")  # no target_format
-    assert m.accepts_target("ronny@example.com")
+    assert m.accepts_target("alex@example.com")
     assert m.accepts_target("alice")
     assert m.accepts_target("+15551234567")
 
@@ -171,7 +171,7 @@ def test_accepts_target_empty_rejected():
 
 def test_accepts_target_email_ok():
     m = BridgeManifest(name="imsg", target_format=["email"])
-    assert m.accepts_target("ronny@example.com")
+    assert m.accepts_target("alex@example.com")
 
 
 def test_accepts_target_email_wrong():
@@ -196,12 +196,12 @@ def test_accepts_target_chat_id_ok():
 
 def test_accepts_target_multiple_formats():
     m = BridgeManifest(name="imsg", target_format=["email", "phone", "chat_id"])
-    assert m.accepts_target("ronny@example.com")
+    assert m.accepts_target("alex@example.com")
     assert m.accepts_target("+15551234567")
     assert m.accepts_target("alice")  # chat_id accepts anything non-empty
 
 
-# ── Task 2: scan_registry ─────────────────────────────────────────────
+# ── scan_registry ────────────────────────────────────────────────────
 
 
 def test_scan_registry_finds_new_bridge(tmp_path):
@@ -269,7 +269,7 @@ def test_scan_registry_skips_traversal_name_manifest(tmp_path):
     assert set(found) == {"good"}
 
 
-# ── Task 2/4: reconcile_registry via BridgeAdapter ────────────────────
+# ── reconcile_registry via BridgeAdapter ─────────────────────────────
 
 
 def _make_adapter(tmp_path: Path) -> BridgeAdapter:
@@ -366,8 +366,13 @@ def test_reconcile_traversal_name_stays_unregistered(tmp_path):
 
 
 def test_poll_all_picks_up_newly_registered_bridge(tmp_path):
-    """Task 4: a bridge added to the registry is polled on the next cycle."""
+    """A bridge added to the registry is polled on the next cycle."""
     a = _make_adapter(tmp_path)
+    # The row is consumed only after a POSITIVE handoff (§9.2), so the
+    # gateway under test installs a handler: without one the gateway
+    # declines the event and the row is deliberately kept (see the
+    # no-handler tests).
+    a.handle_message = AsyncMock()
     reg = a._bridge_dir / "registry"
     reg.mkdir()
     (reg / "a.yaml").write_text("name: a\n", encoding="utf-8")
@@ -432,15 +437,13 @@ def test_poll_all_transient_error_survives_and_reprocesses(tmp_path):
     assert healthy.await_count == 1
 
 
-def test_poll_all_retry_with_wrapper_id_drops_duplicate(tmp_path):
-    """Pin: the pre-stamped wrapper-id tradeoff is untouched.
-
-    A message WITH a stable id gets pre-stamped before dispatch; a retry
-    after a transient failure therefore lands in the dedupe gate
-    (``duplicate_id`` receipt + unlink) instead of a second agent turn.
-    That is the documented at-least-once/loss tradeoff — the guard only
-    heals the seen-tombstone, it does not weaken the pre-stamp.
-    """
+def test_poll_all_retry_with_wrapper_id_redispatches(tmp_path):
+    """Pin (revised, round-10): the wrapper-id pre-stamp is TWO-PHASE like
+    the dedupe-key ledger — a FAILED turn releases the pending id so the
+    retry reaches the handler (no-loss, at-least-once); a COMPLETED turn
+    confirms the id so wrapper retries and crash re-polls still drop as
+    duplicate. The old once-only loss tradeoff was accepted 2026-12-12 and
+    deliberately revoked when the review proved the loss window."""
     a = _make_adapter(tmp_path)
     reg = a._bridge_dir / "registry"
     reg.mkdir()
@@ -449,26 +452,78 @@ def test_poll_all_retry_with_wrapper_id_drops_duplicate(tmp_path):
 
     inbox = a._bridge_dir / "inbox" / "imsg"
     inbox.mkdir(parents=True, exist_ok=True)
-    (inbox / "msg.json").write_text(
-        '{"id":"m1","sender":"u1","text":"hi","chat":{"id":"c1","type":"direct"}}',
-        encoding="utf-8",
-    )
+    payload = ('{"id":"w1","sender":"u1","text":"hi",'
+               '"chat":{"id":"c1","type":"direct"}}')
+    (inbox / "msg.json").write_text(payload, encoding="utf-8")
 
-    a.handle_message = AsyncMock(side_effect=RuntimeError("transient"))
-    asyncio.run(a._poll_all())
-    # file retained for retry (the fix), but the id is pre-stamped:
-    assert (inbox / "msg.json").exists()
-    assert a.handle_message.await_count == 1
+    class _Transient(Exception):
+        pass
 
-    # Retry: dedupe gate drops it — no second handle_message, no file.
-    a.handle_message = AsyncMock()
+    failing = AsyncMock(side_effect=_Transient("backend hiccup"))
+    a.handle_message = failing
+    asyncio.run(a._poll_all())            # turn fails
+    assert failing.await_count == 1
+    assert (inbox / "msg.json").exists()  # file survives for the retry
+
+    healthy = AsyncMock()
+    a.handle_message = healthy
     asyncio.run(a._poll_all())
+    assert healthy.await_count == 1       # the retry REACHED the handler
     assert not (inbox / "msg.json").exists()
-    assert a.handle_message.await_count == 0  # dedupe drops BEFORE dispatch
+
+    # completed turn → id confirmed: a re-poll with the SAME id drops
+    (inbox / "replay.json").write_text(payload, encoding="utf-8")
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1
+    assert not (inbox / "replay.json").exists()
 
 
-# ── Task 3: BridgeConfig from manifest + _validate_target ────────────
+def test_entry_flush_failure_re_arms_buffered_entries(tmp_path):
+    """Flush-on-entry rides the current dispatch; when the turn THROWS the
+    flushed (already rendered, persisted empty) entries must re-arm as a
+    digesting window — old material retries instead of vanishing."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    a.handle_message = AsyncMock()
+    a._is_user_allowed = lambda bridge, uid: True
+    a._unified_threads["team"] = {
+        "name": "team", "created_at": "2026-12-14T00:00:00+01:00",
+        "created_by": "u1", "aliases": [], "mode": "participant",
+        "members": {"imsg:tc": {"handle": "u1", "addresses": []}},
+    }
+    st = a._adaptive_state("team")
+    st["state"] = "digesting"
+    st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": "OLD"}]
+    st["digest_until"] = 0.0
+    st["cooldown_until"] = 0.0
+    a._save_unified_threads()
 
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    data = {"id": "m77", "sender": "u1", "text": "new",
+            "chat": {"id": "tc", "type": "direct", "name": "team"}}
+    row = inbox / "m77.json"
+    row.write_text(json.dumps(data), encoding="utf-8")
+
+    called = {"texts": []}
+    class _Raiser:
+        async def __call__(self, event):
+            called["texts"].append(getattr(event, "text", ""))
+            raise RuntimeError("gateway hiccup")
+    a.handle_message = _Raiser()
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        pass
+    # the OLD entry is re-armed on disk, not lost
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert back["buffer"], "re-armed buffer must be non-empty"
+    assert any(e.get("text") == "OLD" for e in back["buffer"])
+    assert back["state"] == "digesting"
 
 def test_bridge_config_from_manifest():
     m = BridgeManifest(
@@ -496,7 +551,7 @@ def test_validate_target_with_manifest(tmp_path):
         "name: imsg\ntarget_format: [email]\n", encoding="utf-8"
     )
     a._reconcile_registry_sync()
-    assert a._validate_target("imsg", "ronny@example.com") is True
+    assert a._validate_target("imsg", "alex@example.com") is True
     assert a._validate_target("imsg", "alice") is False
 
 
@@ -515,7 +570,7 @@ def test_validate_target_no_manifest_is_permissive(tmp_path):
     assert a._validate_target("imsg", "anything") is True
 
 
-# ── Task 4: connect() boots from registry, no inbox scan ─────────────
+# ── connect() boots from registry, no inbox scan ─────────────────────
 
 
 def test_connect_with_registry(tmp_path):
@@ -952,3 +1007,486 @@ def test_reconcile_survives_bridge_without_cached_manifest(tmp_path):
     a._bridges.append("imsg")  # externally seeded, manifest cache empty
     a._reconcile_registry_sync()
     assert a._manifests["imsg"].service == "imessage"
+
+
+def test_poll_all_retry_with_dedupe_key_redispatches_after_failure(tmp_path):
+    """A dedupe_key-carrying message whose turn threw is retried on the
+    next poll instead of being dropped as ``dedupe_key_seen`` (two-phase
+    ledger: the pre-stamp only persists as pending, the confirm happens
+    when the pipeline completed without exception). Within a run the
+    once-only semantics still hold — a completed message's key promotes
+    to confirmed and later copies suppress."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    payload = ('{"sender":"u1","text":"hi",'
+               '"chat":{"id":"c1","type":"direct"},'
+               '"metadata":{"dedupe_key":"bdk1-test"}}')
+    (inbox / "msg.json").write_text(payload, encoding="utf-8")
+
+    class _Transient(Exception):
+        pass
+
+    failing = AsyncMock(side_effect=_Transient("backend hiccup"))
+    a.handle_message = failing
+    asyncio.run(a._poll_all())            # must NOT raise
+    assert failing.await_count == 1
+    assert (inbox / "msg.json").exists()  # file stays for retry
+
+    healthy = AsyncMock()
+    a.handle_message = healthy
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1       # the retry REACHED the turn (two-phase)
+    assert not (inbox / "msg.json").exists()
+
+    # once-only within/after success: a later copy with the same key is
+    # suppressed by the now-confirmed key
+    (inbox / "dup.json").write_text(payload, encoding="utf-8")
+    asyncio.run(a._poll_all())
+    assert healthy.await_count == 1
+    assert not (inbox / "dup.json").exists()
+    receipt_lines = (a._bridge_dir / "delivery_receipts" / "imsg.jsonl").read_text("utf-8").splitlines()
+    drops = [json.loads(l) for l in receipt_lines
+             if json.loads(l).get("file") == "dup.json"]
+    assert drops and drops[0]["drop_reason"] == "dedupe_key_seen"
+
+
+
+
+
+
+# ── round 11: flush journal, silent re-arm, promote-on-buffered ─────────
+
+
+def _seed_thread(a, mode="participant", old_text="OLD"):
+    a.handle_message = AsyncMock()
+    a._is_user_allowed = lambda bridge, uid: True
+    a._unified_threads["team"] = {
+        "name": "team", "created_at": "x", "created_by": "u1", "aliases": [],
+        "mode": mode,
+        "members": {"imsg:tc": {"handle": "u1", "addresses": []}},
+    }
+    st = a._adaptive_state("team")
+    st["state"] = "digesting"
+    if mode == "silent":
+        st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": "OLD"}]
+    else:
+        st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": old_text}]
+    st["digest_until"] = 0.0
+    st["cooldown_until"] = 0.0
+    a._save_unified_threads()
+    return st
+
+
+def _row(a, mid):
+    inbox = a._bridge_dir / "inbox" / "imsg"
+    inbox.mkdir(parents=True, exist_ok=True)
+    data = {"id": mid, "sender": "u1", "text": "new",
+            "chat": {"id": "tc", "type": "direct", "name": "team"}}
+    row = inbox / f"{mid}.json"
+    row.write_text(json.dumps(data), encoding="utf-8")
+    return data, row
+
+
+class _Raiser:
+    def __init__(self, exc):
+        self.exc = exc
+
+    async def __call__(self, event):
+        raise self.exc
+
+
+def test_silent_flush_failure_re_arms_buffered_entries(tmp_path):
+    """Silent flush-on-entry rides the current dispatch: a failed turn must
+    re-arm the flushed (already consumed) entries like the timer path."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="silent")
+    data, row = _row(a, "m99")
+    a.handle_message = _Raiser(RuntimeError("gateway hiccup"))
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        pass
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert back["buffer"] and any(e.get("text") == "OLD" for e in back["buffer"])
+    assert back["state"] == "digesting"
+
+
+def test_flush_journal_restores_after_process_death(tmp_path):
+    """A hard crash during the dispatch (no exception handler runs) leaves
+    the durable flush journal behind — a restarted adapter replays it into
+    the state instead of losing the confirmed entries. The CURRENT row is
+    NOT journaled (its own retry re-delivers it)."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="participant")
+    data, row = _row(a, "m100")
+    a.handle_message = _Raiser(KeyboardInterrupt)   # hard process death proxy
+    killer_caught = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except KeyboardInterrupt:
+        killer_caught = True
+    assert killer_caught
+    jpath = a._bridge_dir / "unified_flush_journal.json"
+    assert jpath.exists()                           # durable pending batch
+    # fresh adapter = restart; the journal replays into the state
+    from gateway.config import PlatformConfig
+    from adapter import BridgeAdapter
+    cfg2 = PlatformConfig(enabled=True, extra={"bridge_dir": str(tmp_path / "bridge")})
+    b = BridgeAdapter(cfg2)
+    b._load_unified_threads()   # the adapter loads on connect() in production
+    fresh = b._unified_threads["team"]["_adaptive"]
+    assert any(e.get("text") == "OLD" for e in fresh.get("buffer") or [])
+    assert fresh["state"] == "digesting"
+    assert not jpath.exists()                       # replay cleared it
+
+
+def test_terminal_drop_after_flush_re_arms(tmp_path):
+    """A deterministic gate that drops the ASSEMBLED bundle after the flush
+    already consumed the buffer must re-arm the entries instead of losing
+    them (receipt delivered_to_agent=False)."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="participant")
+    data, row = _row(a, "m101")
+    def _fake_gate(bridge, data_, filepath, text, chat_type):
+        return {"delivered_to_agent": False, "drop_reason": "group_no_mention"}
+    a._pi_group_mention_gate = _fake_gate
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec.get("drop_reason") == "group_no_mention"
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert back["buffer"] and any(e.get("text") == "OLD" for e in back["buffer"])
+    assert not (a._bridge_dir / "unified_flush_journal.json").exists()
+
+
+def test_silent_timer_cancellation_re_arms(tmp_path):
+    """Cancellation during the silent timer dispatch keeps the batch:
+    re-arm + persist BEFORE re-raising."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="silent")
+    async def _cancel(name, bundle_text):
+        raise asyncio.CancelledError()
+    a._dispatch_silent_digest = _cancel
+    try:
+        asyncio.run(a._flush_due_silent_digests())
+    except asyncio.CancelledError:
+        pass
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert back["buffer"] and any(e.get("text") == "OLD" for e in back["buffer"])
+    assert back["state"] == "digesting"
+
+
+def test_silent_persist_failure_keeps_row_for_retry(tmp_path):
+    """A failed persist must NOT dispatch the raw message either (silent
+    semantics: the agent reads along, never replies) — raise so the poll
+    loop un-sees and retries the row once the disk heals."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="silent")
+    a._atomic_write_json = lambda *a, **k: False
+    data, row = _row(a, "m102")
+    raised = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
+    assert raised and row.exists()
+
+
+def test_buffered_id_promotes_before_unlink(tmp_path):
+    """A durably buffered row confirms its id IMMEDIATELY — a crash between
+    the state save and the unlink makes the re-poll a duplicate drop, not
+    a second buffered copy."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="silent")
+    import time as _t
+    st = a._adaptive_state("team")
+    st["digest_until"] = _t.time() + 30.0   # NOT due → machine buffers
+    a._save_unified_threads()
+    data, row = _row(a, "m103")
+    real_unlink = a._unlink_inbox_file
+    a._unlink_inbox_file = lambda *_a, **_k: (_ for _ in ()).throw(OSError("boom"))
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except OSError:
+        pass
+    assert a._is_duplicate("imsg", data)            # crash re-poll → drop
+    # sanity: the state buffered the entry EXACTLY once (a crash-window
+    # duplicate would double it)
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    texts = [e.get("text") for e in back.get("buffer") or []]
+    assert texts.count("new") == 1
+
+
+def test_participant_rearm_survives_retry_without_dup(tmp_path):
+    """After a failed flush + re-arm, the retried row re-adds only ITSELF:
+    the buffer becomes [OLD, new] — never [OLD, new, new]."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="participant")
+    data, row = _row(a, "m104")
+    a.handle_message = _Raiser(RuntimeError("boom"))
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        pass
+    # retry: same row, healthy handler — machine must not double-add
+    a.handle_message = AsyncMock()
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert [e.get("text") for e in back.get("buffer") or []].count("new") == 1
+    assert sum(1 for e in back["buffer"] if e.get("text") == "OLD") == 1
+
+
+def test_protokoll_collect_persist_gate(tmp_path):
+    """Protokoll collect: a failed persist must not ack; a completed
+    collect CONFIRMS the id (crash re-poll → duplicate drop)."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="protokoll")
+    a._unified_threads["team"]["protokoll"] = {"open": True, "messages": []}
+    data, row = _row(a, "m105")
+    a._atomic_write_json = lambda *a, **k: False
+    raised = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
+    assert raised and row.exists()
+    # healthy collect path confirms the id
+    a._atomic_write_json = None   # restore real (bound method)
+    from unittest.mock import MagicMock
+    import adapter
+    a.__dict__.pop("_atomic_write_json", None)
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec.get("drop_reason") == "protokoll_collected"
+    assert a._is_duplicate("imsg", data)            # confirmed → re-poll drop
+
+
+
+# ── round 12: journal transaction discipline, state-carried ids ────────
+
+
+class _WriteGate:
+    """Selectively fail `_atomic_write_json` by target filename."""
+    def __init__(self, fail_names):
+        self.fail_names = set(fail_names)
+
+    def __call__(self, path, data):
+        if any(path.name.startswith(n) for n in self.fail_names):
+            return False
+        import json as _json
+        from hermes_bridge_sdk.files import write_private
+        write_private(path, _json.dumps(data, ensure_ascii=False))
+        return True
+
+
+def test_journal_write_failure_blocks_flush(tmp_path):
+    """If the durable journal write fails, the flush must NOT commit the
+    emptied state: rollback + raise — the buffer keeps its entries."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="participant")
+    a._atomic_write_json = _WriteGate(["unified_flush_journal"])
+    data, row = _row(a, "m110")
+    raised = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
+    assert raised and row.exists()
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert any(e.get("text") == "OLD" for e in back.get("buffer") or [])
+    assert not (a._bridge_dir / "unified_flush_journal.json").exists()
+
+
+def test_replay_persists_state_before_journal_removal(tmp_path):
+    """The restart replay must persist the merged state FIRST and only
+    remove the journal after that persist succeeded — a failed save keeps
+    the journal for the next replay."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    b = _restart_adapter(tmp_path)
+    # fabricate a pending batch the way a crash would leave it
+    b._journal_flush("team", [{"ts": 1.0, "sender": "u1", "text": "J"}], 25.0, "imsg")
+    assert (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+    b._atomic_write_json = _WriteGate(["unified_threads"])
+    b._load_unified_threads()            # replay with a failing state save
+    assert (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+    # healthy replay clears it and restores the state
+    b.__dict__.pop("_atomic_write_json", None)
+    b._load_unified_threads()
+    back = b._unified_threads["team"]["_adaptive"]
+    assert any(e.get("text") == "J" for e in back.get("buffer") or [])
+    assert not (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+
+
+def _restart_adapter(tmp_path):
+    from gateway.config import PlatformConfig
+    from adapter import BridgeAdapter
+    cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(tmp_path / "bridge")})
+    b = BridgeAdapter(cfg)
+    b._load_unified_threads()
+    return b
+
+
+def test_silent_rearm_save_failure_keeps_journal(tmp_path):
+    """A failed RE-ARM persist leaves the journal intact (the restart
+    replay then covers the batch)."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="silent")
+    st = a._unified_threads["team"]["_adaptive"]
+    p_always = a._buffer_profile_always("imsg")
+    a._journal_flush("team", [{"ts": 1.0, "sender": "u1", "text": "B"}],
+                     p_always["digest_window"], "imsg")
+    a._atomic_write_json = _WriteGate(["unified_threads"])   # re-arm save fails
+    a._silent_rearm(st, "team", [{"ts": 1.0, "sender": "u1", "text": "B"}], p_always)
+    # the journal must SURVIVE a failed re-arm persist (restart replay)
+    assert (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+    a.__dict__.pop("_atomic_write_json", None)
+    # and the healthy replay covers the batch:
+    a._load_unified_threads()
+    back = a._unified_threads["team"]["_adaptive"]
+    assert any(e.get("text") == "B" for e in back.get("buffer") or [])
+
+
+def test_parallel_flushes_keep_separate_batches(tmp_path):
+    """Two concurrent flushes of the same thread journal as SEPARATE
+    batches — a crash replays both, one batch never overwrites another."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    bid1 = a._journal_flush("team", [{"ts": 1.0, "sender": "u1", "text": "FIRST"}], 25.0, "imsg")
+    bid2 = a._journal_flush("team", [{"ts": 2.0, "sender": "u1", "text": "SECOND"}], 25.0, "imsg")
+    assert bid1 and bid2 and bid1 != bid2
+    b = _restart_adapter(tmp_path)
+    back = b._unified_threads["team"]["_adaptive"]
+    texts = [e.get("text") for e in back.get("buffer") or []]
+    assert "FIRST" in texts and "SECOND" in texts   # both survive
+    assert not (tmp_path / "bridge" / "unified_flush_journal.json").exists()
+
+
+def test_replay_uses_euid_identity_not_content(tmp_path):
+    """Replay dedupe compares the durable occurrence id: the same
+    sender+text at a new timestamp is a legitimate NEW message, and so is an
+    identical timestamp carrying a different euid."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    st = a._unified_threads["team"]["_adaptive"]
+    st["buffer"] = [{"ts": 1000000000.0, "sender": "u1", "text": "same",
+                     "euid": "EU-OLD"}]
+    a._save_unified_threads()
+    a._journal_flush("team", [
+        {"ts": 1000000000.0, "sender": "u1", "text": "same", "euid": "EU-OLD"},
+        {"ts": 1000000001.0, "sender": "u1", "text": "same", "euid": "EU-NEW"},
+    ], 25.0, "imsg")
+    a._load_unified_threads()
+    back = a._unified_threads["team"]["_adaptive"]
+    euids = sorted(e.get("euid") for e in back.get("buffer") or [])
+    assert euids == ["EU-NEW", "EU-OLD"]
+
+
+def test_replay_quarantines_a_pure_legacy_overlap(tmp_path):
+    """An id-less batch entry sharing its exact legacy identity with the
+    buffer is quarantined for an operator decision — never collapsed into
+    one occurrence (both copies stay on disk)."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="participant")
+    st = a._unified_threads["team"]["_adaptive"]
+    st["buffer"] = [{"ts": 1000000000.0, "sender": "u1", "text": "same"}]
+    a._save_unified_threads()
+    a._journal_flush("team", [
+        {"ts": 1000000000.0, "sender": "u1", "text": "same"},
+    ], 25.0, "imsg")
+    a._load_unified_threads()
+    back = a._unified_threads["team"]["_adaptive"]
+    assert [(e.get("text"), e.get("ts")) for e in back.get("buffer") or []] \
+        == [("same", 1000000000.0)]
+    qpath = tmp_path / "bridge" / "unified_flush_journal_quarantine.json"
+    records = json.loads(qpath.read_text("utf-8"))["quarantined"]
+    assert len(records) == 1
+    assert records[0]["entries"][0]["text"] == "same"
+    assert records[0]["entries"][0]["euid"]
+
+
+def test_timer_dispatch_success_confirms_journal(tmp_path):
+    """A successful silent timer dispatch clears its journal batch."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, mode="silent")
+    a.handle_message = AsyncMock()
+    asyncio.run(a._flush_due_silent_digests())
+    jp = a._bridge_dir / "unified_flush_journal.json"
+    assert not jp.exists()
+
+
+def test_buffered_mid_in_state_prevents_double_buffer(tmp_path):
+    """The bridge-qualified message id rides the buffer entry (one atomic
+    state write): a crash-window retry of the SAME row is recognized as
+    already-buffered (unlinked + confirmed), never buffered twice."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="silent")
+    st = a._adaptive_state("team")
+    st["digest_until"] = 9e12  # far future — machine buffers, no flush
+    st["buffer"] = [{"ts": 1700000000.0, "sender": "u1", "text": "new",
+                     "mid": "imsg~m120"}]
+    a._save_unified_threads()
+    data, row = _row(a, "m120")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec.get("drop_reason") == "already_buffered"
+    assert not row.exists()
+    assert a._is_duplicate("imsg", data)
+    disk = json.load(open(a._bridge_dir / "unified_threads.json"))
+    back = disk["team"]["_adaptive"]
+    assert [e.get("text") for e in back.get("buffer") or []].count("new") == 1
+
+
+def test_protokoll_persist_failure_rolls_back_append(tmp_path):
+    """A failed protokoll persist rolls the in-RAM append back — the retry
+    does not duplicate the collected line."""
+    a = _make_adapter(tmp_path)
+    reg = a._bridge_dir / "registry"; reg.mkdir()
+    (reg / "imsg.yaml").write_text("name: imsg\n", encoding="utf-8")
+    a._reconcile_registry_sync()
+    _seed_thread(a, mode="protokoll")
+    a._unified_threads["team"]["protokoll"] = {"open": True, "messages": []}
+    a._atomic_write_json = _WriteGate(["unified_threads"])
+    data, row = _row(a, "m121")
+    raised = False
+    try:
+        asyncio.run(a._process_incoming("imsg", data, row))
+    except RuntimeError:
+        raised = True
+    assert raised and row.exists()
+    assert a._unified_threads["team"]["protokoll"]["messages"] == []

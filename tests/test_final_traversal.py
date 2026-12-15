@@ -1,6 +1,6 @@
 """Final-review verification: thread-name path traversal on protokoll close.
 
-T-076 hardened the *sitzung name* via ``_safe_protokoll_name``, but the
+The *sitzung name* is hardened via ``_safe_protokoll_name``, but the
 thread *name* flows into ``_protokoll_dir(name)`` un-sanitized. A crafted
 thread name like ``../../evil`` escapes ``bridge_dir/protokoll/`` when a
 leader closes a protokoll session.
@@ -52,22 +52,22 @@ def test_protokoll_thread_name_traversal_rejected(tmp_path):
 
     # Create a thread whose NAME contains traversal (current: accepted).
     result = a._cmd_unified_create(
-        "imsg", {"sender": "ronny", "chat": {"id": "c1"}}, "../../evil"
+        "imsg", {"sender": "alex", "chat": {"id": "c1"}}, "../../evil"
     )
     assert "../../evil" in a._unified_threads, f"create should register traversal name: {result}"
 
     # Open a protokoll session on that thread (leader-only).
     a._cmd_unified_protokoll_open(
-        "imsg", {"sender": "ronny"}, "../../evil", "sitzung1"
+        "imsg", {"sender": "alex"}, "../../evil", "sitzung1"
     )
     # Append a message so close has something to write.
     thread = a._unified_threads["../../evil"]
     thread["protokoll"]["messages"].append(
-        {"ts": time.time(), "sender": "ronny", "text": "hello"}
+        {"ts": time.time(), "sender": "alex", "text": "hello"}
     )
 
     # Close the session — writes the artifact. Must NOT escape bridge_dir/protokoll.
-    result = a._cmd_unified_protokoll_close("imsg", {"sender": "ronny"}, "../../evil")
+    result = a._cmd_unified_protokoll_close("imsg", {"sender": "alex"}, "../../evil")
     print("close result:", result)
 
     protokoll_root = bridge_dir / "protokoll"

@@ -1,8 +1,8 @@
 """Loop-level helpers: outbox polling, status heartbeat.
 
-Extracted from imsg-wrapper / talk-wrapper (T-090). Both wrappers ran the
+Extracted from imsg-wrapper / talk-wrapper. Both wrappers ran the
 same outbox loop (mtime-sorted glob, typing-skip, separator-strip, unlink
-after send) and the same heartbeat thread pattern (T-052).
+after send) and the same heartbeat thread pattern.
 """
 
 import json
@@ -26,10 +26,10 @@ def drain_outbox_once(
 
     Contract preserved from the original wrappers: ``typing`` markers are
     consumed without sending, separator-strip, files are unlinked only
-    after a successful send (T-095, at-least-once — a failed send leaves
+    after a successful send (at-least-once — a failed send leaves
     the file in place and it is retried on the next sweep; the adapter's
     OUTBOX_CLEANUP_MAX_AGE / 1h cleanup bounds the retry window). Files
-    that fail to parse are KEPT (T-095): with atomic writes (T-094) a
+    that fail to parse are KEPT: with atomic writes a
     parse failure is almost certainly a torn read of a concurrent write,
     which resolves on the next poll. Deleting it would destroy the
     message. ``once=True`` processes a single sweep and returns (used by
@@ -42,7 +42,7 @@ def drain_outbox_once(
                 try:
                     data = json.loads(f.read_text("utf-8"))
                 except (json.JSONDecodeError, OSError) as e:
-                    # T-095: keep the file — with atomic writes (T-094) a
+                    # keep the file — with atomic writes a
                     # parse failure is almost certainly a torn read of a
                     # concurrent write; deleting it destroys the message.
                     logger.warning("Invalid outbox JSON %s: %s", f, e)
@@ -91,7 +91,7 @@ def outbox_loop(bridge: str, send, poll_interval: float = 1.0,
 
 def heartbeat_loop(bridge: str, interval: float = 60.0, stop_event=None) -> None:
     """Refresh status.json on a timer so last_seen stays fresh even when
-    no messages arrive (T-052: a stream's read loop blocks on stdin, so the
+    no messages arrive (a stream's read loop blocks on stdin, so the
     heartbeat needs its OWN thread)."""
     from .files import write_status
 

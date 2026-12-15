@@ -179,7 +179,7 @@ To support emoji reactions, write a reaction event to the inbox (via `write_inbo
 
 ```python
 write_inbox_private(BRIDGE, {
-    "id": f"reac_{uuid.uuid4.hex[:8]}",
+    "id": f"reac_{uuid.uuid4().hex[:8]}",
     "type": "reaction",
     "event": "reaction:added",       # or "reaction:removed"
     "reaction": "👍",
@@ -199,7 +199,7 @@ A `/unified` command is just an inbox JSON message whose `text` starts with `/un
 
 ```python
 write_inbox_private(BRIDGE, {
-    "id": str(uuid.uuid4), "type": "message", "sender": sender,
+    "id": str(uuid.uuid4()), "type": "message", "sender": sender,
     "text": command_text,            # e.g. "/unified create projekt"
     "chat": {"id": chat_id, "type": "direct", "name": sender},
 })
@@ -253,14 +253,14 @@ The thread creator (`created_by`) is the thread's **leader**. The routing-contex
 
 ```python
 # Leader opens a session (mode switches to protokoll, messages start being collected)
-write_inbox_private(BRIDGE, {"id": str(uuid.uuid4), "type": "message", "sender": leader,
+write_inbox_private(BRIDGE, {"id": str(uuid.uuid4()), "type": "message", "sender": leader,
                              "text": "/unified protokoll open projekt sitzung-2026-08-10",
                              "chat": {"id": leader_chat, "type": "direct"}})
 
 # ... members keep chatting normally; the adapter collects, the agent stays silent ...
 
 # Leader closes the session (artifact written, mode reverts to participant)
-write_inbox_private(BRIDGE, {"id": str(uuid.uuid4), "type": "message", "sender": leader,
+write_inbox_private(BRIDGE, {"id": str(uuid.uuid4()), "type": "message", "sender": leader,
                              "text": "/unified protokoll close projekt",
                              "chat": {"id": leader_chat, "type": "direct"}})
 ```
@@ -343,6 +343,23 @@ if act == "flush":
 write_inbox_private(BRIDGE, build_inbox_msg(raw, ...))
 ```
 
+**The wrapper owns the engine duty cycle** — the engine never ticks
+itself: run a periodic loop that drains legacy pending bundles and
+flushes due windows, otherwise nothing moves without fresh traffic.
+The tick loop must reuse the SAME `A2aDigest` instance your ingress
+feeds `note()` with — a second instance holds its own cached state and
+would flush someone else's view — and access must stay serialized
+(one loop, or a lock around `note`/`flush_due`/`take_legacy_pending`):
+
+```python
+digest = A2aDigest(BRIDGE_DIR, bridge="a2a")
+while True:
+    for entry in digest.take_legacy_pending():        # startup recovery
+        digest.write_legacy_bundle(entry)             # stable recovered ids
+    digest.flush_due()                                # idle windows + reconcile
+    time.sleep(3)
+```
+
 Machine contract (defaults `20 s` series gap / `25 s` window / burst
 cap `8` / post-flush cooldown `10 s`, which never gates quiet-channel
 singles; tuning via `A2A_SERIE_GAP` / `A2A_DIGEST_WINDOW` /
@@ -412,6 +429,14 @@ there never will be one: authorization stays operator-owned at the
 core gates (exact match against `BRIDGE_ALLOWED_USERS` on the
 `<bridge>~<sender>` qualified id). A manifest without `inbound_rules`
 behaves exactly as before.
+
+**Trust boundary for coalesced bundles:** the security principal is the
+RELAY-VERIFIED PEER — a bundle carries the peer's qualified id as its
+sender and the core gates that id; the per-line `sender` claims inside
+the bundle text are wrapper-attributed display metadata and are NOT
+re-authorized per message. Deployments that need per-sender isolation
+must run separate bridges (one principal per bridge) instead of
+parsing the bundle internals.
 
 ### Outbox JSON format (adapter → wrapper)
 

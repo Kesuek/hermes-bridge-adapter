@@ -1,12 +1,12 @@
-"""T-094/T-095/T-096/T-097: delivery-layer atomicity + at-least-once.
+"""Delivery-layer atomicity + at-least-once (write, drain, poll).
 
 Covers:
-- T-094: write_private / write_inbox_private are atomic (tmp + os.replace),
+* write_private / write_inbox_private are atomic (tmp + os.replace),
   leave no temp files behind, and keep 0600 perms
-- T-095: drain_outbox_once keeps the file on send error (at-least-once) and
+* drain_outbox_once keeps the file on send error (at-least-once) and
   does NOT delete files it cannot parse (torn-read protection)
-- T-096: adapter _write_outbox is atomic (no *.tmp leftovers)
-- T-097: adapter _poll_all does NOT mark parse-failed files as seen, so a
+* adapter _write_outbox is atomic (no *.tmp leftovers)
+* adapter _poll_all does NOT mark parse-failed files as seen, so a
   torn read is retried on the next poll
 """
 import asyncio
@@ -26,7 +26,7 @@ from hermes_bridge_sdk import files as sdk_files  # noqa: E402
 from hermes_bridge_sdk import loops as sdk_loops  # noqa: E402
 
 
-# ── T-094: atomic write_private ────────────────────────────────────────
+# ── atomic write_private ────────────────────────────────────────
 
 def test_write_private_is_complete_and_leaves_no_tmp(tmp_path):
     target = tmp_path / "state.json"
@@ -68,7 +68,7 @@ def test_write_private_survives_unwritable_target(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-# ── T-095: outbox drain at-least-once ──────────────────────────────────
+# ── outbox drain at-least-once ──────────────────────────────────
 
 def test_drain_keeps_file_on_send_error(tmp_path):
     outbox = tmp_path / "outbox" / "imsg"
@@ -130,7 +130,7 @@ def test_drain_strips_bridge_prefix(tmp_path):
     assert sent == ["chat1"]
 
 
-# ── T-096: adapter _write_outbox atomic ────────────────────────────────
+# ── adapter _write_outbox atomic ────────────────────────────────
 
 # _make_adapter pattern from test_hygiene.py (avoids duplicating it here)
 @pytest.fixture()
@@ -194,7 +194,7 @@ def test_adapter_write_outbox_leaves_no_tmp(tmp_path, _register_platform):
     assert list(outbox.glob("*.tmp*")) == []
 
 
-# ── T-097: poller retries parse failures ──────────────────────────────
+# ── poller retries parse failures ──────────────────────────────
 
 def test_poller_retries_invalid_json(tmp_path, _register_platform):
     a = _make_adapter(tmp_path)
@@ -208,7 +208,7 @@ def test_poller_retries_invalid_json(tmp_path, _register_platform):
     assert str(f.absolute()) not in a._seen_files  # not marked seen
 
     # writer finishes -> file complete -> next poll processes it
-    # (T-089: after processing the file is unlinked and the marker discarded)
+    # after processing the file is unlinked and the marker is discarded
     f.write_text('{"sender": "x", "text": "hello", "chat": {"id": "c1"}}')
     a.handle_message = AsyncMock()
     asyncio.run(a._poll_all())
@@ -217,7 +217,7 @@ def test_poller_retries_invalid_json(tmp_path, _register_platform):
 
 
 def test_poller_quarantines_permanently_corrupt_file(tmp_path, _register_platform):
-    """T-098: after PARSE_FAILURE_LIMIT failed attempts the file is
+    """After PARSE_FAILURE_LIMIT failed attempts the file is
     quarantined (renamed *.corrupt) instead of retrying forever."""
     a = _make_adapter(tmp_path)
     _register_bridge(a)
@@ -238,7 +238,7 @@ def test_poller_quarantines_permanently_corrupt_file(tmp_path, _register_platfor
 
 
 def test_poller_resets_failure_counter_on_success(tmp_path, _register_platform):
-    """T-098: a torn read that later succeeds must not accumulate toward
+    """A torn read that later succeeds must not accumulate toward
     the quarantine limit."""
     a = _make_adapter(tmp_path)
     _register_bridge(a)
@@ -266,7 +266,7 @@ def test_poller_resets_failure_counter_on_success(tmp_path, _register_platform):
 
 
 def test_poller_symlink_still_marked_seen(tmp_path, _register_platform):
-    """T-072 behaviour preserved: symlinks are rejected AND marked seen."""
+    """Symlink behaviour preserved: symlinks are rejected AND marked seen."""
     a = _make_adapter(tmp_path)
     _register_bridge(a)
     inbox = a._bridge_dir / "inbox" / "imsg"
@@ -279,10 +279,10 @@ def test_poller_symlink_still_marked_seen(tmp_path, _register_platform):
     asyncio.run(a._poll_all())
     assert str(f.absolute()) in a._seen_files
 
-# ── T-100: SDK stamps a stable id into every inbox payload ─────────────
+# ── SDK stamps a stable id into every inbox payload ─────────────
 
 def test_write_inbox_stamps_id_when_missing(tmp_path):
-    """T-100: an id-less payload gets the filename id stamped in — the
+    """: an id-less payload gets the filename id stamped in — the
     adapter's dedup can then drop a crash-window duplicate."""
     inbox = tmp_path / "inbox" / "talk"
     p = sdk_files.write_inbox_private("talk", {"sender": "x", "text": "hi"}, inbox_dir=inbox)
@@ -302,23 +302,27 @@ def test_write_inbox_preserves_wrapper_id(tmp_path):
 
 
 def test_write_inbox_id_less_payload_end_to_end_dedup(tmp_path):
-    """End-to-end: SDK-stamped id survives into the adapter's dedup map
-    (a re-poll of the same file is suppressed)."""
+    """End-to-end: SDK-stamped id survives into the adapter's dedup map.
+    Two-phase (round-10): the pending pre-stamp does NOT drop the
+    crash-window retry; the CONFIRMED id (after a completed turn) does."""
     ROOT = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(ROOT))
     from test_unified import _make_adapter
 
     inbox = tmp_path / "inbox" / "talk"
-    msg = {"sender": "ronny", "text": "Hallo", "chat": {"id": "r1", "type": "direct"}}
+    msg = {"sender": "alex", "text": "Hallo", "chat": {"id": "r1", "type": "direct"}}
     p = sdk_files.write_inbox_private("talk", dict(msg), inbox_dir=inbox)
     stamped = json.loads(p.read_text())["id"]
 
     adapter_root = tmp_path / "adapter"
     (adapter_root / "bridge").mkdir(parents=True)
-    from gateway.config import PlatformConfig
     from adapter import BridgeAdapter
+    from gateway.config import PlatformConfig
     cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(adapter_root / "bridge")})
     a = BridgeAdapter(cfg)
     a._record_dispatched_id("talk", stamped)
-    # Simulate the crash-window retry: the same file is re-poll'ed.
+    # Pending: the crash-window retry re-dispatches (no-loss).
+    assert not a._is_duplicate("talk", json.loads(p.read_text()))
+    a._promote_dispatched_id(f"talk~{stamped}")
+    # Confirmed: the re-poll now suppresses.
     assert a._is_duplicate("talk", json.loads(p.read_text()))

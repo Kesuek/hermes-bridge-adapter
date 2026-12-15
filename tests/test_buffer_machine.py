@@ -83,7 +83,7 @@ SILENT_MARKER = "[Silent digest — read only, do not reply]"
 def _mk_thread(a: BridgeAdapter, name: str = "team") -> str:
     """imsg+talk members; a2a member too (mirrors test_t274)."""
     a._load_unified_threads()
-    a._cmd_unified_create("imsg", {"sender": "ronny", "chat": {"id": "u1"}}, name)
+    a._cmd_unified_create("imsg", {"sender": "alex", "chat": {"id": "u1"}}, name)
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, name)
     a._cmd_unified_join("a2a", {"sender": "n1", "chat": {"id": "n1"}}, name)
     return name
@@ -99,7 +99,7 @@ def _proc(a: BridgeAdapter, bridge: str, data: dict, filepath: Path):
 
 
 def _msg(text: str, chat_id: str = "u1", **kw) -> dict:
-    d = {"sender": "ronny", "text": text, "chat": {"id": chat_id, "type": "direct"}}
+    d = {"sender": "alex", "text": text, "chat": {"id": chat_id, "type": "direct"}}
     d.update(kw)
     return d
 
@@ -123,7 +123,7 @@ def test_relay_fires_before_buffer_swallows(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     receipt = _proc(a, "imsg", _msg("moin zusammen"), tmp_path / "r1.json")
@@ -134,7 +134,7 @@ def test_relay_fires_before_buffer_swallows(tmp_path):
         d for d in _all_outbox(a, "talk") if "moin zusammen" in d.get("text", "")
     ]
     assert relay_copies, "relay must fire BEFORE the buffer swallows"
-    assert "[ronny]" in relay_copies[0]["text"]  # unified handle display
+    assert "[alex]" in relay_copies[0]["text"]  # unified handle display
 
 
 def test_relay_fires_before_buffer_swallows_adaptive(tmp_path):
@@ -166,7 +166,7 @@ def test_silent_idle_flush_carries_read_only_marker(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     _proc(a, "imsg", _msg("eins"), tmp_path / "s1.json")
@@ -194,7 +194,7 @@ def test_silent_entry_flush_carries_read_only_marker(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     _proc(a, "imsg", _msg("eins"), tmp_path / "s1.json")
@@ -219,7 +219,7 @@ def test_dedupe_key_dropped_before_buffer(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     keyed = _msg("loopy", metadata={"dedupe_key": "hop-1"})
@@ -239,7 +239,7 @@ def test_keyed_buffered_message_is_ledgered_immediately(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
 
     r = _proc(a, "imsg", _msg("persistieren", metadata={"dedupe_key": "kk"}),
               tmp_path / "kk.json")
@@ -261,9 +261,9 @@ def test_keyed_buffered_message_is_ledgered_immediately(tmp_path):
 def test_unauthorized_silent_sender_falls_through(tmp_path):
     """Silent mode must buffer ONLY authorized traffic: an unauthorized
     sender falls through to the normal path (gateway gate decides)."""
-    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~ronny"})
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~alex"})
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     r = _proc(a, "imsg", _msg("stranger hello", chat_id="u1", sender="stranger"),
@@ -277,7 +277,7 @@ def test_unauthorized_silent_sender_falls_through(tmp_path):
 
 def test_unauthorized_adaptive_sender_falls_through(tmp_path):
     """participant adaptive: an unauthorized sender is never buffered."""
-    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~ronny"})
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~alex"})
     name = _mk_thread(a)
     a.handle_message = AsyncMock()
     st = a._adaptive_state(name)
@@ -296,9 +296,9 @@ def test_unauthorized_adaptive_sender_falls_through(tmp_path):
 def test_authorized_silent_sender_is_still_buffered(tmp_path):
     """The machine-wide guard keeps the v2.0.1 flow intact for the
     authorized case: auth → buffer."""
-    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~ronny"})
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~alex"})
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     r = _proc(a, "imsg", _msg("hi"), tmp_path / "au1.json")
@@ -444,13 +444,13 @@ def test_legacy_unified_adaptive_state_still_works(tmp_path):
     bridge_dir = tmp_path / "bridge"
     threads = {
         "alt": {
-            "created_by": "ronny",
+            "created_by": "alex",
             "mode": "participant",
-            "members": {"imsg:u1": {"bridge": "imsg", "user_id": "ronny",
-                                    "user_name": "ronny"}},
+            "members": {"imsg:u1": {"bridge": "imsg", "user_id": "alex",
+                                    "user_name": "alex"}},
             "_adaptive": {
                 "state": "digesting",
-                "buffer": [{"ts": time.time() - 2, "sender": "ronny", "text": "alt"}],
+                "buffer": [{"ts": time.time() - 2, "sender": "alex", "text": "alt"}],
                 "last_msg_ts": time.time() - 2,
                 "digest_until": time.time() + 60,
                 "cooldown_until": 0.0,
@@ -486,7 +486,7 @@ def test_machine_writes_both_timestamp_keys(tmp_path):
     new states load under (pre-P3) old code."""
     a = _make_adapter(tmp_path)
     now = time.time()
-    a._buffer_note(a._adaptive_state("t1"), "ronny", "hi", a._buffer_profile_frequency(""))
+    a._buffer_note(a._adaptive_state("t1"), "alex", "hi", a._buffer_profile_frequency(""))
     st1 = a._adaptive_state("t1")
     assert st1["last_msg_ts"] >= now - 5
     assert st1["last_inbound_ts"] >= now - 5  # mirrored for round-trips
@@ -501,7 +501,7 @@ def test_flush_timer_sweeps_silent_windows(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     name = _mk_thread(a)
-    a._cmd_unified_mode("imsg", {"sender": "ronny"}, name, "silent")
+    a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
     a.handle_message = AsyncMock()
 
     # silent thread: buffer + due window
@@ -528,13 +528,13 @@ def test_ledger_prune_and_bundle_excludes_dispatched(tmp_path):
     # 100 already-dispatched ledger entries, one per 5 minutes going back
     for i in range(100):
         st["buffer"].append(
-            {"ts": now - (i + 1) * 300.0, "sender": "ronny",
+            {"ts": now - (i + 1) * 300.0, "sender": "alex",
              "text": f"old {i}", "dispatched": True})
     st["state"] = "active"
     st["last_msg_ts"] = now - 300.0
     st["last_inbound_ts"] = now - 300.0
     for i in range(4):
-        a._buffer_note(st, "ronny", f"new {i}", p)
+        a._buffer_note(st, "alex", f"new {i}", p)
     # the 100 old entries are pruned (>= max(window_30, window_60) old);
     # new 0/1 stay as dispatched ledger, new 2/3 are digest material
     assert st["state"] == "digesting"
@@ -557,8 +557,8 @@ def _mk_silent_thread(a, name):
     st = {
         "state": "digesting",
         "buffer": [
-            {"ts": now - 120.0, "sender": "ronny", "text": "restart me 1"},
-            {"ts": now - 60.0, "sender": "ronny", "text": "restart me 2"},
+            {"ts": now - 120.0, "sender": "alex", "text": "restart me 1"},
+            {"ts": now - 60.0, "sender": "alex", "text": "restart me 2"},
         ],
         "digest_until": now - 30.0,  # already elapsed pre-restart
         "cooldown_until": 0.0,
@@ -566,9 +566,9 @@ def _mk_silent_thread(a, name):
         "last_inbound_ts": now - 120.0,
     }
     a._unified_threads[name] = {
-        "created_by": "ronny", "mode": "silent",
-        "members": {"imsg:u1": {"bridge": "imsg", "user_id": "ronny",
-                                "user_name": "ronny"}},
+        "created_by": "alex", "mode": "silent",
+        "members": {"imsg:u1": {"bridge": "imsg", "user_id": "alex",
+                                "user_name": "alex"}},
         "_adaptive": st,
     }
     return st
@@ -617,7 +617,7 @@ def test_dispatch_failure_keeps_entries_buffered_during_await(tmp_path):
 
     def _race_then_fail(event):
         st["buffer"].append(
-            {"ts": time.time(), "sender": "ronny", "text": "race entry"})
+            {"ts": time.time(), "sender": "alex", "text": "race entry"})
         raise RuntimeError("session down")
 
     a.handle_message = AsyncMock(side_effect=_race_then_fail)
@@ -638,7 +638,7 @@ def test_burst_cap_flushes_on_window_open(tmp_path, monkeypatch):
     a = _make_adapter(tmp_path)
     st = a._adaptive_state("t1")
     p = dict(a._buffer_profile_always(""))
-    action, meta = a._buffer_note(st, "ronny", "first", p)
+    action, meta = a._buffer_note(st, "alex", "first", p)
     assert action == "flush"
     assert st["state"] == "active" and st["buffer"] == []
 
@@ -653,15 +653,15 @@ def test_burst_cap_counts_only_undelivered(tmp_path, monkeypatch):
     p = dict(a._buffer_profile_frequency(""))
     now = time.time()
     for i in range(3):
-        st["buffer"].append({"ts": now - (i + 1) * 30.0, "sender": "ronny",
+        st["buffer"].append({"ts": now - (i + 1) * 30.0, "sender": "alex",
                              "text": f"old {i}", "dispatched": True})
     st["state"] = "digesting"
     st["cooldown_until"] = 0.0
     st["digest_until"] = now + 9999.0
     for i in range(7):
-        action, meta = a._buffer_note(st, "ronny", f"new {i}", p)
+        action, meta = a._buffer_note(st, "alex", f"new {i}", p)
         assert action == "buffer"  # 5 pending must NOT flush via old count 8
-    action, meta = a._buffer_note(st, "ronny", "new 7", p)
+    action, meta = a._buffer_note(st, "alex", "new 7", p)
     assert action == "flush"
     assert "old " not in meta
 
@@ -691,3 +691,86 @@ def test_timer_flush_uses_per_bridge_cooldown(tmp_path):
     st = a._unified_threads[name]["_adaptive"]
     assert st["state"] == "active" and st["buffer"] == []
     assert st["cooldown_until"] - time.time() >= 100  # 120 s cooldown, not 10
+
+
+# ── durable occurrence ids (I2/I4) ───────────────────────────────────
+
+
+def test_buffer_note_assigns_a_durable_occurrence_id(tmp_path):
+    """Every buffered occurrence carries its ``euid`` from the moment it is
+    noted — before any acknowledgement, persist or journal write."""
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    a._buffer_note(st, "alex", "hi", a._buffer_profile_always("imsg"),
+                   mid="imsg~m1")
+    entry = st["buffer"][-1]
+    assert isinstance(entry["euid"], str) and len(entry["euid"]) == 32
+    assert entry["mid"] == "imsg~m1"
+
+
+def test_two_identical_occurrences_get_distinct_ids(tmp_path, monkeypatch):
+    """Two genuine occurrences with identical sender/text/timestamp are two
+    messages: distinct ids, and the bundle renders both."""
+    fixed = 1700000000.0
+    monkeypatch.setattr(time, "time", lambda: fixed)
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    p = a._buffer_profile_always("imsg")
+    a._buffer_note(st, "alex", "same", p)
+    a._buffer_note(st, "alex", "same", p)
+    euids = [e["euid"] for e in st["buffer"]]
+    assert len(set(euids)) == 2
+    text, entries = a._buffer_render(st, p)
+    assert [e["text"] for e in entries] == ["same", "same"]
+    assert text.count("[alex] same") == 2
+
+
+def test_euid_survives_persist_and_restart(tmp_path):
+    """The id is persisted with the entry and re-read unchanged: it is the
+    identity the replay and the re-arm merge on."""
+    a = _make_adapter(tmp_path)
+    st = a._adaptive_state("t1")
+    a._buffer_note(st, "alex", "hi", a._buffer_profile_always("imsg"))
+    euid = st["buffer"][-1]["euid"]
+    a._unified_threads["t1"]["mode"] = "silent"
+    a._unified_threads["t1"]["members"] = {
+        "imsg:u1": {"bridge": "imsg", "user_id": "alex"}}
+    assert a._save_unified_threads() is True
+    b = _make_adapter(tmp_path)
+    b._load_unified_threads()
+    assert b._unified_threads["t1"]["_adaptive"]["buffer"][-1]["euid"] == euid
+
+
+def test_timer_rearm_merges_by_euid_not_content(tmp_path):
+    """TF re-arm: two buffered occurrences with identical content but
+    distinct ids both come back after a failed dispatch — and a repeated
+    failure does not duplicate them."""
+    a = _make_adapter(tmp_path)
+    now = time.time()
+    st = {
+        "state": "digesting",
+        "buffer": [
+            {"ts": now - 120.0, "sender": "alex", "text": "same",
+             "euid": "EU-1"},
+            {"ts": now - 120.0, "sender": "alex", "text": "same",
+             "euid": "EU-2"},
+        ],
+        "digest_until": now - 30.0,
+        "cooldown_until": 0.0,
+        "last_msg_ts": now - 120.0,
+        "last_inbound_ts": now - 120.0,
+    }
+    a._unified_threads["t1"] = {
+        "created_by": "alex", "mode": "silent",
+        "members": {"imsg:u1": {"bridge": "imsg", "user_id": "alex"}},
+        "_adaptive": st,
+    }
+    a.handle_message = AsyncMock(side_effect=RuntimeError("session down"))
+    asyncio.run(a._flush_due_silent_digests())
+    after = a._unified_threads["t1"]["_adaptive"]
+    assert sorted(e["euid"] for e in after["buffer"]) == ["EU-1", "EU-2"]
+    # a second failed pass re-arms the same two occurrences, never four
+    after["digest_until"] = time.time() - 1.0
+    asyncio.run(a._flush_due_silent_digests())
+    assert sorted(e["euid"] for e in after["buffer"]) == ["EU-1", "EU-2"]
+    assert [e["text"] for e in after["buffer"]] == ["same", "same"]

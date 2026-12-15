@@ -13,6 +13,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -144,54 +145,220 @@ class IngressMixin:
         return self._bridge_dir / "dedup_map.json" if self._bridge_dir else Path()
 
     def _load_dedup_map(self) -> None:
-        """Load seen inbound message ids from ``dedup_map.json`` (best-effort)."""
+        """Load seen inbound message ids from ``dedup_map.json`` (W3).
+
+        A missing file reads as an empty ledger. Unreadable bytes or a
+        schema violation (wrong root type, non-object entry, non-numeric
+        or non-finite ``ts``) mark the ledger CORRUPT: the bytes are
+        preserved, the in-memory map stays empty and every write/unlink
+        path refuses until an operator repairs or removes the file.
+        """
         self._dedup_map: dict[str, dict] = {}
+        self._dedup_corrupt = False
         p = self._dedup_map_path()
         if not p or not p.exists():
             return
         try:
             data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._dedup_map = data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad dedup_map.json: %s", e)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+            self._dedup_corrupt = True
+            logger.error(
+                "dedup_map.json unreadable — ledger writes refused until "
+                "repaired: %s", e)
+            return
+        if not self._ledger_doc_ok(data):
+            self._dedup_corrupt = True
+            logger.error(
+                "dedup_map.json schema mismatch — ledger writes refused "
+                "until repaired")
+            return
+        self._dedup_map = data
 
-    def _record_dispatched_id(self, bridge: str, local_id: str) -> None:
-        """Record a dispatched inbound message id, with TTL prune.
+    @staticmethod
+    def _ledger_doc_ok(data) -> bool:
+        """The whole ledger document validates before it is adopted (F05)."""
+        if not isinstance(data, dict):
+            return False
+        for key, value in data.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                return False
+            ts = value.get("ts")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                return False
+            try:
+                if not math.isfinite(float(ts)):
+                    return False
+            except (OverflowError, ValueError):
+                return False
+        return True
+
+    def _record_dispatched_id(self, bridge: str, local_id: str) -> bool:
+        """Pre-stamp a dispatched inbound message id as PENDING.
 
         Mirrors the reply-map persistence pattern: prune entries older than
         ``DEDUP_TTL`` on save, hard cap as second safety net. The dedup key
         is ``bridge~local_id`` — local ids are only unique per bridge.
+
+        Two-phase ledger (round-10): the pending entry does NOT suppress
+        across a restart — only the confirmation (``_promote_dispatched_id``
+        after the pipeline completed) drops later copies. A crash between
+        the pre-stamp and the turn retries the file instead of consuming
+        it; loop-breaking still holds because the promotion happens between
+        two sequential poll files.
+
+        Returns ``True`` when the pending record is durable. A failed
+        pre-stamp is reported but not fatal: pending records suppress
+        nothing (L1), so the confirmation write is the one that must land.
         """
         if not local_id:
-            return
-        self._record_seen_key(f"{bridge}~{local_id}")
+            return False
+        if not self._record_seen_key(
+                self.DEDUP_ID_PENDING_PREFIX + f"{bridge}~{local_id}"):
+            logger.warning(
+                "dispatched id %s~%s not recorded pending — the ledger is "
+                "the broken surface, the confirmation still has to land",
+                bridge, local_id)
+            return False
+        return True
 
-    def _record_seen_key(self, raw_key: str) -> None:
+    def _promote_dispatched_id(self, raw_key: str) -> bool:
+        """Confirm a pending dispatched id: handled without exception.
+
+        One atomic CHECKED write (W2/L6): on failure the in-memory map rolls
+        back to the pending record, so RAM never claims a confirmation the
+        ledger does not hold. Returns ``True`` when the confirmation is
+        durable.
+        """
+        if not raw_key:
+            return True
+        previous = self._dedup_map
+        self._dedup_map = {
+            k: v for k, v in previous.items()
+            if k != self.DEDUP_ID_PENDING_PREFIX + raw_key}
+        if not self._record_seen_key(raw_key):
+            self._dedup_map = previous
+            logger.warning(
+                "cannot confirm dispatched id %r — the pending record stays "
+                "and the row is kept for the retry", raw_key)
+            return False
+        return True
+
+    def _record_seen_key(self, raw_key: str) -> bool:
         """Record one seen-dedup key with TTL prune + cap + persist.
 
         Shared ledger writer for both namespaces in ``dedup_map.json``
         (seen ids ``bridge~local_id``; mirror keys ``dk~<dedupe_key>``).
+
+        ONE checked write (W2): the new map is installed in RAM first so a
+        failure can roll it back — RAM never runs ahead of the ledger.
+
+        Retention (L7): pending records (``pk~``/``pi~``) are NEVER pruned
+        by TTL or cap while their row can still be retried, so the TTL
+        filter and the cap only ever evict CONFIRMED records (oldest first
+        under cap pressure). A pending record therefore outlives any TTL
+        horizon and is only ever completed by its own promotion (or
+        released by an abort).
         """
+        if getattr(self, "_dedup_corrupt", False):
+            logger.error(
+                "ledger record %r refused — dedup_map.json is corrupt", raw_key)
+            return False
+        previous = self._dedup_map
         now = time.time()
         ttl = self.DEDUP_TTL
         pruned = {
-            k: v for k, v in self._dedup_map.items()
-            if now - float(v.get("ts", 0)) < ttl
+            k: v for k, v in previous.items()
+            if (self._is_pending_key(k) or self._is_command_marker(k)
+                or now - self._ledger_ts(v) < ttl)
         }
         pruned[raw_key] = {"ts": now}
         cap = self.DEDUP_CAP
         if len(pruned) > cap:
-            kept = sorted(
-                pruned.items(),
-                key=lambda kv: float(kv[1].get("ts", 0)),
+            # F04: the confirmations of the transaction in flight are
+            # protected like pending records — a cap prune for the second
+            # confirmation must never evict the key confirmation of the
+            # same transaction (the row would be kept while its key
+            # confirmation vanishes from the durable ledger)
+            protected = set(getattr(self, "_txn_protected", ()) or ())
+            pending = {k: v for k, v in pruned.items()
+                       if (self._is_pending_key(k)
+                           or k in protected)
+                       or self._is_command_marker(k)}
+            confirmed = sorted(
+                ((k, v) for k, v in pruned.items()
+                 if not self._is_pending_key(k) and k != raw_key
+                 and k not in protected
+                 and not self._is_command_marker(k)),
+                key=lambda kv: self._ledger_ts(kv[1]),
                 reverse=True,
-            )[:cap]
-            pruned = dict(kept)
+            )
+            if self._is_pending_key(raw_key):
+                # Pending records are never pruned by cap (L7).
+                room = max(0, cap - len(pending))
+                kept = dict(confirmed[:room])
+                kept.update(pending)
+            else:
+                # N5: the confirmed record being written is NEVER evicted
+                # by its own cap prune — a True return promises the
+                # confirmation is durable. Reserved first, then the oldest
+                # confirmed records make room; pending records stay (L7),
+                # so when pendings already fill the cap the ledger holds
+                # them plus this one new confirmation.
+                room = max(0, cap - len(pending) - 1)
+                kept = dict(confirmed[:room])
+                kept[raw_key] = pruned[raw_key]
+                kept.update(pending)
+            pruned = kept
+        if raw_key not in pruned:
+            # Defensive: never claim success for a key the write would not
+            # carry; the caller keeps the row for the retry.
+            logger.warning(
+                "ledger record %r cannot be retained under the cap — "
+                "nothing written", raw_key)
+            return False
         self._dedup_map = pruned
-        p = self._dedup_map_path()
-        if p:
-            self._atomic_write_json(p, self._dedup_map)
+        if self._write_ledger():
+            return True
+        self._dedup_map = previous
+        return False
+
+    @staticmethod
+    def _ledger_ts(entry) -> float:
+        """The ``ts`` of one ledger record as a float (0.0 when unusable)."""
+        try:
+            return float((entry or {}).get("ts", 0) or 0)
+        except (AttributeError, TypeError, ValueError):
+            return 0.0
+
+    def _is_pending_key(self, key: str) -> bool:
+        """Is this ledger key an UNCONFIRMED record (``pk~`` / ``pi~``)?"""
+        return key.startswith(self.DEDUP_PENDING_PREFIX) or key.startswith(
+            self.DEDUP_ID_PENDING_PREFIX)
+
+    def _is_command_marker(self, key: str) -> bool:
+        """Is this ledger key a durable command-execution marker (``cx~``)?
+
+        Pinned like pending records: TTL and cap pruning must never evict
+        the proof that a command's side effects already ran — losing it
+        would let a confirmation retry execute the command a second time.
+        """
+        return str(key).startswith(self.COMMAND_EXEC_PREFIX)
+
+    def _write_ledger(self) -> bool:
+        """Persist the in-memory ledger (checked; the caller rolls back).
+
+        Without a bridge directory there is no durable ledger at all, so
+        there is nothing to check and nothing to lose.
+        """
+        p = self._dedup_map_path() if self._bridge_dir else None
+        if not p:
+            return True
+        if getattr(self, "_dedup_corrupt", False):
+            logger.error(
+                "refusing to write dedup_map.json — the existing file is "
+                "unreadable or corrupt; repair or remove it first")
+            return False
+        return bool(self._atomic_write_json(p, self._dedup_map))
 
     def _is_duplicate(self, bridge: str, data: dict) -> bool:
         """True if this inbound message was already dispatched.
@@ -220,6 +387,8 @@ class IngressMixin:
     # back with a seen key is dropped before any turn or relay. Keys live in
     # the same ``dedup_map.json`` ledger as the id dedup, namespaced ``dk~``.
     DEDUP_KEY_PREFIX = "dk~"
+    DEDUP_PENDING_PREFIX = "pk~"
+    DEDUP_ID_PENDING_PREFIX = "pi~"
 
     @staticmethod
     def _mint_dedupe_key(gateway_msg_id: str) -> str:
@@ -238,16 +407,133 @@ class IngressMixin:
         return ""
 
     def _is_seen_dedupe_key(self, key: str) -> bool:
-        """True if this dedupe_key was already dispatched."""
+        """True if this dedupe_key was already CONFIRMED handled.
+
+        Pending keys (recorded but the turn never completed) do NOT count:
+        a crash between the pre-stamp and the turn must retry the message
+        instead of silently consuming it (two-phase ledger).
+        """
         return bool(key) and (self.DEDUP_KEY_PREFIX + key) in self._dedup_map
 
-    def _record_dedupe_key(self, key: str) -> None:
-        """Record a dedupe_key in the persisted ledger."""
+    COMMAND_EXEC_PREFIX = "cx~"
+
+    def _command_exec_marker(self, bridge: str, filepath, data: dict) -> str:
+        """Durable occurrence identity for a ``/unified`` command row.
+
+        The dedupe_key when the sender supplied one; else a hash over the
+        row identity (bridge, inbox filename, sender, raw text) — stable
+        across retries of the same row, distinct for a new message that
+        happens to reuse the filename.
+        """
+        key = self._inbound_dedupe_key(data)
+        if key:
+            return key
+        try:
+            stamp = str(filepath.stat().st_mtime_ns)
+        except OSError:
+            stamp = ""
+        basis = "\x00".join([bridge, getattr(filepath, "name", ""),
+                              stamp,
+                              str(data.get("sender") or ""),
+                              str(data.get("text") or "")])
+        return "row-" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
+
+    def _command_executed(self, marker: str) -> bool:
+        """True if this command's effect already happened durably."""
+        return bool(marker) and (self.COMMAND_EXEC_PREFIX + marker) in self._dedup_map
+
+    def _mark_command_executed(self, marker: str) -> bool:
+        """Durably record that the command's side effects have run."""
+        if not marker:
+            return False
+        return self._record_seen_key(self.COMMAND_EXEC_PREFIX + marker)
+
+    def _record_dedupe_key(self, key: str) -> bool:
+        """Pre-stamp a dedupe_key as PENDING (handled-never-yet).
+
+        The pending entry suppresses nothing across a restart: only the
+        confirmed ``dk~`` entry (written by :meth:`_promote_dedupe_key`
+        when the pipeline completed) drops later copies. Loop-breaking
+        still holds, because the promotion happens between two sequential
+        poll files — a same-run loop-back copy sees the confirmed key.
+        """
         if not key:
-            return
-        self._record_seen_key(self.DEDUP_KEY_PREFIX + key)
+            return False
+        if not self._record_seen_key(self.DEDUP_PENDING_PREFIX + key):
+            logger.warning(
+                "dedupe key %r not recorded pending — the ledger is the "
+                "broken surface, the confirmation still has to land", key)
+            return False
+        return True
+
+    def _promote_dedupe_key(self, key: str) -> bool:
+        """Confirm a pending key: handled without exception.
+
+        One atomic CHECKED write (W2/L6): a failure rolls the in-memory map
+        back to the pending record and returns ``False``, so the funnel can
+        keep the row instead of unlinking a row whose bookkeeping is not
+        durable.
+        """
+        if not key:
+            return True
+        previous = self._dedup_map
+        self._dedup_map = {
+            k: v for k, v in previous.items()
+            if k != self.DEDUP_PENDING_PREFIX + key}
+        if not self._record_seen_key(self.DEDUP_KEY_PREFIX + key):
+            self._dedup_map = previous
+            logger.warning(
+                "cannot confirm dedupe key %r — the pending record stays and "
+                "the row is kept for the retry", key)
+            return False
+        return True
+
+    def _release_pending_dedupe_key(self, key: str) -> bool:
+        """Drop a pending key after a pipeline exception: the retry
+        re-stamps it (at-least-once across the crash)."""
+        if not key:
+            return True
+        return self._drop_pending(self.DEDUP_PENDING_PREFIX + key)
+
+    def _release_dispatched_id(self, raw_key: str) -> bool:
+        """Release a pending dispatched id after a pipeline exception (the
+        retry re-stamps it — no-loss mirror of the two-phase dedupe key)."""
+        if not raw_key:
+            return True
+        return self._drop_pending(self.DEDUP_ID_PENDING_PREFIX + raw_key)
+
+    def _drop_pending(self, pending_key: str) -> bool:
+        """Remove ONE pending record with a checked write + RAM rollback.
+
+        A failed release keeps the record in RAM *and* on disk (pending
+        suppresses nothing, so the retry path is unaffected either way).
+        """
+        previous = self._dedup_map
+        if pending_key not in previous:
+            return True
+        self._dedup_map = {k: v for k, v in previous.items()
+                           if k != pending_key}
+        if self._write_ledger():
+            return True
+        self._dedup_map = previous
+        logger.warning(
+            "pending record %r could not be released — it stays pending and "
+            "suppresses nothing", pending_key)
+        return False
 
     # ── Polling ─────────────────────────────────────────────────────
+
+    def _warn_unreadable_state(self) -> None:
+        """Rate-limited warning for the halted ingress (F03)."""
+        import time as _time
+        now = _time.monotonic()
+        last = getattr(self, "_unreadable_warn_ts", 0.0)
+        if now - last >= 60.0:
+            self._unreadable_warn_ts = now
+            logger.warning(
+                "ingress halted: unified_threads.json is unreadable or "
+                "corrupt — inbox rows stay untouched until the state is "
+                "repaired and reloaded")
 
     def _unlink_inbox_file(self, filepath: Path) -> None:
         """Remove a processed inbox file and its seen-marker.
@@ -277,6 +563,17 @@ class IngressMixin:
 
     async def _poll_all(self) -> None:
         """Check each bridge's inbox for new files."""
+        if (getattr(self, "_unified_state_unreadable", False)
+                or getattr(self, "_unified_replay_failed", False)):
+            # F03: the unified state file is unreadable (or a failed replay
+            # left the journal unconverged) — ingress is halted
+            # before any side effect. Processing a row would run the gates
+            # on an empty thread map (direct dispatch instead of the
+            # message's real mode) and then consume the inbox file. The
+            # bytes stay, no seen-marker is written, no receipt is emitted;
+            # only a rate-limited warning reports the halt.
+            self._warn_unreadable_state()
+            return
         for bridge in self._bridges:
             inbox_dir = self._bridge_dir / "inbox" / bridge
             if not inbox_dir.exists():
@@ -330,25 +627,47 @@ class IngressMixin:
                     with os.fdopen(fd, "r", encoding="utf-8") as fh:
                         raw = fh.read()
                     data = json.loads(raw)
-                except (json.JSONDecodeError, OSError) as e:
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
                     # do NOT mark seen — the file may be a torn read
                     # of a concurrent atomic write, or recover
                     # later. Retried on the next poll — up to
                     # PARSE_FAILURE_LIMIT attempts, after which the
                     # file is quarantined as *.corrupt (renamed, not
                     # deleted — content stays available for forensics) so
-                    # the *.json glob no longer picks it up. A permanently
-                    # corrupt file otherwise spams a warning every poll
-                    # (1s) forever.
+                    # the *.json glob no longer picks it up. An invalid
+                    # UTF-8 payload (UnicodeDecodeError) is a decode
+                    # failure like any other: it lands in the same bounded
+                    # retry/quarantine path instead of aborting the whole
+                    # poll cycle before later, valid files are reached.
                     n = self._parse_failures.get(key, 0) + 1
                     if n >= self.PARSE_FAILURE_LIMIT:
                         corrupt = filepath.with_suffix(
                             filepath.suffix + ".corrupt"
                         )
+                        # an existing quarantine file must keep its
+                        # content: pick a free sibling name instead of
+                        # overwriting the previous forensic copy
+                        bump = 1
+                        while corrupt.exists():
+                            corrupt = filepath.with_suffix(
+                                filepath.suffix + f".corrupt.{bump}")
+                            bump += 1
+                        renamed = False
                         try:
                             filepath.rename(corrupt)
+                            renamed = True
                         except OSError:
                             pass  # retried next poll
+                        if not renamed:
+                            # the quota is reached but the rename failed:
+                            # keep the counter and try again next poll —
+                            # the row is NOT marked done before its bytes
+                            # are safely parked
+                            self._parse_failures[key] = n
+                            logger.warning(
+                                "Quarantine rename failed — retrying next "
+                                "poll: %s", filepath)
+                            continue
                         self._parse_failures.pop(key, None)
                         self._seen_files.add(key)
                         logger.error(
@@ -394,6 +713,18 @@ class IngressMixin:
                         filepath, e,
                     )
                     continue
+                else:
+                    # N4: a normal return is NOT necessarily a completed
+                    # disposition — the funnel keeps the row on disk when a
+                    # checked P4/P5 write failed (mark or confirmation) and
+                    # returns with the row retained (§9.4 rows 4/6a/6b/6c).
+                    # The in-memory seen-marker must not tombstone such a
+                    # row: discard it so the next poll cycle retries.
+                    if filepath.exists():
+                        self._seen_files.discard(key)
+                        logger.warning(
+                            "Inbox row retained after processing — entry "
+                            "un-marked seen, retry next poll: %s", filepath)
 
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str

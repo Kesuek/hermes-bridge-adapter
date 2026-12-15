@@ -34,7 +34,7 @@ agent_instructions:                 # optional: context lines for the agent (nor
 
 ## Authz
 
-- `BRIDGE_ALLOWED_USERS` with **qualified** entries `<bridge>~<sender>` (legacy bare entries no longer match under exact-match). Three-source cascade: profile `.env` (primary, multiplex) → `platforms.bridge-adapter.extra.allowed_users` (config.yaml — overrides the env at the adapter level!) → defaults. Keep both in sync.
+- `BRIDGE_ALLOWED_USERS` with **qualified** entries `<bridge>~<sender>` (exact per-bridge match). Bare entries (e.g. `alice`) keep the LEGACY cross-bridge tolerance from the 2.0.x line — they still match the sender on ANY bridge, so use them only while migrating; prefer qualified entries. Three-source cascade: profile `.env` (primary, multiplex) → `platforms.bridge-adapter.extra.allowed_users` (config.yaml — overrides the env at the adapter level!) → defaults. Keep both in sync. **Trust boundary:** the peer's RELAY-VERIFIED identity is the security principal of a digest bundle; the per-entry `sender` lines in bundle text are wrapper-attributed display claims — never re-authorized per message. Per-sender isolation ⇒ separate bridges.
 - **Auth before buffer on every path** — unauthorized traffic is never buffered; it falls through to the gateway gate.
 
 ## Adaptive buffer (core, all unified modes)

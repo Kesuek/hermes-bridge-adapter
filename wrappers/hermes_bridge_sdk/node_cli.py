@@ -2,9 +2,8 @@
 
 Repo-side counterpart of the deployed a2a-wrapper's relay transport (the
 wrapper itself is node-specific and lives outside this repo). Historically
-the wrapper hardcoded ``NODE_CLI`` to the pre-rename venv binary
-(``~/projects/iowap-node/.venv/bin/node-cli``); when the venv was rebuilt
-(2026-12-02) the binary became ``iowap-cli`` and every relay task submit
+the wrapper hardcoded ``NODE_CLI`` to the pre-rename venv binary; when
+it was renamed to ``iowap-cli``, every relay task submit
 died as FileNotFoundError — logged "(retryable)" but never retried, while
 the sent.log row already claimed delivery (live finding 2026-12-08).
 This module owns the three reusable pieces:
@@ -52,7 +51,10 @@ NODE_YAML_KEY = "node_cli_path"
 DEFAULT_NODE_YAML = Path.home() / ".relay" / "node.yaml"
 
 #: the pre-rename hardcoded default — last resort only (stale-binary trap)
-LEGACY_NODE_CLI = str(Path.home() / "projects" / "iowap-node" / ".venv" / "bin" / "node-cli")
+# The pre-rename fallback binary (a personal venv path) never belonged in
+# a public tree — the chain ends at node.yaml; without env or node.yaml
+# the resolution returns an EMPTY path and submit fails loud.
+LEGACY_NODE_CLI = ""
 
 DEFAULT_SUBMIT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
@@ -97,11 +99,33 @@ def _parse_node_yaml_cli(text: str) -> str:
     if value and value[0] in "\"'":
         quote = value[0]
         end = value.find(quote, 1)
-        if end != -1:
-            return value[1:end]
-        return ""  # unterminated quote -> unusable
+        if end == -1:
+            return ""  # unterminated quote -> unusable
+        raw_rest = value[end + 1:]
+        rest = raw_rest.strip()
+        if rest and not (raw_rest[0] in " \t" and rest.startswith("#")):
+            return ""  # trailing junk after the quoted scalar -> corrupt
+        return value[1:end]
     # unquoted: everything up to ' #' is the value
     value = value.split(" #", 1)[0].strip()
+    if not value:
+        return ""
+    # YAML scalar typing: an unquoted null/bool scalar is NOT a path token
+    if value.lower() in {"null", "~", "true", "false", "yes", "no",
+                         "on", "off"}:
+        return ""
+    if value.replace(".", "", 1).replace("+", "", 1).replace("-", "", 1) \
+            .isdigit():
+        return ""  # numeric YAML scalar, not a path token
+    # A binary reference is a single token: an absolute path (``/...``), a
+    # home-relative path (``~/...``), a relative path (``./bin/...``) or a
+    # plain executable NAME resolved via PATH (``iowap-cli``). Anything with
+    # whitespace or leftover broken-YAML structure ('[', '{', '-') is
+    # corrupt content, not a path — fall through loudly instead of guessing.
+    if any(ch.isspace() for ch in value):
+        return ""
+    if value[0] in "[{" or value.startswith("-"):
+        return ""
     return value
 
 
@@ -114,13 +138,13 @@ def resolve_node_cli(
     Source chain (first non-empty wins):
       1. ``A2A_NODE_CLI`` env (ops lever, systemd unit)             -> "env"
       2. ``~/.relay/node.yaml`` ``node_cli_path`` (relay-written)   -> "node_yaml"
-      3. the legacy pre-rename default (stale-binary trap!)         -> "legacy"
+      3. nothing (no env, no node.yaml, legacy default removed)     -> "none"
 
     Tolerant by design: a missing node.yaml, a corrupt document or a key
     without a usable value all fall through to the next source — the
     resolution must never break wrapper startup. Callers log the returned
-    provenance at startup and should flag ``source == "legacy"`` loudly
-    (that chain member is the known-dead stale-binary case).
+    provenance at startup; an empty path means unresolved and the next
+    submit fails loud (set ``A2A_NODE_CLI`` or write ``node.yaml``).
 
     ``node_yaml=None`` uses :data:`DEFAULT_NODE_YAML`; tests pass an
     explicit path.
@@ -138,9 +162,15 @@ def resolve_node_cli(
         text = ""
     cli = _parse_node_yaml_cli(text)
     if cli:
+        # a ``~/...`` value is the relay writer's home-relative shorthand:
+        # expand it against the process HOME (the stored value stays as
+        # written); relative paths are resolved against the process cwd at
+        # submit time and bare names via PATH
+        if cli.startswith("~"):
+            cli = os.path.expanduser(cli)
         return cli, "node_yaml"
 
-    return LEGACY_NODE_CLI, "legacy"
+    return LEGACY_NODE_CLI, "none"
 
 
 def submit_stage(
