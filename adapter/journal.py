@@ -494,9 +494,23 @@ class FlushJournal:
         for batch in batches:
             if batch["bid"] in skip:
                 continue
-            euids = {e.get("euid") for e in batch.get("entries") or []
-                     if isinstance(e, dict) and e.get("euid")}
-            if euids and euids <= covered:
+            entries = batch.get("entries")
+            if not isinstance(entries, list) or not entries:
+                continue
+            euids = set()
+            fully_covered = True
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    fully_covered = False
+                    break
+                euid = entry.get("euid")
+                if not isinstance(euid, str) or not euid:
+                    # Unknown identity: one id-less entry makes the whole
+                    # batch unprovable — never retire an unproven entry.
+                    fully_covered = False
+                    break
+                euids.add(euid)
+            if fully_covered and euids <= covered:
                 victims.append(batch["bid"])
         if not victims:
             return True

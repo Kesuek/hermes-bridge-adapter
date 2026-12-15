@@ -397,6 +397,39 @@ def test_j8_ignores_batches_without_entry_ids(tmp_path):
     assert {b["bid"] for b in _batches(a)} == {delivered, legacy}
 
 
+def test_j8_never_retires_a_batch_with_an_uncovered_id_less_entry(tmp_path):
+    """N2: only a FULLY proven euid cover retires a batch. Regression for J8
+    filtering id-less entries out of the subset proof: a victim carrying a
+    covered euid plus an uncovered id-less legacy entry counted as a subset
+    and was deleted, so the UNCOVERED message was lost on restart.
+
+    Evidence boundary: the mixed durable precondition is constructed
+    directly through the journal API (one delivered batch with the covering
+    euid, one victim mixing that euid with an id-less entry) because no live
+    interleaving producing it was proven; the real J8 method and the real
+    restart replay are exercised on that state.
+    """
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, buffer=[])
+    covered = _entry("covered", euid="same")
+    delivered = a._journal_flush("team", [dict(covered)], 25.0, "imsg")
+    victim = a._journal_flush("team", [dict(covered), _entry("UNCOVERED")],
+                              25.0, "imsg")
+    a._journal_transfer(victim)              # unowned sibling batch
+    assert a._journal_mark_delivered(delivered)
+    assert a._journal_supersede(delivered) is True
+
+    batches = _batches(a)
+    assert {b["bid"] for b in batches} == {delivered, victim}
+    kept = next(b for b in batches if b["bid"] == victim)
+    assert [e["text"] for e in kept["entries"]] == ["covered", "UNCOVERED"]
+
+    b = _restart(a)
+    b._load_unified_threads()
+    texts = [e.get("text") for e in _disk_buffer(b)]
+    assert "UNCOVERED" in texts and "covered" in texts
+
+
 # ── independent pop fault (§9.4 row 8) ───────────────────────────────
 
 
