@@ -102,6 +102,10 @@ class InboxTransaction:
         # F02: a /unified command row — its side effects are gated on the
         # durable confirmation and the funnel owns its unlink.
         self.command_row: bool = False
+        # F11: (thread, euid) of a frequency ledger copy persisted before
+        # the gateway accepted the turn — an abort takes exactly that
+        # occurrence back.
+        self.dispatch_undo = None
 
     # ── P0: pending ledger stamps ─────────────────────────────────────
 
@@ -190,7 +194,39 @@ class InboxTransaction:
     def abort(self) -> None:
         """F2: release the call's pendings, re-arm the batch, re-raise."""
         self._release()
+        self._undo_dispatch()
         self._rearm()
+
+    def _undo_dispatch(self) -> None:
+        """F11: take back the pre-handoff frequency ledger copy of this row.
+
+        Scoped to the exact euid (never a full snapshot over interim
+        entries): the failed turn does not count toward the frequency and
+        leaves no ``dispatched: true`` record behind. A failed persist
+        rolls RAM back — the retry reconciles via the ledger copy then.
+        """
+        info, self.dispatch_undo = self.dispatch_undo, None
+        if not info:
+            return
+        name, euid = info
+        owner = self._owner
+        if not euid or name not in owner._unified_threads:
+            return
+        st = owner._adaptive_state(name)
+        buf = st.get("buffer") or []
+        remaining = [
+            m for m in buf
+            if not (isinstance(m, dict) and m.get("euid") == euid
+                    and m.get("dispatched") is True)
+        ]
+        if len(remaining) == len(buf):
+            return
+        st["buffer"] = remaining
+        if not owner._save_unified_threads():
+            st["buffer"] = buf
+            logger.warning(
+                "frequency ledger copy %s could not be taken back — the "
+                "retry keeps its durable record", euid)
 
     # ── P5: ordered confirmations ─────────────────────────────────────
 

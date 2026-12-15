@@ -412,7 +412,7 @@ class UnifiedMixin:
 
     async def _relay_to_other_members(
         self, unified_name: str, source_bridge: str, sender_name: str, text: str,
-        dedupe_key: str = "",
+        dedupe_key: str = "", progress_key: str = "",
     ) -> None:
         """Mirror an inbound unified-thread message to the OTHER member bridges.
 
@@ -451,10 +451,60 @@ class UnifiedMixin:
             return
         relay_text = f"[{sender_name}] {text}"
         meta = {"dedupe_key": dedupe_key} if dedupe_key else None
+        # F10: per-target relay progress, keyed by the logical message
+        # identity (dedupe_key). A retry of the same message (e.g. after a
+        # failed checked state write further down the pipeline) must not
+        # emit a second outbox copy to a target that already got one — a
+        # stable key alone does not stop a second visible message.
+        pkey = str(progress_key or dedupe_key)
+        done = set(
+            (self._relay_progress_load().get(pkey) or []) if pkey else []
+        )
         for mb, mc in targets:
+            target = f"{mb}~{mc}"
+            if pkey and target in done:
+                continue
             await self._write_outbox(
-                mb, f"{mb}~{mc}", text=relay_text, metadata=meta,
+                mb, target, text=relay_text, metadata=meta,
             )
+            if pkey:
+                self._relay_progress_note(pkey, target)
+
+    RELAY_PROGRESS_FILE = "relay_progress.json"
+
+    def _relay_progress_path(self):
+        return (self._bridge_dir / self.RELAY_PROGRESS_FILE
+                if self._bridge_dir else None)
+
+    def _relay_progress_load(self) -> dict:
+        """Durable per-target relay progress (W3-tolerant read: a corrupt
+        progress file yields an empty map — at worst one repeated mirror,
+        never a lost message)."""
+        p = self._relay_progress_path()
+        if not p or not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _relay_progress_note(self, dedupe_key: str, target: str) -> bool:
+        """Record one delivered relay copy (checked atomic write)."""
+        p = self._relay_progress_path()
+        if not p:
+            return True
+        data = self._relay_progress_load()
+        targets = data.setdefault(dedupe_key, [])
+        if not isinstance(targets, list):
+            targets = data[dedupe_key] = []
+        if target not in targets:
+            targets.append(target)
+        # bound the map: keep the newest 500 logical messages
+        if len(data) > 500:
+            for k in list(data)[:-500]:
+                data.pop(k, None)
+        return bool(self._atomic_write_json(p, data))
 
     async def _send_reply(self, bridge: str, data: dict, message: str) -> None:
         """Write an outbox reply to the sender of a ``/unified`` command.

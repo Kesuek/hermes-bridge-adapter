@@ -220,15 +220,25 @@ class QuarantineStore:
             logger.warning("Cannot record a quarantine decision: %s", e)
             return False
         changed = False
+        conflict = False
         for record in records:
             if record.get("qid") != qid:
                 continue
-            if record.get("decision") is not None:
-                continue          # a recorded decision is never re-decided
+            existing = record.get("decision")
+            if existing is not None:
+                # a recorded decision is never re-decided: an identical
+                # repeat is an idempotent success, a DIFFERENT outcome is
+                # a conflict (False — the first decision stays untouched)
+                if (isinstance(existing, dict)
+                        and existing.get("outcome") != outcome):
+                    conflict = True
+                continue
             record["decision"] = {
                 "outcome": outcome, "note": str(note), "ts": time.time(),
             }
             changed = True
+        if conflict:
+            return False
         if not changed:
             return any(r.get("qid") == qid for r in records)
         return self._write(records)

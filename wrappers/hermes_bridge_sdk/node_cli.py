@@ -106,10 +106,14 @@ def _parse_node_yaml_cli(text: str) -> str:
     value = value.split(" #", 1)[0].strip()
     if not value:
         return ""
-    # A binary PATH is a single token starting with '/' (or '~'). Anything
-    # else (e.g. leftover broken-YAML brackets with whitespace) is corrupt
-    # content, not a path — fall through loudly instead of guessing.
-    if any(ch.isspace() for ch in value) or value[0] not in "/~":
+    # A binary reference is a single token: an absolute path (``/...``), a
+    # home-relative path (``~/...``), a relative path (``./bin/...``) or a
+    # plain executable NAME resolved via PATH (``iowap-cli``). Anything with
+    # whitespace or leftover broken-YAML structure ('[', '{', '-') is
+    # corrupt content, not a path — fall through loudly instead of guessing.
+    if any(ch.isspace() for ch in value):
+        return ""
+    if value[0] in "[{" or value.startswith("-"):
         return ""
     return value
 
@@ -147,6 +151,12 @@ def resolve_node_cli(
         text = ""
     cli = _parse_node_yaml_cli(text)
     if cli:
+        # a ``~/...`` value is the relay writer's home-relative shorthand:
+        # expand it against the process HOME (the stored value stays as
+        # written); relative paths are resolved against the process cwd at
+        # submit time and bare names via PATH
+        if cli.startswith("~"):
+            cli = os.path.expanduser(cli)
         return cli, "node_yaml"
 
     return LEGACY_NODE_CLI, "none"

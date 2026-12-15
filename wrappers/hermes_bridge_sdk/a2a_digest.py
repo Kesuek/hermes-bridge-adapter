@@ -169,7 +169,11 @@ def _peer_state_ok(st: dict) -> bool:
     machine state dict (state, buffer + both numeric ts ledger keys and the
     window/cooldown bounds) and every buffer entry's ``ts``/``sender``/``text``.
     """
-    if not isinstance(st.get("state"), str):
+    if st.get("state") not in ("active", "digesting"):
+        # the A2A machine uses exactly these two states (the
+        # ``_fresh_peer_state`` writer set); any other string — ``broken``
+        # included — is a schema violation, never a state the machine
+        # could ever leave
         return False
     for key in ("last_msg_ts", "last_inbound_ts", "digest_until",
                 "cooldown_until"):
@@ -909,6 +913,13 @@ class A2aDigest:
         overwriting that other occurrence.
         """
         inbox_dir = (self._bridge_dir or Path()) / "inbox" / self._bridge
+        registry = self._load_recovery_ids()
+        if registry is None:
+            return ""            # registry unreadable: publishing is refused
+        allocated = registry.get(entry_id)
+        if allocated:
+            return allocated     # reserved once — stable forever
+        taken = set(registry.values())
         legacy_stem = _legacy_file_safe(entry_id)
         legacy_id = f"{_RECOVERED_PREFIX}{legacy_stem}"
         # Ambiguity screen: another known recovery identity may collapse
@@ -919,25 +930,83 @@ class A2aDigest:
         ambiguous = any(
             other != entry_id and _legacy_file_safe(other) == legacy_stem
             for other in known)
-        if not ambiguous and self._legacy_name_fits(legacy_id):
+        if not ambiguous and legacy_id not in taken \
+                and self._legacy_name_fits(legacy_id):
             # Upgrade-stable identity: a pre-revision run wrote every
             # recovery entry under its lossy stem, so the legacy id is the
             # dedupe key that may already sit in the core ledger. Adopting
             # it for the (unambiguous) identity — whether or not the
             # pre-upgrade inbox file still exists — keeps the key stable
-            # across the upgrade, including after the file was consumed.
+            # across the upgrade. The reservation is durable BEFORE the
+            # publish, so a later identity on the same lossy stem (even
+            # after this file was consumed and the source cleaned up) can
+            # never claim it again.
+            self._reserve_recovery_id(entry_id, legacy_id, registry)
             return legacy_id
         stem = _file_safe(entry_id)
         msg_id = f"{_RECOVERED_PREFIX}{stem}"
         target = inbox_dir / f"{msg_id}.json"
-        if target.exists() and not self._inbox_payload_matches(
-                target, msg_id, peer, text):
-            alt_stem = f"~c{stem}"
-            if len(alt_stem) > _MAX_STEM_CHARS:
-                alt_stem = (f"{_HASH_ESCAPE}"
-                            + hashlib.sha256(entry_id.encode("utf-8")).hexdigest())
-            msg_id = f"{_RECOVERED_PREFIX}{alt_stem}"
+        if msg_id in taken or (target.exists() and not self._inbox_payload_matches(
+                target, msg_id, peer, text)):
+            # a reserved or occupied stem belongs to another occurrence:
+            # take the hash fallback (disjoint from both the legacy namespace
+            # — its mapper rewrites ``~`` — and the percent-escape namespace)
+            msg_id = (f"{_RECOVERED_PREFIX}{_HASH_ESCAPE}"
+                      + hashlib.sha256(entry_id.encode("utf-8")).hexdigest())
+        self._reserve_recovery_id(entry_id, msg_id, registry)
         return msg_id
+
+    def _recovery_ids_path(self) -> Optional[Path]:
+        """Durable allocation registry: stable identity -> inbox id (F15)."""
+        base = (self._bridge_dir or Path()) / STATE_DIR_NAME
+        if self._bridge == "a2a":
+            return base / "a2a_digest_recovery_ids.json"
+        return base / f"{self._bridge}_a2a_digest_recovery_ids.json"
+
+    def _load_recovery_ids(self) -> Optional[dict]:
+        """Read the allocation registry; ``None`` = unreadable/corrupt (W3)."""
+        path = self._recovery_ids_path()
+        try:
+            raw = path.read_text("utf-8")
+        except FileNotFoundError:
+            return {}
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning(
+                "a2a digest: recovery id registry unreadable (%s) — "
+                "publishing refused", e)
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError as e:
+            logger.warning(
+                "a2a digest: recovery id registry corrupt (%s) — "
+                "publishing refused", e)
+            return None
+        if not isinstance(data, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in data.items()):
+            logger.warning(
+                "a2a digest: recovery id registry schema mismatch — "
+                "publishing refused")
+            return None
+        return data
+
+    def _reserve_recovery_id(self, entry_id: str, msg_id: str,
+                             registry: dict) -> bool:
+        """Durably reserve one identity -> inbox id BEFORE the publish."""
+        updated = dict(registry)
+        updated[entry_id] = msg_id
+        path = self._recovery_ids_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_private(path, json.dumps(
+                updated, ensure_ascii=False, sort_keys=True))
+        except OSError as e:
+            logger.warning(
+                "a2a digest: recovery id registry write failed (%s) — the "
+                "allocation stays in process memory only", e)
+            return False
+        return True
 
     def _recovery_identities(self) -> set:
         """All recovery identities reachable in the pending sources.
@@ -1004,8 +1073,15 @@ class A2aDigest:
         entry_id = str(entry.get("id") or "").strip()
         # a stamped synthetic identity carries colons; the inbox file stem is
         # the payload id, so it has to stay filesystem-safe and stable
-        msg_id = (self._recovered_message_id(entry_id, peer, text) if entry_id
-                  else _bundle_id(peer, text))
+        if entry_id:
+            msg_id = self._recovered_message_id(entry_id, peer, text)
+            if not msg_id:
+                logger.warning(
+                    "a2a digest: recovery id unavailable for %r — publish "
+                    "refused", entry_id)
+                return None
+        else:
+            msg_id = _bundle_id(peer, text)
         chat_type = str(entry.get("chat_type") or "").strip() or "direct"
         lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
         path = self._write_bundle_file(
@@ -1068,7 +1144,7 @@ class A2aDigest:
             if not isinstance(entry, dict):
                 raise OSError(
                     "emissions entry schema mismatch — refuse to overwrite")
-            if (not isinstance(entry.get("text"), str) or not entry["text"]
+            if (not isinstance(entry.get("text"), str)
                     or not isinstance(entry.get("sender"), str)
                     or not _is_number(entry.get("ts"))):
                 raise OSError(
@@ -1160,6 +1236,20 @@ class A2aDigest:
         if not records:
             return set(), set()
         states = self._all_states()
+        if getattr(self, "_state_unreadable", False):
+            # F17: the state file is unreadable, so the loaded "empty"
+            # state is NOT truth — an empty buffer would make every record
+            # look obsolete and retire the only readable copy of the
+            # bundle entries. Keep the ledger byte-identical and block the
+            # affected peers until the state is repaired.
+            logger.warning(
+                "a2a digest: state file unreadable — emission records kept "
+                "unchanged, affected peers blocked until repaired")
+            blocked = {str(r.get("peer") or "") for r in records
+                       if r.get("peer")}
+            queued = {str(e.get("id") or "") for r in records
+                      for e in (r.get("entries") or [])}
+            return blocked, queued
         remaining: list = []
         changed = False
         trimmed: list = []

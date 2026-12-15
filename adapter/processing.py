@@ -21,6 +21,7 @@ Directory structure::
 
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -760,8 +761,16 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         # the ledger saw/notes it, so a later loop-back hop is dropped.
         mirror_key = inbound_dedupe_key or self._mint_dedupe_key(gateway_msg_id)
         receipt_key = mirror_key
+        # F10: the relay-progress identity is stable per inbox occurrence
+        # (the dedupe_key if the row carries one, else a hash over the
+        # bridge + the inbox row path) so a retry of the SAME row skips the
+        # targets it already mirrored
+        relay_progress_key = inbound_dedupe_key or (
+            "row-" + hashlib.sha256(
+                f"{bridge}|{filepath}".encode("utf-8")).hexdigest()[:16])
         await self._relay_to_other_members(
             unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
+            progress_key=relay_progress_key,
         )
         # Unified thread modes : the thread's ``mode`` field controls
         # the dispatch behavior of all member messages. ``participant`` (the
@@ -1010,6 +1019,19 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                 unified_name, bid, pre, profile["digest_window"])
             return detail, None
         if act == "dispatch":
+            # F11: the frequency ledger copy (dispatched: true) was
+            # persisted BEFORE the gateway accepts the turn. Remember its
+            # euid so an abort takes back exactly this occurrence (never a
+            # full old snapshot over interim entries) — a failed turn must
+            # not count toward the frequency.
+            undo_euid = None
+            for m in reversed(st.get("buffer") or []):
+                if (isinstance(m, dict) and m.get("dispatched") is True
+                        and m.get("mid") == qualified_mid):
+                    undo_euid = m.get("euid")
+                    break
+            if undo_euid:
+                self._txn().dispatch_undo = (unified_name, undo_euid)
             return text, None
         # act == "buffer": the buffered copy is DURABLE once this checked
         # persist succeeded — stage the id confirmation in front of the
