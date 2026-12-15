@@ -237,12 +237,34 @@ class IngressMixin:
                        if self._is_pending_key(k)}
             confirmed = sorted(
                 ((k, v) for k, v in pruned.items()
-                 if not self._is_pending_key(k)),
+                 if not self._is_pending_key(k) and k != raw_key),
                 key=lambda kv: self._ledger_ts(kv[1]),
                 reverse=True,
             )
-            room = max(0, cap - len(pending))
-            pruned = {**dict(confirmed[:room]), **pending}
+            if self._is_pending_key(raw_key):
+                # Pending records are never pruned by cap (L7).
+                room = max(0, cap - len(pending))
+                kept = dict(confirmed[:room])
+                kept.update(pending)
+            else:
+                # N5: the confirmed record being written is NEVER evicted
+                # by its own cap prune — a True return promises the
+                # confirmation is durable. Reserved first, then the oldest
+                # confirmed records make room; pending records stay (L7),
+                # so when pendings already fill the cap the ledger holds
+                # them plus this one new confirmation.
+                room = max(0, cap - len(pending) - 1)
+                kept = dict(confirmed[:room])
+                kept[raw_key] = pruned[raw_key]
+                kept.update(pending)
+            pruned = kept
+        if raw_key not in pruned:
+            # Defensive: never claim success for a key the write would not
+            # carry; the caller keeps the row for the retry.
+            logger.warning(
+                "ledger record %r cannot be retained under the cap — "
+                "nothing written", raw_key)
+            return False
         self._dedup_map = pruned
         if self._write_ledger():
             return True

@@ -421,3 +421,63 @@ def test_a_failed_drop_bookkeeping_keeps_the_row(tmp_path):
     assert row.exists()                          # kept for the next re-poll
     assert "pi~imsg~m9" in a._dedup_map          # pending, not confirmed
     assert handed.await_count == 0
+
+
+# ── N5: cap pressure never evicts the confirmation being written ─────
+
+
+def test_cap_pressure_never_evicts_the_confirmation_being_written(tmp_path):
+    """N5/L6: when pending records already fill DEDUP_CAP, a promotion
+    must not write the confirmed key only to evict it in the same cap
+    prune. The confirmed result has to be durable in the ledger before
+    the row may be unlinked; a fresh adapter must see the duplicate and
+    drop it without a second handoff."""
+    a = _make_adapter(tmp_path)
+    _seed_thread(a)
+    a.DEDUP_CAP = 2
+    now = time.time()
+    a._dedup_map = {"pi~other~1": {"ts": now}, "pi~other~2": {"ts": now}}
+    assert a._write_ledger()
+    handed = AsyncMock()
+    a.handle_message = handed
+    data, row = _row(a, "m1")
+
+    asyncio.run(a._poll_all())
+
+    assert handed.await_count == 1
+    assert not row.exists()
+    on_disk = _ledger(a)
+    assert "imsg~m1" in on_disk                   # confirmation is durable
+    assert "pi~other~1" in on_disk                # L7: pendings never pruned
+    assert "pi~other~2" in on_disk
+
+    b = _restart(a)
+    b.DEDUP_CAP = 2
+    b._reconcile_registry_sync()
+    b._load_unified_threads()
+    b._is_user_allowed = lambda bridge, uid: True
+    again = AsyncMock()
+    b.handle_message = again
+    row.write_text(json.dumps(data), encoding="utf-8")
+    asyncio.run(b._poll_all())
+
+    assert again.await_count == 0                 # duplicate dropped, no turn
+    assert not row.exists()
+
+
+def test_promotion_at_cap_keeps_pendings_and_the_new_confirmation(tmp_path):
+    """N5 direct pin: the promotion returns True only when the confirmed
+    key is actually in RAM and on disk."""
+    a = _make_adapter(tmp_path)
+    a.DEDUP_CAP = 2
+    now = time.time()
+    a._dedup_map = {"pi~other~1": {"ts": now}, "pi~other~2": {"ts": now},
+                    "pi~imsg~m1": {"ts": now}}
+    assert a._write_ledger()
+
+    assert a._promote_dispatched_id("imsg~m1") is True
+
+    on_disk = _ledger(a)
+    assert "imsg~m1" in on_disk
+    assert "imsg~m1" in a._dedup_map
+    assert "pi~other~1" in on_disk and "pi~other~2" in on_disk
