@@ -44,9 +44,11 @@ Legacy migration: if the state file does not exist yet but the pre-P3
 core's ``<bridge_dir>/a2a_digest_states.json`` does, its in-flight buffers
 are adopted per-peer (read-only — the legacy file is left untouched). The
 pre-P3 core's crash-safe outbox ``a2a_pending_bundles.json`` is recovered by
-:meth:`A2aDigest.take_legacy_pending` (file renamed ``*.recovered`` on take,
-entries returned for the wrapper to re-write as bundle inbox files —
-at-least-once, deterministic ids).
+:meth:`A2aDigest.take_legacy_pending`: the outbox is absorbed into the
+``*.recovered`` tombstone in one atomic write (each entry stamped with its
+durable recovery identity) and only then unlinked, so a crash at any point
+converges on the next take; entries are returned for the wrapper to re-write
+as bundle inbox files (at-least-once, deterministic ids).
 """
 
 import hashlib
@@ -86,6 +88,14 @@ LEGACY_CORE_PENDING_FILE_NAME = "a2a_pending_bundles.json"
 RECENT_IDS_LIMIT = 256  # bounded idempotency/disposition rings
 EMISSIONS_FILE_NAME = "a2a_digest_emissions.json"
 EMISSIONS_LIMIT = 50  # bounded ledger: the last N emitted bundle records
+
+# Recovery identities. ``a2a_digest_`` prefixes both the live bundle id and
+# the DEPRECATED single-hash progress id of the pre-revision re-write; the
+# synthetic per-entry id carries its source scope and 1-based file ordinal.
+LEGACY_PROGRESS_PREFIX = "a2a_digest_"
+SYN_ID_PREFIX = "syn"
+MAIN_SCOPE = "main"
+TOMB_SCOPE = "tomb"
 
 _HEADER = "[a2a digest: {n} messages from {peer}]"
 
@@ -135,22 +145,87 @@ def _bundle_id(peer: str, text: str, basis: str = "") -> str:
     byte-identical DISPLAYED text stay distinct (minute-level display
     resolution alone is not enough)."""
     digest = hashlib.sha256(f"{peer}|{text}|{basis}".encode("utf-8")).hexdigest()
-    return f"a2a_digest_{digest[:12]}"
+    return f"{LEGACY_PROGRESS_PREFIX}{digest[:12]}"
+
+
+def _is_number(value) -> bool:
+    """A JSON number (``bool`` is one to Python but not to the schema)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _legacy_progress_id(peer, text) -> str:
+    """The DEPRECATED single-hash recovery identity, computed exactly as the
+    stock re-write computed it: ``a2a_digest_`` plus the first 12 hex
+    characters of SHA-256 over the UTF-8 bytes of ``peer|text|`` — the
+    trailing separator is always part of the hashed string — with both
+    fields run through ``str(...).strip()`` first. A stripped-empty peer or
+    text derives NO id (the stock identity is undefined there), so such an
+    entry can never match old progress and stays unconfirmed."""
+    peer = str(peer or "").strip()
+    text = str(text or "").strip()
+    if not peer or not text:
+        return ""
+    digest = hashlib.sha256(f"{peer}|{text}|".encode("utf-8")).hexdigest()
+    return f"{LEGACY_PROGRESS_PREFIX}{digest[:12]}"
+
+
+def _syn_identity(scope: str, ordinal: int, entry: dict) -> str:
+    """Per-entry synthetic recovery id for a legacy entry that carries none:
+    ``syn:<ordinal>:<sha256(scope|peer|text)[:16]>``. ``ordinal`` is the
+    entry's 1-based position in its SOURCE file, whose order is frozen (the
+    engine never rewrites a source), so the id survives every restart — two
+    id-less twins at different ordinals are two occurrences, not one."""
+    payload = (f"{scope}|{str(entry.get('peer') or '')}"
+               f"|{str(entry.get('text') or '')}")
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return f"{SYN_ID_PREFIX}:{ordinal}:{digest}"
+
+
+def _entry_identity(entry: dict, scope: str, ordinal: int) -> str:
+    """Recovery identity of one stored bundle: its explicit id (which an
+    earlier merge may have stamped) or the synthetic per-entry id."""
+    explicit = str(entry.get("id") or "").strip()
+    return explicit or _syn_identity(scope, ordinal, entry)
+
+
+def _syn_identity_consistent(identity: str, entry: dict) -> bool:
+    """A stamped synthetic id must still describe its entry's content: an
+    entry edited in place can no longer be re-written under that id, so
+    recovery blocks instead of shipping changed data. The hash is
+    scope-dependent, so both scopes an entry can come from are accepted."""
+    parts = str(identity).split(":")
+    if (len(parts) != 3 or parts[0] != SYN_ID_PREFIX
+            or not parts[1].isdigit()):
+        return True  # not one of our synthetic ids
+    return any(parts[2] == _syn_identity(scope, 0, entry).rsplit(":", 1)[1]
+               for scope in (MAIN_SCOPE, TOMB_SCOPE))
 
 
 def _entry_recovery_id(entry: dict) -> str:
-    """Stable recovery identity for a legacy pending entry: its explicit
-    id, or — for the pre-P3 format that carries none — the same
-    deterministic bundle hash the re-write mints (peer+text)."" only when
-    the entry is not recoverable at all (no peer/text)."""
+    """Recovery identity carried by an entry dict the wrapper hands back:
+    its explicit id, else the DEPRECATED single content hash (a bare entry
+    that never went through a merge has no scope/ordinal to stamp against)."""
     entry_id = str(entry.get("id") or "").strip()
     if entry_id:
         return entry_id
-    peer = str(entry.get("peer") or "").strip()
-    text = str(entry.get("text") or "").strip()
-    if peer and text:
-        return _bundle_id(peer, text)
-    return ""
+    return _legacy_progress_id(entry.get("peer"), entry.get("text"))
+
+
+def _head_digest(entries: list) -> str:
+    """sha256 over the canonical serialization of the absorbed main prefix:
+    the E7 head record. Stable across restarts because the file order and
+    the entry bytes are frozen (the engine never writes main)."""
+    canonical = json.dumps(entries, sort_keys=True, ensure_ascii=False,
+                           separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _file_safe(value: str) -> str:
+    """Filesystem-safe form of an identity for an inbox file name: a
+    synthetic id carries colons. The payload id and the file stem stay one
+    value, so the core's dedupe always sees a stable id."""
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in value)
+
 
 def _entry_sig(e: dict) -> tuple:
     """Comparable signature of one buffer entry (id, full ts, sender, text)."""
@@ -492,20 +567,24 @@ class A2aDigest:
         untouched (they are data, not an empty list)."""
         if not ids or self._bridge_dir is None:
             return
-        tomb = (self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME).with_name(
-            LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
-        parsed = self._parse_pending_file(tomb) if tomb.exists() else None
-        if not parsed:
+        _main, tomb = self._pending_paths()
+        if not tomb.exists():
             return  # absent or corrupt: nothing durable to advance
-        bundles, rec = parsed
-        bundle_ids = {_entry_recovery_id(b) for b in bundles}
-        new = [i for i in ids if i and i in bundle_ids and i not in rec]
+        doc = self._read_pending_doc(tomb)
+        if doc is None:
+            return
+        identities = {
+            _entry_identity(bundle, TOMB_SCOPE, ordinal)
+            for ordinal, bundle in enumerate(doc["bundles"], start=1)
+        }
+        confirmed = set(doc["recovered"])
+        new = [i for i in ids if i and i in identities and i not in confirmed]
         if not new:
             return
-        rec.extend(new)
+        doc["recovered"] = self._migrate_progress(
+            doc["recovered"] + new, doc["bundles"])
         try:
-            write_private(tomb, json.dumps(
-                {"bundles": bundles, "recovered": rec}, ensure_ascii=False))
+            self._write_pending_doc(tomb, doc)
         except OSError as e:
             logger.warning(
                 "a2a digest: tombstone progress write failed (%s) — "
@@ -618,7 +697,10 @@ class A2aDigest:
                 "the owning engine handles it)", entry_bridge)
             return None
         entry_id = str(entry.get("id") or "").strip()
-        msg_id = f"a2a_digest_recovered_{entry_id}" if entry_id else _bundle_id(peer, text)
+        # a stamped synthetic identity carries colons; the inbox file stem is
+        # the payload id, so it has to stay filesystem-safe and stable
+        msg_id = (f"a2a_digest_recovered_{_file_safe(entry_id)}" if entry_id
+                  else _bundle_id(peer, text))
         chat_type = str(entry.get("chat_type") or "").strip() or "direct"
         lines = max(0, len(text.splitlines()) - 1)  # header line + N entries
         path = self._write_bundle_file(
@@ -644,7 +726,49 @@ class A2aDigest:
         return base / f"{self._bridge}_{EMISSIONS_FILE_NAME}"
 
     @staticmethod
-    def _read_emission_records(path: Path) -> list:
+    def _validate_emission_record(record) -> None:
+        """One emissions record, nested-strict (E2/E3): raises ``OSError`` on
+        ANY violation so the caller fails closed instead of overwriting a
+        ledger whose unresolved records it cannot fully read. A record the
+        recovery cannot replay is data loss, not a filterable row."""
+        if not isinstance(record, dict):
+            raise OSError("emissions record schema mismatch — refuse to overwrite")
+        peer = record.get("peer")
+        bundle_id = record.get("bundle_id")
+        ts = record.get("ts")
+        entries = record.get("entries")
+        chat_type = record.get("chat_type")
+        # peer/bundle_id are the recovery KEY (a record without them can
+        # never be matched to a state or re-published under its original
+        # id), so both are required non-empty strings.
+        if not isinstance(peer, str) or not peer.strip():
+            raise OSError("emissions record schema mismatch — refuse to overwrite")
+        if not isinstance(bundle_id, str) or not bundle_id.strip():
+            raise OSError(
+                "emissions record without a usable bundle_id — refuse to overwrite")
+        if not _is_number(ts):
+            raise OSError("emissions record schema mismatch — refuse to overwrite")
+        if not isinstance(entries, list):
+            raise OSError("emissions record schema mismatch — refuse to overwrite")
+        # absent chat_type reads as direct; a present non-string (an explicit
+        # null included) is a schema violation like every consumed field
+        if "chat_type" in record and not isinstance(chat_type, str):
+            raise OSError("emissions record schema mismatch — refuse to overwrite")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise OSError(
+                    "emissions entry schema mismatch — refuse to overwrite")
+            if (not isinstance(entry.get("text"), str) or not entry["text"]
+                    or not isinstance(entry.get("sender"), str)
+                    or not _is_number(entry.get("ts"))):
+                raise OSError(
+                    "emissions entry schema mismatch — refuse to overwrite")
+            if entry.get("id") is not None and not isinstance(entry["id"], str):
+                raise OSError(
+                    "emissions entry schema mismatch — refuse to overwrite")
+
+    @classmethod
+    def _read_emission_records(cls, path: Path) -> list:
         try:
             raw = path.read_text("utf-8")
         except FileNotFoundError:
@@ -659,33 +783,13 @@ class A2aDigest:
             # the file is repaired.
             raise OSError(f"emissions ledger corrupt — refuse to overwrite ({e})")
         records = parsed.get("records") if isinstance(parsed, dict) else parsed
-        if not isinstance(records, list) or any(
-                not isinstance(r, dict) for r in records):
+        if not isinstance(records, list):
             # Valid JSON with a wrong schema (dict "records", null, stray
-            # scalar entries…) is corrupt, not filterable — filtering would
-            # silently shrink the ledger and the next append overwrites it.
+            # scalar…) is corrupt, not filterable — filtering would silently
+            # shrink the ledger and the next append overwrites it.
             raise OSError("emissions ledger schema mismatch — refuse to overwrite")
-        for r in records:
-            # Full required-field validation (round-9 review): the recovery
-            # needs peer/ts/entries (+ typed entries) — a record missing
-            # them never matches a state and would be silently retired as
-            # obsolete at reconcile, losing its content.
-            peer = r.get("peer")
-            ts = r.get("ts")
-            entries = r.get("entries")
-            if (not isinstance(peer, str) or not peer.strip()
-                    or not isinstance(ts, (int, float))
-                    or not isinstance(entries, list)):
-                raise OSError(
-                    "emissions record schema mismatch — refuse to overwrite")
-            for e in entries:
-                if (not isinstance(e, dict)
-                        or not isinstance(e.get("text"), str)
-                        or not e.get("text")
-                        or not isinstance(e.get("sender"), str)
-                        or not isinstance(e.get("ts"), (int, float))):
-                    raise OSError(
-                        "emissions entry schema mismatch — refuse to overwrite")
+        for record in records:
+            cls._validate_emission_record(record)
         return records
 
     def _read_emissions(self) -> list:
@@ -717,7 +821,7 @@ class A2aDigest:
         })
         self._write_emissions(records)
 
-    def _reconcile_emissions(self) -> None:
+    def _reconcile_emissions(self) -> tuple:
         """Fold emitted-but-not-yet-accounted bundles back into the state.
 
         Per record: the bundle is re-written from the ledger entries with
@@ -725,7 +829,12 @@ class A2aDigest:
         consumed copy collapses in the core's dedupe ledger), the stale
         buffer prefix is cleared, and the record retires. A record whose
         entries never match the reloaded buffer is obsolete (a later reset
-        survived) and retires as well."""
+        survived) and retires as well.
+
+        Returns ``(blocked_peers, queued_ids)``: the peers an unretired (or
+        unreadable-ledger) record still blocks, and the request ids those
+        records will deliver — both feed the caller's suppression decision.
+        """
         if self._bridge_dir is None:
             return set(), set()
         try:
@@ -845,127 +954,167 @@ class A2aDigest:
 
     def take_legacy_pending(self) -> list:
         """Recover undelivered bundles from the pre-P3 core's pending
-        outbox (``a2a_pending_bundles.json``). The main file is renamed
-        ``*.recovered`` on take (the pre-P3 core only reads it at connect,
-        so a rename during the deploy window hands recovery to THIS
-        engine); entries are returned for the wrapper to re-write as
-        bundle inbox files with stable ids (at-least-once).
+        outbox (``a2a_pending_bundles.json``).
 
-        Restart-safe: the renamed tombstone is re-read on every take, so
-        a crash between the rename and the re-writes strands nothing;
-        entries whose re-write was confirmed (their entry id rides the
-        disposition ring) are filtered out, and the tombstone is retired
-        once every entry was confirmed."""
+        The main file is absorbed into the ``*.recovered`` tombstone and only
+        afterwards unlinked; entries are returned with their durable
+        per-entry recovery identity (explicit id, or a stamped ``syn:`` id)
+        for the wrapper to re-write as bundle inbox files — at-least-once
+        with stable ids, so a re-delivery collapses in the core's dedupe.
+
+        Restart-safe at every point: a crash between the tombstone write and
+        the unlink converges on the next take (absorbed markers plus a
+        validated main head), a crash after the unlink resumes from the
+        tombstone, and a CORRUPT source blocks the merge entirely — nothing
+        is written, stamped, renamed or unlinked and its bytes stay intact.
+        """
         if self._bridge_dir is None:
             return []
-        main = self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME
-        tomb = main.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
-        if not main.exists() and not tomb.exists():
+        main, tomb = self._pending_paths()
+        main_exists, tomb_exists = main.exists(), tomb.exists()
+        if not main_exists and not tomb_exists:
             return []
-        bundles: list = []
-        tomb_recovered: set = set()
-        corrupt_sources: list = []
-        if main.exists():
-            parsed = self._parse_pending_file(main)
-            if parsed is None:
-                corrupt_sources.append(main)
-            else:
-                bundles.extend(parsed[0])
-        if tomb.exists():
-            parsed = self._parse_pending_file(tomb)
-            if parsed is None:
-                corrupt_sources.append(tomb)
-            else:
-                bundles.extend(parsed[0])
-                tomb_recovered.update(parsed[1])
-        # a partial prior hand-over can duplicate an entry across both files
-        seen: set = set()
-        merged: list = []
-        for b in bundles:
-            bid = str(b.get("id") or "").strip()
-            if bid and bid in seen:
-                continue
-            if bid:
-                seen.add(bid)
-            merged.append(b)
-        # confirmed re-writes never come back: the disposition ring AND the
-        # tombstone's durable "recovered" progress both count as confirmed.
-        # Entries WITHOUT an id get the same deterministic identity the
-        # re-write mints (hash of peer+text) — legacy id-less rows progress
-        # instead of being re-offered forever.
-        unconfirmed = [
-            b for b in merged
-            if not (_entry_recovery_id(b)
-                    and (_entry_recovery_id(b) in self._bundled()
-                         or _entry_recovery_id(b) in tomb_recovered))
-        ]
-        if corrupt_sources:
-            # Fail-safe ordering: NEVER merge/rename/unlink while a corrupt
-            # source sits in play — the merge would overwrite the corrupt
-            # tombstone and unlink its main, destroying unknown data that
-            # the log above promises to keep. The main entries re-offer on
-            # the next take (the core's dedupe collapses the retry).
-            return unconfirmed
-        if main.exists():
-            if tomb.exists():
-                # Persist the MERGED set under the tombstone BEFORE retiring
-                # the main file — a rename over the tombstone would destroy
-                # entries that only exist there (a crash between the merge
-                # and the re-writes would permanently lose them). Sources
-                # stay untouched on failure; the next take retries.
-                try:
-                    tomb.parent.mkdir(parents=True, exist_ok=True)
-                    write_private(tomb, json.dumps(
-                        {"bundles": merged,
-                         # carried over: durable recovery progress must
-                         # survive the merge (a reset would re-deliver the
-                         # already-confirmed entries)
-                         "recovered": sorted(tomb_recovered)},
-                        ensure_ascii=False))
-                    main.unlink()
-                except OSError as e:
-                    logger.warning(
-                        "a2a digest: tombstone merge failed (%s) — sources "
-                        "kept, take retries on the next pass", e)
-                    return unconfirmed
-            else:
-                try:
-                    main.rename(tomb)
-                except OSError as e:
-                    logger.warning("a2a digest: legacy pending rename failed: %s", e)
-                    return []
-        if corrupt_sources:
+        main_doc = self._read_pending_doc(main) if main_exists else None
+        tomb_doc = self._read_pending_doc(tomb) if tomb_exists else None
+        main_corrupt = main_exists and main_doc is None
+        tomb_corrupt = tomb_exists and tomb_doc is None
+        empty_doc = {"bundles": [], "recovered": [],
+                     "absorbed_main": [], "main_head": None}
+        main_doc = main_doc if main_doc is not None else dict(empty_doc)
+        tomb_doc = tomb_doc if tomb_doc is not None else dict(empty_doc)
+        tomb_items = self._pending_items(tomb_doc, TOMB_SCOPE)
+        if main_corrupt or tomb_corrupt:
+            # W3: never merge/rename/unlink while a corrupt source is in play —
+            # the parseable side still re-offers with read-time identities and
+            # nothing is stamped durably while the repair is pending.
             logger.warning(
-                "a2a digest: pending recovery skipped corrupt sources (%s) — "
-                "kept on disk unchanged, never retired", corrupt_sources)
-        if bundles:
+                "a2a digest: pending recovery blocked by a corrupt source "
+                "(main %s, tombstone %s) — kept unchanged, never retired",
+                "corrupt" if main_corrupt else "ok",
+                "corrupt" if tomb_corrupt else "ok")
+            offered = self._dedupe_items(
+                tomb_items + self._pending_items(main_doc, MAIN_SCOPE))
+            return self._unconfirmed(offered, self._confirmed(tomb_doc))
+        if main_exists:
+            merged_doc = self._merge_pending_sources(
+                main, tomb, main_doc, tomb_doc)
+            if merged_doc is None:
+                offered = self._dedupe_items(
+                    tomb_items + self._pending_items(main_doc, MAIN_SCOPE))
+                return self._unconfirmed(offered, self._confirmed(tomb_doc))
+            tomb_doc = merged_doc
+        if not main_exists and tomb_doc["recovered"]:
+            # a tombstone the legacy code already merged has no main left, so
+            # the progress migration needs its own first write here — otherwise
+            # a deprecated hash id would re-deliver its entry forever
+            tomb_doc = self._migrate_tombstone_progress(tomb, tomb_doc)
+        items = self._dedupe_items(self._pending_items(tomb_doc, TOMB_SCOPE))
+        unconfirmed = self._unconfirmed(items, self._confirmed(tomb_doc))
+        if unconfirmed:
             logger.info(
-                "a2a digest: pending-bundle recovery: %d entries (%d unconfirmed)",
-                len(merged), len(unconfirmed),
-            )
-        if (not unconfirmed and not main.exists() and tomb.exists()
-                and not corrupt_sources):
-            # every recovered entry was re-written and confirmed → retire;
-            # a corrupt tombstone NEVER retires (it holds unknown data)
-            try:
-                tomb.unlink()
-                logger.info("a2a digest: pending-bundle recovery retired")
-            except OSError as e:
-                logger.warning("a2a digest: recovery retire failed: %s", e)
+                "a2a digest: pending-bundle recovery: %d unconfirmed of %d",
+                len(unconfirmed), len(items))
+        elif tomb.exists() and not main.exists():
+            # every identity confirmed and no main left → retire. A corrupt
+            # tombstone never reaches this path (it holds unknown data); a
+            # main file still present means the unlink failed and the next
+            # take owns the convergence.
+            self._retire_tombstone(tomb)
         return unconfirmed
 
-    @staticmethod
-    def _parse_pending_file(path: Path) -> Optional[tuple]:
-        """Parse one pending-bundles file (dict-with-bundles or bare list).
+    def _merge_pending_sources(self, main: Path, tomb: Path,
+                               main_doc: dict, tomb_doc: dict) -> Optional[dict]:
+        """Absorb the main outbox into the tombstone, restartable.
 
-        Returns ``(bundles, recovered_ids)`` on success, ``None`` when the
-        file is unreadable, corrupt or schema-wrong — a CORRUPT source is
-        data (fail-safe): callers keep it on disk untouched and never
-        retire it. Only an ABSENT file parses as empty."""
+        The tombstone is written FIRST — one atomic write carrying the merged
+        bundles (each with its per-entry identity stamped into ``id``), the
+        migrated progress, the absorbed-main markers and the head record —
+        then main is unlinked. A crash after the write converges on the next
+        take: absorbed identities skip, appended main entries join with their
+        own stamped ids and continue after the recorded head. A main head
+        that no longer matches its recorded digest (reorder, rewrite, shrink,
+        in-place edit) REFUSES the merge fail-closed — a changed head could
+        silently turn an already-absorbed ordinal into different content.
+        ``None`` means "kept": both sources stay untouched for the next take.
+        """
+        main_entries = list(main_doc["bundles"])
+        absorbed = list(tomb_doc["absorbed_main"])
+        head = tomb_doc["main_head"]
+        if head and head["count"]:
+            recorded = int(head["count"])
+            if (len(main_entries) < recorded
+                    or _head_digest(main_entries[:recorded]) != head["digest"]):
+                logger.warning(
+                    "a2a digest: legacy main head changed (%d entries now, %d "
+                    "absorbed, digest mismatch) — merge refused fail-closed, "
+                    "sources kept for operator repair",
+                    len(main_entries), recorded)
+                return None
+        merged = list(tomb_doc["bundles"])
+        taken = {_entry_identity(bundle, TOMB_SCOPE, ordinal)
+                 for ordinal, bundle in enumerate(merged, start=1)}
+        new_absorbed = list(absorbed)
+        for ordinal, bundle in enumerate(main_entries, start=1):
+            identity = _entry_identity(bundle, MAIN_SCOPE, ordinal)
+            if identity and identity not in new_absorbed:
+                # the marker records EVERY absorbed main entry, including the
+                # copies a partial legacy hand-over already put in the
+                # tombstone — "included to date" must stay complete
+                new_absorbed.append(identity)
+            if identity in absorbed or identity in taken:
+                continue
+            entry = dict(bundle)
+            entry["id"] = identity
+            merged.append(entry)
+            taken.add(identity)
+        doc = {
+            "bundles": merged,
+            "recovered": self._migrate_progress(tomb_doc["recovered"], merged),
+            "absorbed_main": new_absorbed,
+            "main_head": {"count": len(main_entries),
+                          "digest": _head_digest(main_entries)},
+        }
+        try:
+            self._write_pending_doc(tomb, doc)
+        except OSError as e:
+            logger.warning(
+                "a2a digest: tombstone merge write failed (%s) — sources kept, "
+                "the next take retries", e)
+            return None
+        try:
+            main.unlink()
+        except OSError as e:
+            logger.warning(
+                "a2a digest: legacy main unlink failed (%s) — both sources kept; "
+                "the absorbed markers make the next take converge", e)
+        return doc
+
+    # ── legacy pending-recovery file schema (both on-disk forms) ──────
+
+    def _pending_paths(self) -> tuple:
+        """The main outbox and its hand-over tombstone."""
+        main = self._bridge_dir / LEGACY_CORE_PENDING_FILE_NAME  # type: ignore[operator]
+        return main, main.with_name(LEGACY_CORE_PENDING_FILE_NAME + ".recovered")
+
+    @staticmethod
+    def _read_pending_doc(path: Path) -> Optional[dict]:
+        """Parse one pending-recovery file fail-closed (W3, both legacy forms).
+
+        Returns ``{"bundles", "recovered", "absorbed_main", "main_head"}``, or
+        ``None`` when the file is missing, unreadable, corrupt or schema-wrong.
+        A CORRUPT source is data: callers keep its bytes untouched and never
+        retire it — only an ABSENT file reads as empty.
+
+        A bundle must carry string ``peer``/``text`` fields (an empty value is
+        legal but can never match progress) and, when present, a string
+        ``id``; the remaining optional fields are passthrough. A stamped
+        synthetic id whose hash no longer matches its entry means the entry
+        was edited in place → corrupt (the id can no longer be trusted).
+        """
         try:
             raw = path.read_text("utf-8")
         except FileNotFoundError:
-            return ([], [])
+            return None
         except (OSError, UnicodeDecodeError) as e:
             logger.warning(
                 "a2a digest: pending file unreadable (%s) — kept unchanged", e)
@@ -975,34 +1124,212 @@ class A2aDigest:
         except (json.JSONDecodeError, ValueError) as e:
             logger.warning(
                 "a2a digest: pending bundles unreadable (%s) — kept "
-                "unchanged", e
-            )
+                "unchanged", e)
             return None
-        if isinstance(parsed, dict) and isinstance(parsed.get("bundles"), list):
+        if isinstance(parsed, dict):
+            if "bundles" not in parsed:
+                logger.warning(
+                    "a2a digest: pending file schema mismatch — kept unchanged")
+                return None
             bundles = parsed["bundles"]
-            if any(not isinstance(b, dict) for b in bundles):
-                # A non-dict in the bundles list is CORRUPT data, not a
-                # filterable entry — dropping it would retire real content.
+            # progress and absorbed markers are optional; an explicit null is
+            # a wrong type (absent = empty, null = corrupt)
+            recovered = parsed["recovered"] if "recovered" in parsed else []
+            absorbed = parsed["absorbed_main"] if "absorbed_main" in parsed else []
+            head = parsed["main_head"] if "main_head" in parsed else None
+            if head is not None and (
+                    not isinstance(head, dict)
+                    or not isinstance(head.get("count"), int)
+                    or isinstance(head.get("count"), bool)
+                    or head["count"] < 0
+                    or not isinstance(head.get("digest"), str)):
+                logger.warning(
+                    "a2a digest: pending file head schema mismatch — "
+                    "kept unchanged")
+                return None
+        elif isinstance(parsed, list):
+            # bare-list form: a renamed main file IS a possible tombstone, and
+            # it carries NO progress — every entry re-derives as unconfirmed
+            bundles, recovered, absorbed, head = parsed, [], [], None
+        else:
+            logger.warning(
+                "a2a digest: pending file schema mismatch — kept unchanged")
+            return None
+        if not isinstance(bundles, list):
+            logger.warning(
+                "a2a digest: pending file bundles schema mismatch — kept unchanged")
+            return None
+        if (not isinstance(recovered, list)
+                or any(not isinstance(x, str) for x in recovered)
+                or not isinstance(absorbed, list)
+                or any(not isinstance(x, str) for x in absorbed)):
+            logger.warning(
+                "a2a digest: pending file progress schema mismatch — kept unchanged")
+            return None
+        for ordinal, bundle in enumerate(bundles, start=1):
+            if (not isinstance(bundle, dict)
+                    or not isinstance(bundle.get("peer"), str)
+                    or not isinstance(bundle.get("text"), str)):
                 logger.warning(
                     "a2a digest: pending file bundles schema mismatch — "
                     "kept unchanged")
                 return None
-            rec = parsed.get("recovered")
-            if rec is None:
-                rec = []  # legacy tombstone without the field
-            if not isinstance(rec, list) or any(
-                    not isinstance(x, str) for x in rec):
+            stamp = bundle.get("id")
+            if stamp is not None and not isinstance(stamp, str):
                 logger.warning(
-                    "a2a digest: pending file progress schema mismatch — "
-                    "kept unchanged")
+                    "a2a digest: pending entry id schema mismatch — kept unchanged")
                 return None
-            return bundles, rec
-        if isinstance(parsed, list):
-            if any(not isinstance(b, dict) for b in parsed):
+            if (stamp and not _syn_identity_consistent(stamp, bundle)):
                 logger.warning(
-                    "a2a digest: pending file bundles schema mismatch — "
-                    "kept unchanged")
+                    "a2a digest: pending entry %d no longer matches its stamped "
+                    "id — kept unchanged", ordinal)
                 return None
-            return parsed, []
-        logger.warning("a2a digest: pending file schema mismatch — kept unchanged")
-        return None
+        return {
+            "bundles": bundles,
+            "recovered": list(recovered),
+            "absorbed_main": list(absorbed),
+            "main_head": head,
+        }
+
+    def _write_pending_doc(self, path: Path, doc: dict) -> None:
+        """One atomic, schema-checked tombstone write (W1/W3).
+
+        The merged payload is validated against the target schema BEFORE the
+        persist: a migration that cannot produce a valid target leaves the
+        bytes untouched and aborts.
+        """
+        payload: dict = {
+            "bundles": list(doc["bundles"]),
+            "recovered": list(doc["recovered"]),
+            "absorbed_main": list(doc["absorbed_main"]),
+        }
+        head = doc.get("main_head")
+        if head is not None:
+            payload["main_head"] = {"count": int(head["count"]),
+                                    "digest": str(head["digest"])}
+        for bundle in payload["bundles"]:
+            stamp = bundle.get("id") if isinstance(bundle, dict) else None
+            if (not isinstance(bundle, dict)
+                    or not isinstance(bundle.get("peer"), str)
+                    or not isinstance(bundle.get("text"), str)
+                    or (stamp is not None and not isinstance(stamp, str))):
+                raise OSError("tombstone payload invalid — refusing to persist")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_private(path, json.dumps(payload, ensure_ascii=False))
+
+    def _migrate_tombstone_progress(self, tomb: Path, doc: dict) -> dict:
+        """Migrate legacy progress ids on a tombstone that has no main source.
+
+        The migration normally rides the merge write; a tombstone the legacy
+        code already merged has no main left, so the take performs the single
+        migrating write itself. Idempotent: once every id is a per-entry
+        identity the payload is unchanged and nothing is written.
+        """
+        migrated = self._migrate_progress(doc["recovered"], doc["bundles"])
+        if migrated == doc["recovered"]:
+            return doc
+        updated = dict(doc)
+        updated["recovered"] = migrated
+        try:
+            self._write_pending_doc(tomb, updated)
+        except OSError as e:
+            logger.warning(
+                "a2a digest: progress migration write failed (%s) — legacy ids "
+                "stay on disk, the next take retries", e)
+            return doc
+        return updated
+
+    def _migrate_progress(self, recovered: list, bundles: list) -> list:
+        """Map deprecated single-hash progress ids onto per-entry identities.
+
+        An id that already IS an identity passes through. A deprecated content
+        hash matching EXACTLY ONE merged entry converts to that entry's
+        identity; one shared by several entries (identical twins) is REFUSED —
+        the id is dropped and every twin stays unconfirmed (a re-delivery under
+        the horizon, never a guess about which twin was recovered). An
+        unmatched id is carried forward verbatim: it may belong to an entry a
+        later merge adds. Idempotent and restart-safe (it rides the atomic
+        tombstone write).
+        """
+        identities = {
+            _entry_identity(bundle, TOMB_SCOPE, ordinal)
+            for ordinal, bundle in enumerate(bundles, start=1)
+        }
+        legacy: dict = {}
+        for ordinal, bundle in enumerate(bundles, start=1):
+            legacy_id = _legacy_progress_id(bundle.get("peer"), bundle.get("text"))
+            if legacy_id:
+                legacy.setdefault(legacy_id, []).append(ordinal)
+        out: list = []
+        for raw in recovered:
+            identity = str(raw)
+            if identity in identities:
+                out.append(identity)
+                continue
+            matches = legacy.get(identity) or []
+            if len(matches) == 1:
+                converted = _entry_identity(
+                    bundles[matches[0] - 1], TOMB_SCOPE, matches[0])
+                out.append(converted)
+                logger.info(
+                    "a2a digest: migrated a legacy progress id onto entry %d",
+                    matches[0])
+            elif matches:
+                logger.warning(
+                    "a2a digest: a legacy progress id matches %d entries — "
+                    "migration refused, all of them stay unconfirmed",
+                    len(matches))
+            else:
+                out.append(identity)
+        return out
+
+    @staticmethod
+    def _pending_items(doc: Optional[dict], scope: str) -> list:
+        """``(identity, entry)`` per bundle of one source, as READ-TIME COPIES.
+
+        Nothing on disk is mutated: an entry without an id carries its derived
+        identity only in the returned copy, which is what the wrapper hands
+        back. A merge is what stamps ids durably.
+        """
+        items: list = []
+        for ordinal, bundle in enumerate((doc or {}).get("bundles") or [], start=1):
+            identity = _entry_identity(bundle, scope, ordinal)
+            entry = dict(bundle)
+            if identity and not str(entry.get("id") or "").strip():
+                entry["id"] = identity
+            items.append((identity, entry))
+        return items
+
+    def _confirmed(self, doc: Optional[dict]) -> set:
+        """Confirmed recovery identities: the durable tombstone progress plus
+        the disposition ring (whose write can lag the progress write)."""
+        progress = (doc or {}).get("recovered") or []
+        return set(self._bundled()) | {str(x) for x in progress}
+
+    @staticmethod
+    def _unconfirmed(items: list, confirmed: set) -> list:
+        """The entries still owed a re-write."""
+        return [entry for identity, entry in items
+                if not (identity and identity in confirmed)]
+
+    @staticmethod
+    def _dedupe_items(items: list) -> list:
+        """One offer per identity: a partial hand-over can copy an entry into
+        both sources, and that copy is the same occurrence."""
+        seen: set = set()
+        out: list = []
+        for identity, entry in items:
+            if identity and identity in seen:
+                continue
+            if identity:
+                seen.add(identity)
+            out.append((identity, entry))
+        return out
+
+    def _retire_tombstone(self, tomb: Path) -> None:
+        """Every identity confirmed and no main left → retire the tombstone."""
+        try:
+            tomb.unlink()
+            logger.info("a2a digest: pending-bundle recovery retired")
+        except OSError as e:
+            logger.warning("a2a digest: recovery retire failed: %s", e)

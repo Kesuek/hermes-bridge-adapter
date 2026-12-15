@@ -27,6 +27,9 @@ from hermes_bridge_sdk.a2a_digest import (  # noqa: E402
     DIGEST_COOLDOWN,
     DIGEST_SERIE_GAP,
     DIGEST_WINDOW,
+    _head_digest,
+    _legacy_progress_id,
+    _syn_identity,
 )
 
 
@@ -1283,3 +1286,423 @@ def test_emissions_record_field_validation_fail_closed(tmp_path):
     assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
     assert _inbox_files(tmp_path / "bridge") == []
     assert ep.read_text("utf-8") == raw
+
+
+# ── engine ledger: bundle-id validation (E3) ─────────────────────────
+
+
+def _record(**over):
+    """One schema-valid emissions record whose entries match a reloaded
+    digesting buffer of P1."""
+    record = {
+        "peer": "P1", "bundle_id": "a2a_digest_rec01", "chat_type": "thread",
+        "ts": 1.0,
+        "entries": [{"id": "r2", "sender": "P1", "text": "m2",
+                     "ts": 1700000000.0}],
+    }
+    record.update(over)
+    for key, value in list(record.items()):
+        if value is _DROP:
+            del record[key]
+    return record
+
+
+class _Drop:
+    """Sentinel: drop the field instead of writing ``None``."""
+
+
+_DROP = _Drop()
+
+
+def _write_ledger(tmp_path, record) -> tuple:
+    entries = [{"ts": 1700000000.0, "sender": "P1", "text": "m2", "id": "r2"}]
+    _state_snapshot(tmp_path, entries=entries)
+    d = A2aDigest(_bridge(tmp_path))
+    ep = d._emissions_path()
+    ep.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"records": [record]})
+    ep.write_text(raw, encoding="utf-8")
+    return d, ep, raw
+
+
+def test_emissions_record_without_bundle_id_is_fail_closed(tmp_path):
+    """A record without ``bundle_id`` can never be re-published under its
+    original id — the ledger is corrupt: bytes preserved, publishing blocked,
+    never an overwrite that silently drops the unresolved content."""
+    d, ep, raw = _write_ledger(tmp_path, _record(bundle_id=_DROP))
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_text("utf-8") == raw
+
+
+@pytest.mark.parametrize("bundle_id", ["", "   ", 17, None, ["a2a_digest_x"]])
+def test_emissions_bundle_id_must_be_a_non_empty_string(tmp_path, bundle_id):
+    d, ep, raw = _write_ledger(tmp_path, _record(bundle_id=bundle_id))
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_text("utf-8") == raw
+
+
+@pytest.mark.parametrize("chat_type", [17, None, ["direct"]])
+def test_emissions_chat_type_wrong_type_is_fail_closed(tmp_path, chat_type):
+    """``chat_type`` is optional (absent reads as ``direct``) but a present
+    non-string is a schema violation like every other consumed field."""
+    d, ep, raw = _write_ledger(tmp_path, _record(chat_type=chat_type))
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    assert _inbox_files(tmp_path / "bridge") == []
+    assert ep.read_text("utf-8") == raw
+
+
+def test_emissions_missing_chat_type_recovers_as_direct(tmp_path):
+    """An absent ``chat_type`` is legal: the recovery re-publishes the bundle
+    as a direct turn and retires the record — not corrupt, not re-delivered."""
+    d, _ep, _raw = _write_ledger(tmp_path, _record(chat_type=_DROP))
+    assert d.note("P1", "P1", "m2", msg_id="r2") == "buffer"
+    files = _inbox_files(tmp_path / "bridge")
+    assert len(files) == 1
+    assert json.loads(files[0].read_text("utf-8"))["chat"]["type"] == "direct"
+    assert d._read_emissions() == []
+
+
+# ── engine recovery: per-entry identities, restartable merge (E7) ────
+
+
+def _pending_docs(engine):
+    main = engine._bridge_dir / "a2a_pending_bundles.json"
+    return main, main.with_name("a2a_pending_bundles.json.recovered")
+
+
+def _fail_unlink_for(path, monkeypatch):
+    """Inject the crash boundary: unlinking exactly ``path`` fails like an
+    interrupted process would, every other unlink keeps working."""
+    real = Path.unlink
+
+    def _unlink(self, *args, **kwargs):
+        if self == path:
+            raise OSError("injected unlink failure")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", _unlink)
+
+
+def test_main_only_merge_writes_dict_tombstone_with_head(tmp_path):
+    """The hand-over is one atomic dict-form tombstone carrying the merged
+    bundles with their per-entry ids, the empty progress, the absorbed-main
+    markers and the head record; main is unlinked afterwards."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    bundles = [{"peer": "P1", "text": "b1"},
+               {"peer": "P2", "text": "b2", "id": "explicit2"}]
+    write_private(main, json.dumps({"bundles": bundles}, ensure_ascii=False))
+    got = d.take_legacy_pending()
+    stamped = _syn_identity("main", 1, bundles[0])
+    assert [e["id"] for e in got] == [stamped, "explicit2"]
+    assert not main.exists()
+    doc = json.loads(tomb.read_text("utf-8"))
+    assert [b["id"] for b in doc["bundles"]] == [stamped, "explicit2"]
+    assert doc["recovered"] == []
+    assert doc["absorbed_main"] == [stamped, "explicit2"]
+    assert doc["main_head"] == {"count": 2, "digest": _head_digest(bundles)}
+
+
+def test_crash_between_tombstone_write_and_main_unlink_converges(tmp_path, monkeypatch):
+    """Row: tombstone write → main unlink. The unlink fails: both sources stay,
+    the pair is the single source of truth and the retry re-writes the SAME
+    tombstone (idempotent) without offering anything twice."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps({"bundles": [
+        {"id": "m1", "peer": "P1", "text": "b1"},
+        {"id": "m2", "peer": "P2", "text": "b2"},
+    ]}, ensure_ascii=False))
+    _fail_unlink_for(main, monkeypatch)
+    first = d.take_legacy_pending()
+    assert sorted(e["id"] for e in first) == ["m1", "m2"]
+    assert main.exists() and tomb.exists()
+    merged_bytes = tomb.read_bytes()
+    again = d.take_legacy_pending()                     # restart after the crash
+    assert sorted(e["id"] for e in again) == ["m1", "m2"]
+    assert tomb.read_bytes() == merged_bytes            # same content, same ids
+    monkeypatch.undo()
+    assert sorted(e["id"] for e in d.take_legacy_pending()) == ["m1", "m2"]
+    assert not main.exists()                            # unlink finally lands
+    for entry in again:
+        assert d.write_legacy_bundle(entry) is not None
+    assert d.take_legacy_pending() == []
+    assert not tomb.exists()
+
+
+def test_repeated_crash_across_merge_runs_converges(tmp_path, monkeypatch):
+    """Repeated crash rows: every restart re-derives from (main, tombstone)
+    alone — a delivered entry never re-offers, the open one does."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps({"bundles": [
+        {"id": "a", "peer": "P1", "text": "one"},
+        {"id": "b", "peer": "P1", "text": "two"},
+    ]}, ensure_ascii=False))
+    _fail_unlink_for(main, monkeypatch)
+    got = d.take_legacy_pending()
+    assert [e["id"] for e in got] == ["a", "b"]
+    assert d.write_legacy_bundle(got[0]) is not None    # "a" delivered and marked
+    got2 = d.take_legacy_pending()                      # second crash before convergence
+    assert [e["id"] for e in got2] == ["b"]
+    assert main.exists()
+    monkeypatch.undo()
+    got3 = d.take_legacy_pending()
+    assert [e["id"] for e in got3] == ["b"]
+    assert not main.exists()
+    assert d.write_legacy_bundle(got3[0]) is not None
+    assert d.take_legacy_pending() == []
+    assert not tomb.exists()
+
+
+def test_appended_main_entries_join_after_the_recorded_head(tmp_path, monkeypatch):
+    """Main growth is append-only: the recomputed head digest must still match
+    the recorded one, absorbed ids keep skipping and only the appended bundles
+    join with their own stamped ids."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    head = [{"id": "h1", "peer": "P1", "text": "head"}]
+    write_private(main, json.dumps({"bundles": head}, ensure_ascii=False))
+    _fail_unlink_for(main, monkeypatch)
+    assert [e["id"] for e in d.take_legacy_pending()] == ["h1"]
+    grown = {"peer": "P2", "text": "grown"}
+    write_private(main, json.dumps({"bundles": head + [grown]}, ensure_ascii=False))
+    got = d.take_legacy_pending()
+    assert [e["id"] for e in got] == ["h1", _syn_identity("main", 2, grown)]
+    monkeypatch.undo()
+    assert [e["id"] for e in d.take_legacy_pending()] == [
+        "h1", _syn_identity("main", 2, grown)]
+    assert not main.exists()
+    doc = json.loads(tomb.read_text("utf-8"))
+    assert doc["main_head"]["count"] == 2
+    assert doc["absorbed_main"] == ["h1", _syn_identity("main", 2, grown)]
+
+
+def test_changed_main_head_is_refused_fail_closed(tmp_path, monkeypatch):
+    """A changed head (in-place edit of an absorbed entry) could silently turn
+    an absorbed ordinal into different content: the merge is refused, nothing
+    is written, stamped or unlinked."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    original = [{"id": "h1", "peer": "P1", "text": "head"},
+                {"id": "h2", "peer": "P1", "text": "tail"}]
+    write_private(main, json.dumps({"bundles": original}, ensure_ascii=False))
+    _fail_unlink_for(main, monkeypatch)
+    assert [e["id"] for e in d.take_legacy_pending()] == ["h1", "h2"]
+    tomb_bytes = tomb.read_bytes()
+    write_private(main, json.dumps({"bundles": [
+        {"id": "h1", "peer": "P1", "text": "CHANGED"}, original[1],
+    ]}, ensure_ascii=False))
+    main_bytes = main.read_bytes()
+    got = d.take_legacy_pending()
+    assert [e["id"] for e in got] == ["h1", "h2"]   # offered from the tombstone
+    assert main.read_bytes() == main_bytes         # refused: not unlinked
+    assert tomb.read_bytes() == tomb_bytes         # refused: not rewritten
+    assert _inbox_files(tmp_path / "bridge") == []
+
+
+def test_shrunk_main_head_is_refused_fail_closed(tmp_path, monkeypatch):
+    """A shrunk main file drops absorbed entries — refused fail-closed, the
+    sources stay byte-identical and the tombstone keeps offering."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps({"bundles": [
+        {"id": "h1", "peer": "P1", "text": "head"},
+        {"id": "h2", "peer": "P1", "text": "tail"},
+    ]}, ensure_ascii=False))
+    _fail_unlink_for(main, monkeypatch)
+    d.take_legacy_pending()
+    tomb_bytes = tomb.read_bytes()
+    write_private(main, json.dumps({"bundles": [
+        {"id": "h1", "peer": "P1", "text": "head"}]}, ensure_ascii=False))
+    main_bytes = main.read_bytes()
+    assert [e["id"] for e in d.take_legacy_pending()] == ["h1", "h2"]
+    assert main.read_bytes() == main_bytes and tomb.read_bytes() == tomb_bytes
+
+
+def test_tombstone_entry_edited_in_place_blocks_recovery(tmp_path):
+    """A stamped synthetic id that no longer describes its entry means the
+    data changed under the engine: the tombstone is corrupt, nothing is
+    offered, nothing is rewritten or retired."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(main, json.dumps({"bundles": [
+        {"peer": "P1", "text": "original"}]}, ensure_ascii=False))
+    assert len(d.take_legacy_pending()) == 1
+    doc = json.loads(tomb.read_text("utf-8"))
+    doc["bundles"][0]["text"] = "tampered"
+    tomb.write_text(json.dumps(doc), encoding="utf-8")
+    tampered = tomb.read_bytes()
+    assert d.take_legacy_pending() == []
+    assert tomb.read_bytes() == tampered
+
+
+def test_identical_idless_twins_recover_as_two_deliveries(tmp_path):
+    """Two id-less entries with identical content at different ordinals are
+    TWO occurrences: distinct identities, distinct inbox ids, two deliveries —
+    never one collapsed content hash."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    twin = {"peer": "P1", "text": "same content"}
+    write_private(main, json.dumps(
+        {"bundles": [dict(twin), dict(twin)]}, ensure_ascii=False))
+    got = d.take_legacy_pending()
+    assert len(got) == 2
+    assert got[0]["id"] != got[1]["id"]
+    for entry in got:
+        assert d.write_legacy_bundle(entry) is not None
+    files = _inbox_files(tmp_path / "bridge")
+    assert len(files) == 2
+    assert len({json.loads(p.read_text("utf-8"))["id"] for p in files}) == 2
+    assert d.take_legacy_pending() == []
+    assert not main.exists() and not tomb.exists()
+
+
+def test_retire_unlink_failure_retries_on_the_next_take(tmp_path, monkeypatch):
+    """Row: progress persisted → retire. The unlink fails, so the tombstone is
+    kept; the next take finds every identity confirmed and retires it."""
+    d = A2aDigest(_bridge(tmp_path))
+    _main, tomb = _pending_docs(d)
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps(
+        {"bundles": [{"id": "t1", "peer": "P1", "text": "b"}],
+         "recovered": ["t1"]}, ensure_ascii=False))
+    _fail_unlink_for(tomb, monkeypatch)
+    assert d.take_legacy_pending() == []         # confirmed → retire attempted
+    assert tomb.exists()                          # unlink failed → kept
+    monkeypatch.undo()
+    assert d.take_legacy_pending() == []
+    assert not tomb.exists()
+
+
+def test_corrupt_main_keeps_sources_and_offers_tombstone(tmp_path):
+    """Row: legacy main corrupt. The valid tombstone's unconfirmed entry still
+    re-offers with its read-time identity; neither source is rewritten,
+    stamped, renamed or unlinked."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps(
+        {"bundles": [{"id": "t1", "peer": "P1", "text": "b"}]},
+        ensure_ascii=False))
+    main.write_text("{ bundles: [ { broken", encoding="utf-8")
+    main_bytes, tomb_bytes = main.read_bytes(), tomb.read_bytes()
+    assert [e["id"] for e in d.take_legacy_pending()] == ["t1"]
+    assert main.read_bytes() == main_bytes
+    assert tomb.read_bytes() == tomb_bytes
+
+
+def test_bare_list_tombstone_carries_no_progress(tmp_path):
+    """A bare list IS a possible tombstone (a renamed legacy main file): it
+    carries no progress, so its entries stay unconfirmed until each re-write
+    is confirmed."""
+    d = A2aDigest(_bridge(tmp_path))
+    _main, tomb = _pending_docs(d)
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    write_private(tomb, json.dumps([{"id": "t1", "peer": "P1", "text": "b"}]))
+    got = d.take_legacy_pending()
+    assert [e["id"] for e in got] == ["t1"]
+    assert tomb.exists()
+    assert d.write_legacy_bundle(got[0]) is not None
+    assert d.take_legacy_pending() == []
+    assert not tomb.exists()
+
+
+# ── engine recovery: legacy progress migration (E8) ──────────────────
+
+
+def test_legacy_progress_golden_values_pin_the_stock_algorithm():
+    """Golden values pinned from the stock algorithm: UTF-8, trailing
+    separator always present, ``str(...).strip()`` normalization, ``a2a_digest_``
+    prefix and 12-hex truncation; an empty peer or text derives nothing."""
+    assert _legacy_progress_id("P1", "hello world") == "a2a_digest_c9d45d67f900"
+    assert _legacy_progress_id("P1", "twin") == "a2a_digest_85d9e4b6c1a1"
+    assert _legacy_progress_id(" P1 ", " hi ") == "a2a_digest_4640c10ec322"
+    assert _legacy_progress_id(" P1 ", " hi ") == _legacy_progress_id("P1", "hi")
+    assert _legacy_progress_id("P1", "") == ""
+    assert _legacy_progress_id("P1", "   ") == ""
+    assert _legacy_progress_id("", "x") == ""
+    assert _legacy_progress_id(None, None) == ""
+
+
+def test_legacy_progress_single_match_is_migrated_and_retired(tmp_path):
+    """A single-match deprecated hash id converts to the entry's per-entry id:
+    the entry counts as confirmed, the take retires the tombstone and the
+    content is NOT re-delivered."""
+    d = A2aDigest(_bridge(tmp_path))
+    _main, tomb = _pending_docs(d)
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    bundle = {"id": "known", "peer": "P1", "text": "hello world"}
+    write_private(tomb, json.dumps(
+        {"bundles": [bundle], "recovered": [
+            _legacy_progress_id("P1", "hello world")]}, ensure_ascii=False))
+    assert d.take_legacy_pending() == []
+    assert not tomb.exists()                     # confirmed → retired
+    assert _inbox_files(tmp_path / "bridge") == []
+
+
+def test_legacy_progress_migration_survives_restart(tmp_path):
+    """The migration rides one atomic tombstone write: a restart reads the
+    migrated per-entry id back from the tombstone — the confirmed entry stays
+    suppressed, the open one keeps offering."""
+    d = A2aDigest(_bridge(tmp_path))
+    _main, tomb = _pending_docs(d)
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    delivered = {"id": "delivered", "peer": "P1", "text": "hello world"}
+    open_entry = {"id": "open", "peer": "P2", "text": "still owed"}
+    write_private(tomb, json.dumps(
+        {"bundles": [delivered, open_entry],
+         "recovered": [_legacy_progress_id("P1", "hello world")]},
+        ensure_ascii=False))
+    assert [e["id"] for e in d.take_legacy_pending()] == ["open"]
+    doc = json.loads(tomb.read_text("utf-8"))
+    assert doc["recovered"] == ["delivered"]     # migrated 1:1 onto the entry
+    restarted = A2aDigest(_bridge(tmp_path))
+    assert [e["id"] for e in restarted.take_legacy_pending()] == ["open"]
+
+
+def test_legacy_progress_twin_match_is_refused(tmp_path):
+    """A deprecated hash shared by two identical entries cannot be attributed:
+    the migration refuses it, both twins stay unconfirmed and both re-offer
+    (an honest re-delivery, never a guess about which twin was recovered)."""
+    d = A2aDigest(_bridge(tmp_path))
+    _main, tomb = _pending_docs(d)
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    twin = {"peer": "P1", "text": "twin"}
+    write_private(tomb, json.dumps(
+        {"bundles": [dict(twin), dict(twin)],
+         "recovered": [_legacy_progress_id("P1", "twin")]},
+        ensure_ascii=False))
+    got = d.take_legacy_pending()
+    assert [e["text"] for e in got] == ["twin", "twin"]
+    assert got[0]["id"] != got[1]["id"]          # two occurrences, no collapse
+    doc = json.loads(tomb.read_text("utf-8"))
+    assert doc["recovered"] == []                # refused, not guessed
+
+
+def test_legacy_progress_unmatched_id_is_carried_forward(tmp_path):
+    """Progress that belongs to no current entry is kept verbatim: a later
+    merge may add the entry it confirms."""
+    d = A2aDigest(_bridge(tmp_path))
+    main, tomb = _pending_docs(d)
+    main.parent.mkdir(parents=True, exist_ok=True)
+    orphan = "a2a_digest_0123456789ab"
+    write_private(tomb, json.dumps(
+        {"bundles": [{"id": "t1", "peer": "P1", "text": "b"}],
+         "recovered": [orphan]}, ensure_ascii=False))
+    write_private(main, json.dumps(
+        {"bundles": [{"id": "m1", "peer": "P2", "text": "c"}]}, ensure_ascii=False))
+    assert sorted(e["id"] for e in d.take_legacy_pending()) == ["m1", "t1"]
+    doc = json.loads(tomb.read_text("utf-8"))
+    assert orphan in doc["recovered"]
+
