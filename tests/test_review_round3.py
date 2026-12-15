@@ -159,3 +159,107 @@ def test_r3_yaml_numeric_and_comment_strict():
     assert _parse_node_yaml_cli("node_cli_path: 123") == ""
     assert _parse_node_yaml_cli('node_cli_path: "/ok"#comment') == ""
     assert _parse_node_yaml_cli('node_cli_path: "/ok" # comment') == "/ok"
+
+
+# ── F10: the relay outbox hand-off is idempotent per logical target ──
+
+
+def _relay_adapter(a, members=("a2a:other",)):
+    for spec in members:
+        bridge, chat = spec.split(":", 1)
+        a._unified_threads["team"]["members"][spec] = {
+            "bridge": bridge, "chat_id": chat, "user_id": "u2"}
+    return a
+
+
+def _outbox_files(a, bridge):
+    d = a._bridge_dir / "outbox" / bridge
+    return sorted(d.glob("*.json")) if d.exists() else []
+
+
+def test_r3_f10_progress_note_failure_keeps_one_outbox_row(a):
+    _relay_adapter(a)
+    a._relay_progress_note = lambda *x: False
+    outcomes = [
+        asyncio.run(a._relay_to_other_members(
+            "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
+        for _ in range(2)
+    ]
+    assert outcomes == [False, False]
+    files = _outbox_files(a, "a2a")
+    assert len(files) == 1, [p.name for p in files]
+    row = json.loads(files[0].read_text(encoding="utf-8"))
+    assert row["metadata"]["dedupe_key"] == "stable"
+
+
+def test_r3_f10_progress_note_failure_does_not_mark_relay_failed(a):
+    _relay_adapter(a)
+    a._write_outbox = AsyncMock(return_value=SimpleNamespace(success=True))
+    a._relay_progress_note = lambda *x: False
+    for _ in range(2):
+        failed = asyncio.run(a._relay_to_other_members(
+            "team", "imsg", "U", "hi", progress_key="p"))
+        assert failed is False
+    keys = {
+        c.kwargs.get("idempotency_key")
+        for c in a._write_outbox.await_args_list
+    }
+    assert len(keys) == 1 and None not in keys, keys
+
+
+def test_r3_f10_crash_between_outbox_and_note_one_row(a):
+    _relay_adapter(a)
+    a._relay_progress_note = lambda *x: False
+    asyncio.run(a._relay_to_other_members(
+        "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
+    assert len(_outbox_files(a, "a2a")) == 1
+    # Restart: fresh adapter over the same bridge dir; the progress note
+    # never landed, so the row retry re-enters the relay.
+    b = j._restart_adapter(a._bridge_dir.parent)
+    b._load_unified_threads()
+    b._relay_progress_note = lambda *x: False
+    _relay_adapter(b)
+    asyncio.run(b._relay_to_other_members(
+        "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
+    assert len(_outbox_files(a, "a2a")) == 1
+
+
+def test_r3_f10_distinct_messages_same_text_two_rows(a):
+    f._seed_thread(a, mode="participant")
+    _relay_adapter(a)
+    a.handle_message = AsyncMock()
+    for mid in ("m1", "m2"):
+        run(a, f._row(a, mid, "same text"))
+    files = _outbox_files(a, "a2a")
+    assert len(files) == 2, [p.name for p in files]
+
+
+def test_r3_f10_two_targets_one_row_each(a):
+    _relay_adapter(a, ("talk:other", "a2a:other"))
+    a._relay_progress_note = lambda *x: False
+    for _ in range(2):
+        failed = asyncio.run(a._relay_to_other_members(
+            "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
+        assert failed is False
+    assert len(_outbox_files(a, "talk")) == 1
+    assert len(_outbox_files(a, "a2a")) == 1
+
+
+def test_r3_f10_plain_reply_and_command_do_not_collide_with_relay(a):
+    _relay_adapter(a)
+    a._relay_progress_note = lambda *x: False
+    asyncio.run(a._relay_to_other_members(
+        "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
+    asyncio.run(a._write_outbox("a2a", "a2a~other", text="[U] hi"))
+    asyncio.run(a._send_reply("a2a", {"chat": {"id": "other"}}, "[U] hi"))
+    files = _outbox_files(a, "a2a")
+    assert len(files) == 3, [p.name for p in files]
+    assert len({p.name for p in files}) == 3
+    relay_names = [
+        p.name for p in files
+        if "dedupe_key" in json.loads(p.read_text(encoding="utf-8"))["metadata"]
+    ]
+    assert len(relay_names) == 1 and relay_names[0].startswith("relay-")
+    for p in files:
+        if p.name != relay_names[0]:
+            assert not p.name.startswith("relay-")

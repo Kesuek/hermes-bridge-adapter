@@ -8,6 +8,7 @@ the protokoll lifecycle. Pure mixin — state stays in
 
 
 
+import hashlib
 import json
 import logging
 import secrets
@@ -466,13 +467,23 @@ class UnifiedMixin:
         done = set(
             (self._relay_progress_load().get(pkey) or []) if pkey else []
         )
+        # F10: the outbox entry itself carries a deterministic name derived
+        # from (target, logical message identity), so even when the progress
+        # note is missing (note write failure, crash between the two writes,
+        # restart) a retry hits the same outbox entry instead of creating a
+        # second visible copy.
+        identity = dedupe_key or str(progress_key or "") or (
+            "content-" + hashlib.sha256(
+                f"{sender_name}|{text}".encode("utf-8")).hexdigest()[:16])
         failed = False
         for mb, mc in targets:
             target = f"{mb}~{mc}"
             if pkey and target in done:
                 continue
+            idempotency_key = f"relay|{target}|{identity}"
             result = await self._write_outbox(
                 mb, target, text=relay_text, metadata=meta,
+                idempotency_key=idempotency_key,
             )
             ok = getattr(result, "success", result)
             if ok is not True:
@@ -482,12 +493,13 @@ class UnifiedMixin:
                 failed = True
                 continue
             if pkey and not self._relay_progress_note(pkey, target):
-                # the mirror went out but the progress note is not durable:
-                # a retry would mirror it a second time — surface it so the
-                # caller keeps the row instead of acking the occurrence
+                # the mirror entry is durable under its deterministic name;
+                # the note is only the skip optimisation, so a missing note
+                # cannot cause a second copy and must not force a retry
                 logger.warning(
-                    "relay progress note for %s/%s not durable", pkey, target)
-                failed = True
+                    "relay progress note for %s/%s not durable — "
+                    "deterministic outbox entry stays authoritative",
+                    pkey, target)
         return failed
 
     RELAY_PROGRESS_FILE = "relay_progress.json"

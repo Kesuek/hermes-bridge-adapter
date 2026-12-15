@@ -9,6 +9,7 @@ Pure mixin — state stays in ``BridgeAdapter.__init__``.
 
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -684,24 +685,68 @@ class DeliveryMixin:
             return True  # unknown bridge → permissive
         return manifest.accepts_target(target)
 
+    def _atomic_create_json(self, path: Path, data: dict) -> bool:
+        """Atomically create ``path`` only if it does not exist yet.
+
+        Writes the JSON into a unique temp file and hard-links it into
+        place: a wrapper scanning ``*.json`` never sees a torn file, and
+        a concurrent second writer hits ``FileExistsError`` instead of
+        replacing the first entry. Returns ``True`` when the file exists
+        after the call (written now or by the other writer), ``False``
+        on any other error.
+        """
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), "utf-8"
+            )
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return True
+            return True
+        except OSError as e:
+            logger.error("Failed to create %s: %s", path, e)
+            return False
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     async def _write_outbox(
         self, bridge: str, chat_id: str, text: str = "",
         attachments: list = None, typing: bool = False,
         reply_to: str = None, thread_id: str = None,
-        metadata: dict = None,
+        metadata: dict = None, idempotency_key: str = None,
     ) -> SendResult:
         """Write a JSON file to the outbox directory.
 
         ``metadata`` rides the outbox JSON's ``metadata`` field —
         mirror copies pass a ``{"dedupe_key": ...}``; plain sends keep ``{}``.
+
+        ``idempotency_key`` names one logical delivery to ``chat_id``: the
+        file name and payload id are derived deterministically from it and
+        an existing entry is never replaced, so a repeated call (row retry,
+        restart, crash between outbox write and progress note) leaves
+        exactly one outbox file. Callers without a logical identity keep
+        the random uuid name and their independence (plain replies, command
+        replies, silent-digest batches).
         """
         outbox_dir = self._bridge_dir / "outbox" / bridge
         _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
 
-        msg_id = str(uuid.uuid4())
+        if idempotency_key:
+            digest = hashlib.sha256(
+                idempotency_key.encode("utf-8")).hexdigest()
+            msg_id = f"relay-{digest}"
+            entry_id = f"out_{digest[:8]}"
+        else:
+            msg_id = str(uuid.uuid4())
+            entry_id = f"out_{msg_id[:8]}"
         outbox = {
             "bridge": bridge,
-            "id": f"out_{msg_id[:8]}",
+            "id": entry_id,
             "target": chat_id,
             "text": text,
             "attachments": attachments or [],
@@ -712,6 +757,16 @@ class DeliveryMixin:
         }
 
         filepath = outbox_dir / f"{msg_id}.json"
+        if idempotency_key:
+            if filepath.exists():
+                logger.debug("Outbox entry already present: %s", filepath)
+                return SendResult(success=True, message_id=outbox["id"])
+            if not self._atomic_create_json(filepath, outbox):
+                logger.error("Failed to write outbox %s", filepath)
+                return SendResult(success=False, message_id="",
+                                  error=f"outbox row not written: {filepath}")
+            logger.debug("Wrote outbox: %s", filepath)
+            return SendResult(success=True, message_id=outbox["id"])
         # Atomic write — a wrapper reading the outbox sees either the
         # old or the new file, never a torn write. The bool return is
         # the delivery verdict: a swallowed OSError must NOT read as a
