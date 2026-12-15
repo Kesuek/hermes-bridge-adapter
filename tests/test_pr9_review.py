@@ -150,7 +150,8 @@ def test_f09_denied_protocol_sender(a):
 def test_f10_relay_retry(a):
     f._seed_thread(a)
     a._unified_threads["team"]["members"]["talk:x"] = {"bridge":"talk", "chat_id":"x"}
-    a._write_outbox = AsyncMock(return_value=True)
+    real_write = a._write_outbox
+    a._write_outbox = AsyncMock(side_effect=real_write)
     pair = f._row(a, "m")
     real = a._save_unified_threads
     a._save_unified_threads = lambda: False

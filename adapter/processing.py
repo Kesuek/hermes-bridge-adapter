@@ -804,19 +804,17 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         relay_name = self._resolve_unified_handle(bridge, sender)
         if relay_name.startswith("unified~"):
             relay_name = relay_name[len("unified~"):]
-        # F10: the relay occurrence identity is stable per inbox row (the
-        # inbound dedupe_key when the row carries one, else a deterministic
-        # hash over the row location and content). It is computed first so
-        # the mirror/loop identity can derive from it too — the gateway id
-        # is a fresh uuid per attempt and must never leak into either key.
-        try:
-            row_stamp = str(filepath.stat().st_mtime_ns)
-        except OSError:
-            row_stamp = ""
+        # F10 fix 3: the relay occurrence identity is stable per inbox row
+        # (the inbound dedupe_key when the row carries one, else a canonical
+        # JSON-tuple hash of bridge + inbox filename). No mtime/content/sender
+        # in the key: rewriting the same row keeps the identity, and the
+        # JSON tuple is unambiguous for arbitrary names (no `|` join). The
+        # gateway id is a fresh uuid per attempt and must never leak in.
         relay_progress_key = inbound_dedupe_key or (
-            "row-" + hashlib.sha256(
-                f"{bridge}|{filepath.name}|{row_stamp}|{sender}|{text}"
-                .encode("utf-8")).hexdigest()[:16])
+            "row-" + hashlib.sha256(json.dumps(
+                ["row", bridge, filepath.name],
+                ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")).hexdigest()[:16])
         # the logical message identity for this dispatch. A
         # first-sighting copy that already carries a dedupe_key (a hop
         # of a mirrored message) propagates ITS key so every further
@@ -830,7 +828,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         if self._is_user_allowed(bridge, _qualified_user_id(bridge, sender)):
             relay_failed = await self._relay_to_other_members(
                 unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
-                progress_key=relay_progress_key,
+                progress_key=relay_progress_key, row_path=str(filepath),
             )
             if relay_failed:
                 raise RuntimeError(

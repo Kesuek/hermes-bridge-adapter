@@ -181,12 +181,13 @@ def test_r2_f10_relay_reports_outbox_failure(a):
     f._seed_thread(a)
     a._unified_threads["team"]["members"]["a2a:tc2"] = {
         "bridge": "a2a", "chat_id": "other", "user_id": "u2"}
+    real_write = a._write_outbox
     a._write_outbox = AsyncMock(side_effect=lambda *ar, **kw: {
         "target": kw.get("target")})
     failed = asyncio.run(a._relay_to_other_members(
         "team", "imsg", "U1", "hi", progress_key="p"))
     assert failed is True
-    a._write_outbox = AsyncMock(return_value=SimpleNamespace(success=True))
+    a._write_outbox = AsyncMock(side_effect=real_write)
     failed = asyncio.run(a._relay_to_other_members(
         "team", "imsg", "U1", "hi", progress_key="p"))
     assert failed is False

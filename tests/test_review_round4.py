@@ -127,7 +127,7 @@ def test_f10_corrupt_existing_outbox_is_not_success(a, content):
     _member(a, "a2a", "other")
     assert _relay(a) is False
     file, = _outbox(a, "a2a")
-    a._relay_progress_path().unlink()
+    a._relay_progress_reset()
     file.write_text(content, encoding="utf-8")
     before = file.read_bytes()
     assert _relay(a) is True, "corrupt existing entry must fail closed"
@@ -154,7 +154,7 @@ def test_f10_mismatched_existing_payload_fails_closed(a, field, value):
     _member(a, "a2a", "other")
     assert _relay(a) is False
     file, = _outbox(a, "a2a")
-    a._relay_progress_path().unlink()
+    a._relay_progress_reset()
     payload = json.loads(file.read_text(encoding="utf-8"))
     payload[field] = value
     file.write_text(json.dumps(payload), encoding="utf-8")
@@ -242,7 +242,7 @@ def test_f10_keyed_retry_after_live_wrapper_drain_no_duplicate(tmp_path):
 
 def test_f10_intent_write_failure_creates_no_outbox_and_reports_failed(a):
     _member(a, "a2a", "other")
-    a._relay_progress_set = lambda *args: False
+    a._relay_progress_set = lambda *args, **kwargs: False
     assert _relay(a) is True
     assert _outbox(a, "a2a") == []
 
@@ -252,19 +252,25 @@ def test_f10_retry_promotes_intent_after_created_write_failure(a):
     real_set = a._relay_progress_set
     state = {"fail_created": True}
 
-    def flaky(pkey, target, value):
+    def flaky(pkey, target, value, **kwargs):
         if value == "created" and state["fail_created"]:
             state["fail_created"] = False
             return False
-        return real_set(pkey, target, value)
+        return real_set(pkey, target, value, **kwargs)
 
     a._relay_progress_set = flaky
     assert _relay(a) is True
-    file, = _outbox(a, "a2a")
+    # F10 fix 3 invariant: a visible outbox entry exists only after the
+    # durable created marker landed. The failed created write leaves the
+    # staged entry invisible for the wrapper.
+    assert _outbox(a, "a2a") == []
+    staged = list((a._bridge_dir / "outbox" / "a2a").glob("*.staged"))
+    assert len(staged) == 1
     assert _progress(a)["p"]["a2a~other"]["state"] == "intent"
     assert _relay(a) is False
-    assert _outbox(a, "a2a") == [file]
+    file, = _outbox(a, "a2a")
     assert _progress(a)["p"]["a2a~other"]["state"] == "created"
+    assert [p for p in (a._bridge_dir / "outbox" / "a2a").glob("*.staged")] == []
 
 
 def test_f10_intent_without_file_creates_on_retry(a):
@@ -291,7 +297,7 @@ def test_f10_orphan_valid_entry_is_adopted_as_created(a):
     _member(a, "a2a", "other")
     assert _relay(a) is False
     file, = _outbox(a, "a2a")
-    a._relay_progress_path().unlink()
+    a._relay_progress_reset()
     assert _relay(a) is False
     assert _outbox(a, "a2a") == [file]
     assert _progress(a)["p"]["a2a~other"]["state"] == "created"

@@ -690,11 +690,59 @@ class DeliveryMixin:
         "typing", "reply_to", "thread_id", "metadata",
     })
 
+    OUTBOX_STAGED_SUFFIX = ".staged"
+
     def _outbox_idempotency_path(self, bridge: str,
                                  idempotency_key: str) -> Path:
         """Deterministic outbox path for one logical delivery."""
         digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
         return self._bridge_dir / "outbox" / bridge / f"relay-{digest}.json"
+
+    def _outbox_staged_path(self, bridge: str,
+                            idempotency_key: str) -> Path:
+        """Deterministic STAGED path for one logical delivery.
+
+        Deliberately NOT ``*.json``: wrappers scan ``*.json`` and the 1h
+        cleanup only sweeps ``*.json``, so a staged entry is invisible to both
+        until it is promoted atomically to the visible path.
+        """
+        digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        return (self._bridge_dir / "outbox" / bridge
+                / f"relay-{digest}{self.OUTBOX_STAGED_SUFFIX}")
+
+    def _build_outbox_entry(
+        self, bridge: str, chat_id: str, text: str = "",
+        attachments: list | None = None, typing: bool = False,
+        reply_to: str | None = None, thread_id: str | None = None,
+        metadata: dict | None = None, idempotency_key: str | None = None,
+    ) -> tuple[dict, Path]:
+        """Build the deterministic outbox payload and its visible path.
+
+        Single source of truth for the payload shape, id derivation and path
+        used by ``_write_outbox`` (visible and staged) and the staged promoter.
+        """
+        outbox_dir = self._bridge_dir / "outbox" / bridge
+        if idempotency_key:
+            filepath = self._outbox_idempotency_path(bridge, idempotency_key)
+            msg_id = filepath.stem
+            digest = msg_id[len("relay-"):]
+            entry_id = f"out_{digest[:8]}"
+        else:
+            msg_id = str(uuid.uuid4())
+            entry_id = f"out_{msg_id[:8]}"
+            filepath = outbox_dir / f"{msg_id}.json"
+        outbox = {
+            "bridge": bridge,
+            "id": entry_id,
+            "target": chat_id,
+            "text": text,
+            "attachments": attachments or [],
+            "typing": typing,
+            "reply_to": reply_to,
+            "thread_id": thread_id,
+            "metadata": dict(metadata or {}),
+        }
+        return outbox, filepath
 
     @staticmethod
     def _outbox_entry_matches(path: Path, expected: dict) -> bool:
@@ -765,6 +813,7 @@ class DeliveryMixin:
         attachments: list = None, typing: bool = False,
         reply_to: str = None, thread_id: str = None,
         metadata: dict = None, idempotency_key: str = None,
+        staged: bool = False,
     ) -> SendResult:
         """Write a JSON file to the outbox directory.
 
@@ -778,33 +827,25 @@ class DeliveryMixin:
         exactly one outbox file. Callers without a logical identity keep
         the random uuid name and their independence (plain replies, command
         replies, silent-digest batches).
+
+        ``staged=True`` (requires ``idempotency_key``) writes the same
+        validated payload to the invisible ``.staged`` path: wrappers and
+        cleanup never see it until ``_promote_staged_outbox`` renames it into
+        place after the durable ``created`` marker landed (F10 fix 3).
         """
-        outbox_dir = self._bridge_dir / "outbox" / bridge
+        if staged and not idempotency_key:
+            return SendResult(success=False, message_id="",
+                              error="staged outbox write needs idempotency_key")
+        outbox, filepath = self._build_outbox_entry(
+            bridge, chat_id, text=text, attachments=attachments,
+            typing=typing, reply_to=reply_to, thread_id=thread_id,
+            metadata=metadata, idempotency_key=idempotency_key)
+        outbox_dir = filepath.parent
         _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
 
         if idempotency_key:
-            filepath = self._outbox_idempotency_path(bridge, idempotency_key)
-            msg_id = filepath.stem
-            digest = msg_id[len("relay-"):]
-            entry_id = f"out_{digest[:8]}"
-        else:
-            msg_id = str(uuid.uuid4())
-            entry_id = f"out_{msg_id[:8]}"
-        outbox = {
-            "bridge": bridge,
-            "id": entry_id,
-            "target": chat_id,
-            "text": text,
-            "attachments": attachments or [],
-            "typing": typing,
-            "reply_to": reply_to,
-            "thread_id": thread_id,
-            "metadata": dict(metadata or {}),
-        }
-
-        filepath = (self._outbox_idempotency_path(bridge, idempotency_key)
-                    if idempotency_key else outbox_dir / f"{msg_id}.json")
-        if idempotency_key:
+            if staged:
+                filepath = self._outbox_staged_path(bridge, idempotency_key)
             if filepath.exists():
                 if self._outbox_entry_matches(filepath, outbox):
                     logger.debug("Outbox entry already present: %s", filepath)
@@ -831,6 +872,52 @@ class DeliveryMixin:
                               error=f"outbox row not written: {filepath}")
         logger.debug("Wrote outbox: %s", filepath)
         return SendResult(success=True, message_id=outbox["id"])
+
+    def _promote_staged_outbox(
+        self, bridge: str, chat_id: str, text: str,
+        metadata: dict | None, idempotency_key: str,
+    ) -> bool:
+        """Atomically promote the staged entry to the wrapper-visible path.
+
+        Crash-safe: the staged file is moved with ``os.replace`` (the entry
+        exists either at the staged path or at the visible path, never both,
+        never torn). A concurrent promoter that already won is tolerated after
+        validating its visible entry; a damaged/mismatching visible entry is
+        fail-closed.
+        """
+        staged = self._outbox_staged_path(bridge, idempotency_key)
+        expected, visible = self._build_outbox_entry(
+            bridge, chat_id, text=text, metadata=metadata,
+            idempotency_key=idempotency_key)
+        _mkdir_private(visible.parent)
+        if visible.exists():
+            if not self._outbox_entry_matches(visible, expected):
+                logger.error(
+                    "Existing promoted outbox entry mismatches: %s", visible)
+                return False
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return True
+        if not staged.exists():
+            return False
+        if not self._outbox_entry_matches(staged, expected):
+            logger.error("Staged outbox entry mismatches: %s", staged)
+            return False
+        try:
+            os.replace(staged, visible)
+        except OSError as e:
+            # a concurrent promoter may have moved it already
+            if visible.exists() and self._outbox_entry_matches(visible, expected):
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return True
+            logger.error("Failed to promote staged outbox %s: %s", staged, e)
+            return False
+        return True
 
     def _is_mentioned(self, text: str, bridge: str = "") -> bool:
         """Check if the agent is mentioned, using bridge-specific patterns if available."""
