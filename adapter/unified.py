@@ -58,6 +58,8 @@ class UnifiedMixin:
         self._unified_threads = {}
         self._unified_state_unreadable = False
         self._migration_stamped_euids = set()
+        if getattr(self, "_pending_dispatch_undos", None) is None:
+            self._pending_dispatch_undos = self._pending_undo_load()
         p = self._unified_path() if self._bridge_dir else None
         try:
             self._unified_threads = load_unified_state(p)
@@ -532,7 +534,11 @@ class UnifiedMixin:
         """
         chat_id = (data.get("chat", {}) or {}).get("id", "") or data.get("sender", "")
         target = f"{bridge}~{chat_id}"
-        await self._write_outbox(bridge, target, text=message)
+        result = await self._write_outbox(bridge, target, text=message)
+        if getattr(result, "success", result) is False:
+            raise RuntimeError(
+                f"/unified command reply to {target} not accepted — the "
+                "command is not confirmed, row stays for the retry")
 
     # ── /unified command handlers ────────────────────────────────────
 

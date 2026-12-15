@@ -311,7 +311,7 @@ class DeliveryMixin:
             results = []
             resolved_reply_to = self._resolve_reply_to(reply_to)
             # Agent replies into a unified thread are prefixed with the
-            # agent's handle so recipients see "[Felix] ..." not an
+            # agent's handle so recipients see the handle, not an
             # anonymous message.
             agent_text = f"[{self._agent_handle}] {text}" if text else text
             for member in members.values():

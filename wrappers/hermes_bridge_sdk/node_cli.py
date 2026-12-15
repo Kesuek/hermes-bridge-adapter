@@ -101,8 +101,9 @@ def _parse_node_yaml_cli(text: str) -> str:
         end = value.find(quote, 1)
         if end == -1:
             return ""  # unterminated quote -> unusable
-        rest = value[end + 1:].strip()
-        if rest and not rest.startswith("#"):
+        raw_rest = value[end + 1:]
+        rest = raw_rest.strip()
+        if rest and not (raw_rest[0] in " \t" and rest.startswith("#")):
             return ""  # trailing junk after the quoted scalar -> corrupt
         return value[1:end]
     # unquoted: everything up to ' #' is the value
@@ -113,6 +114,9 @@ def _parse_node_yaml_cli(text: str) -> str:
     if value.lower() in {"null", "~", "true", "false", "yes", "no",
                          "on", "off"}:
         return ""
+    if value.replace(".", "", 1).replace("+", "", 1).replace("-", "", 1) \
+            .isdigit():
+        return ""  # numeric YAML scalar, not a path token
     # A binary reference is a single token: an absolute path (``/...``), a
     # home-relative path (``~/...``), a relative path (``./bin/...``) or a
     # plain executable NAME resolved via PATH (``iowap-cli``). Anything with

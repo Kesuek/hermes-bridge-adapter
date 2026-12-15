@@ -224,11 +224,7 @@ class InboxTransaction:
         st["buffer"] = remaining
         if not owner._save_unified_threads():
             st["buffer"] = buf
-            pending = getattr(owner, "_pending_dispatch_undos", None)
-            if pending is None:
-                pending = owner._pending_dispatch_undos = []
-            if (name, euid) not in pending:
-                pending.append((name, euid))
+            owner._note_pending_undo(name, euid)
             logger.warning(
                 "frequency ledger copy %s could not be taken back — "
                 "retried before the next attempt", euid)

@@ -1240,8 +1240,7 @@ class A2aDigest:
         states = self._all_states()
         state_missing = (self._state_path is not None
                          and not self._state_path.exists())
-        if getattr(self, "_state_unreadable", False) or (
-                state_missing and not states):
+        if getattr(self, "_state_unreadable", False) or state_missing:
             # F17: the state file is unreadable OR the ledger holds
             # emissions while the state file is absent altogether — the
             # loaded "empty" state is NOT truth, and an empty buffer would

@@ -7,6 +7,7 @@ Pure mixin — state stays in ``BridgeAdapter.__init__``.
 
 
 
+import json
 import asyncio
 import logging
 import math
@@ -589,12 +590,61 @@ class BuffersMixin:
             "" if name is None else f" of thread {name!r}")
         return self._journal().resolve(name, skip=owned)
 
+    def _pending_undo_path(self):
+        return (self._bridge_dir / "dispatch_undo_pending.json"
+                if self._bridge_dir else None)
+
+    def _pending_undo_load(self) -> list:
+        """Durable pending-undo entries (thread, euid); tolerant read."""
+        p = self._pending_undo_path()
+        if not p or not p.exists():
+            return []
+        try:
+            data = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            return []
+        out = []
+        for item in data if isinstance(data, list) else []:
+            if (isinstance(item, list) and len(item) == 2
+                    and all(isinstance(x, str) for x in item)):
+                out.append((item[0], item[1]))
+        return out
+
+    def _pending_undo_store(self, items) -> None:
+        p = self._pending_undo_path()
+        if not p:
+            return
+        try:
+            self._atomic_write_json(p, [list(x) for x in items])
+        except Exception:                       # noqa: BLE001 - best effort
+            logger.warning("could not persist pending dispatch undos")
+
+    def _note_pending_undo(self, name: str, euid: str) -> None:
+        pending = getattr(self, "_pending_dispatch_undos", None)
+        if pending is None:
+            pending = self._pending_dispatch_undos = []
+        if (name, euid) not in pending:
+            pending.append((name, euid))
+            self._pending_undo_store(pending)
+
     def _resolution_sweep(self) -> bool:
         """First duty of the buffer-flush tick (§9.1): converge orphans."""
-        ok = self._resolve_unowned_batches(None)
-        if ok:
-            self._unified_replay_failed = False
-        return ok
+        if not self._resolve_unowned_batches(None):
+            self._unified_replay_failed = True
+            return False
+        # the replay gate opens only when the journal file itself is
+        # readable — a corrupt journal reads as empty batches for the
+        # sweep, and the sweep alone must never lift the gate
+        try:
+            self._journal().load()
+        except Exception as e:                  # noqa: BLE001 - fail closed
+            logger.warning(
+                "flush journal still unreadable after resolution sweep — "
+                "ingress and timer stay halted: %s", e)
+            self._unified_replay_failed = True
+            return False
+        self._unified_replay_failed = False
+        return True
 
     def _journal_quarantine(self):
         """The JQ sidecar of the legacy-overlap quarantine."""

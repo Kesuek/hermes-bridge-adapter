@@ -268,7 +268,8 @@ class IngressMixin:
         ttl = self.DEDUP_TTL
         pruned = {
             k: v for k, v in previous.items()
-            if self._is_pending_key(k) or now - self._ledger_ts(v) < ttl
+            if (self._is_pending_key(k) or self._is_command_marker(k)
+                or now - self._ledger_ts(v) < ttl)
         }
         pruned[raw_key] = {"ts": now}
         cap = self.DEDUP_CAP
@@ -280,11 +281,14 @@ class IngressMixin:
             # confirmation vanishes from the durable ledger)
             protected = set(getattr(self, "_txn_protected", ()) or ())
             pending = {k: v for k, v in pruned.items()
-                       if self._is_pending_key(k) or k in protected}
+                       if (self._is_pending_key(k)
+                           or k in protected)
+                       or self._is_command_marker(k)}
             confirmed = sorted(
                 ((k, v) for k, v in pruned.items()
                  if not self._is_pending_key(k) and k != raw_key
-                 and k not in protected),
+                 and k not in protected
+                 and not self._is_command_marker(k)),
                 key=lambda kv: self._ledger_ts(kv[1]),
                 reverse=True,
             )
@@ -330,6 +334,15 @@ class IngressMixin:
         """Is this ledger key an UNCONFIRMED record (``pk~`` / ``pi~``)?"""
         return key.startswith(self.DEDUP_PENDING_PREFIX) or key.startswith(
             self.DEDUP_ID_PENDING_PREFIX)
+
+    def _is_command_marker(self, key: str) -> bool:
+        """Is this ledger key a durable command-execution marker (``cx~``)?
+
+        Pinned like pending records: TTL and cap pruning must never evict
+        the proof that a command's side effects already ran — losing it
+        would let a confirmation retry execute the command a second time.
+        """
+        return str(key).startswith(self.COMMAND_EXEC_PREFIX)
 
     def _write_ledger(self) -> bool:
         """Persist the in-memory ledger (checked; the caller rolls back).
@@ -415,7 +428,12 @@ class IngressMixin:
         key = self._inbound_dedupe_key(data)
         if key:
             return key
+        try:
+            stamp = str(filepath.stat().st_mtime_ns)
+        except OSError:
+            stamp = ""
         basis = "\x00".join([bridge, getattr(filepath, "name", ""),
+                              stamp,
                               str(data.get("sender") or ""),
                               str(data.get("text") or "")])
         return "row-" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]

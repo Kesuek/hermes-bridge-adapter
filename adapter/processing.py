@@ -718,6 +718,7 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             st["buffer"] = buf
             remaining.append((name, euid))
         self._pending_dispatch_undos = remaining
+        self._pending_undo_store(remaining)
 
     def _pi_resolve_unified_target(
         self, bridge: str, sender: str, chat_id: str
@@ -1043,6 +1044,11 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
                 f"unified resolution failed ({unified_name}) — "
                 "row stays for retry")
         self._retry_pending_dispatch_undos()
+        if any(n == unified_name for n, _ in
+               (getattr(self, "_pending_dispatch_undos", None) or [])):
+            raise RuntimeError(
+                f"pending dispatch undo for {unified_name!r} not settled — "
+                "no further dispatch until the frequency ledger is clean")
         st = self._adaptive_state(unified_name)
         pre = _adaptive_snapshot(st)
         act, detail = self._buffer_note(
@@ -1096,9 +1102,11 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
             # full old snapshot over interim entries) — a failed turn must
             # not count toward the frequency.
             undo_euid = None
+            prev_euids = {m.get("euid") for m in (pre.get("buffer") or [])
+                          if isinstance(m, dict)}
             for m in reversed(st.get("buffer") or []):
                 if (isinstance(m, dict) and m.get("dispatched") is True
-                        and m.get("mid") == qualified_mid):
+                        and m.get("euid") not in prev_euids):
                     undo_euid = m.get("euid")
                     break
             if undo_euid:
