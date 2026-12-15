@@ -458,29 +458,40 @@ class UnifiedMixin:
             return False
         relay_text = f"[{sender_name}] {text}"
         meta = {"dedupe_key": dedupe_key} if dedupe_key else None
-        # F10: per-target relay progress, keyed by the logical message
-        # identity (dedupe_key). A retry of the same message (e.g. after a
-        # failed checked state write further down the pipeline) must not
-        # emit a second outbox copy to a target that already got one — a
-        # stable key alone does not stop a second visible message.
+        # F10: durable per-(key, target) hand-off state survives the wrapper
+        # unlink; the outbox key is derived from the stable per-row
+        # occurrence identity. progress_key is that occurrence identity;
+        # dedupe_key is only the logical hop identity and may be re-minted
+        # on a retry by older callers, so it never outranks a progress_key.
         pkey = str(progress_key or dedupe_key)
-        done = set(
-            (self._relay_progress_load().get(pkey) or []) if pkey else []
-        )
-        # F10: the outbox entry itself carries a deterministic name derived
-        # from (target, logical message identity), so even when the progress
-        # note is missing (note write failure, crash between the two writes,
-        # restart) a retry hits the same outbox entry instead of creating a
-        # second visible copy.
-        identity = dedupe_key or str(progress_key or "") or (
+        identity = pkey or (
             "content-" + hashlib.sha256(
                 f"{sender_name}|{text}".encode("utf-8")).hexdigest()[:16])
+        if not pkey:
+            pkey = identity
         failed = False
         for mb, mc in targets:
             target = f"{mb}~{mc}"
-            if pkey and target in done:
+            idempotency_key = json.dumps(
+                ["relay", mb, mc, identity],
+                ensure_ascii=False, separators=(",", ":"))
+            entry_path = self._outbox_idempotency_path(mb, idempotency_key)
+            entry_exists = entry_path.exists()
+            state = self._relay_progress_state(pkey, target)
+            if state == "created" and not entry_exists:
+                # the wrapper drained (sent + unlinked) the entry or the 1h
+                # cleanup removed it — the hand-off already happened, never
+                # send the same logical delivery a second time
                 continue
-            idempotency_key = f"relay|{target}|{identity}"
+            if not entry_exists and state != "intent":
+                # fresh delivery: durable intent BEFORE the outbox entry so
+                # a failed intent write leaves no file and reports failure
+                if not self._relay_progress_set(pkey, target, "intent"):
+                    logger.warning(
+                        "relay hand-off intent for %s/%s not durable — "
+                        "no outbox entry created", pkey, target)
+                    failed = True
+                    continue
             result = await self._write_outbox(
                 mb, target, text=relay_text, metadata=meta,
                 idempotency_key=idempotency_key,
@@ -492,14 +503,21 @@ class UnifiedMixin:
                     "stays unserved for the retry", target)
                 failed = True
                 continue
-            if pkey and not self._relay_progress_note(pkey, target):
-                # the mirror entry is durable under its deterministic name;
-                # the note is only the skip optimisation, so a missing note
-                # cannot cause a second copy and must not force a retry
+            if state != "created" and not self._relay_progress_set(
+                    pkey, target, "created"):
+                logger.warning(
+                    "relay hand-off state for %s/%s not durable — row "
+                    "retry kept", pkey, target)
+                failed = True
+                continue
+            if not self._relay_progress_note(pkey, target):
+                # a failed progress note is NOT success: the row retries,
+                # but the durable created record (and the outbox entry)
+                # means the retry will not mirror a second visible copy
                 logger.warning(
                     "relay progress note for %s/%s not durable — "
-                    "deterministic outbox entry stays authoritative",
-                    pkey, target)
+                    "hand-off state stays authoritative", pkey, target)
+                failed = True
         return failed
 
     RELAY_PROGRESS_FILE = "relay_progress.json"
@@ -509,34 +527,70 @@ class UnifiedMixin:
                 if self._bridge_dir else None)
 
     def _relay_progress_load(self) -> dict:
-        """Durable per-target relay progress (W3-tolerant read: a corrupt
-        progress file yields an empty map — at worst one repeated mirror,
-        never a lost message)."""
+        """Durable per-(key, target) hand-off state.
+
+        Mapping ``key -> target -> {"state": "intent" | "created"}``.
+        Legacy list values (previous progress format) read as ``created``
+        entries. W3-tolerant: a corrupt progress file yields an empty map —
+        at worst one repeated mirror, never a lost message.
+        """
         p = self._relay_progress_path()
         if not p or not p.exists():
             return {}
         try:
-            data = json.loads(p.read_text("utf-8"))
+            raw = json.loads(p.read_text("utf-8"))
         except (OSError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        data = {}
+        for key, value in raw.items():
+            if isinstance(value, list):
+                data[key] = {
+                    str(t): {"state": "created"}
+                    for t in value if isinstance(t, str)
+                }
+            elif isinstance(value, dict):
+                recs = {}
+                for target, rec in value.items():
+                    if (isinstance(rec, dict)
+                            and rec.get("state") in ("intent", "created")):
+                        recs[str(target)] = {"state": rec["state"]}
+                data[key] = recs
+        return data
 
-    def _relay_progress_note(self, dedupe_key: str, target: str) -> bool:
-        """Record one delivered relay copy (checked atomic write)."""
+    def _relay_progress_state(self, key: str, target: str) -> str:
+        """Current durable hand-off state for one (key, target), or ''."""
+        rec = self._relay_progress_load().get(key, {}).get(target)
+        return str(rec.get("state", "")) if isinstance(rec, dict) else ""
+
+    def _relay_progress_set(self, key: str, target: str, state: str) -> bool:
+        """Durably record one hand-off state transition (checked write).
+
+        ``created`` is terminal: an existing ``created`` record is never
+        downgraded to ``intent``.
+        """
         p = self._relay_progress_path()
         if not p:
             return True
         data = self._relay_progress_load()
-        targets = data.setdefault(dedupe_key, [])
-        if not isinstance(targets, list):
-            targets = data[dedupe_key] = []
-        if target not in targets:
-            targets.append(target)
+        recs = data.setdefault(key, {})
+        if not isinstance(recs, dict):
+            recs = data[key] = {}
+        previous = recs.get(target)
+        if (state == "intent" and isinstance(previous, dict)
+                and previous.get("state") == "created"):
+            return True
+        recs[target] = {"state": state}
         # bound the map: keep the newest 500 logical messages
         if len(data) > 500:
             for k in list(data)[:-500]:
                 data.pop(k, None)
         return bool(self._atomic_write_json(p, data))
+
+    def _relay_progress_note(self, dedupe_key: str, target: str) -> bool:
+        """Legacy note hook: the durable created record is the evidence."""
+        return self._relay_progress_state(dedupe_key, target) == "created"
 
     async def _send_reply(self, bridge: str, data: dict, message: str) -> None:
         """Write an outbox reply to the sender of a ``/unified`` command.

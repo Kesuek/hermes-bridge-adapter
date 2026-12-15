@@ -185,21 +185,27 @@ def test_r3_f10_progress_note_failure_keeps_one_outbox_row(a):
             "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
         for _ in range(2)
     ]
-    assert outcomes == [False, False]
+    # a failed progress note is reported as relay_failed (row retry) while
+    # the deterministic entry keeps the hand-off at exactly one copy
+    assert outcomes == [True, True]
     files = _outbox_files(a, "a2a")
     assert len(files) == 1, [p.name for p in files]
     row = json.loads(files[0].read_text(encoding="utf-8"))
     assert row["metadata"]["dedupe_key"] == "stable"
 
 
-def test_r3_f10_progress_note_failure_does_not_mark_relay_failed(a):
+def test_r3_f10_progress_note_failure_is_reported_key_stable(a):
     _relay_adapter(a)
     a._write_outbox = AsyncMock(return_value=SimpleNamespace(success=True))
     a._relay_progress_note = lambda *x: False
-    for _ in range(2):
-        failed = asyncio.run(a._relay_to_other_members(
+    outcomes = [
+        asyncio.run(a._relay_to_other_members(
             "team", "imsg", "U", "hi", progress_key="p"))
-        assert failed is False
+        for _ in range(2)
+    ]
+    # first attempt reports the failed note; the retry sees the durable
+    # created record and does not re-issue the outbox write
+    assert outcomes == [True, False]
     keys = {
         c.kwargs.get("idempotency_key")
         for c in a._write_outbox.await_args_list
@@ -240,7 +246,8 @@ def test_r3_f10_two_targets_one_row_each(a):
     for _ in range(2):
         failed = asyncio.run(a._relay_to_other_members(
             "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))
-        assert failed is False
+        # the persistently failing note keeps the relay reported as failed
+        assert failed is True
     assert len(_outbox_files(a, "talk")) == 1
     assert len(_outbox_files(a, "a2a")) == 1
 

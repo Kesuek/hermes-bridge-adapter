@@ -685,15 +685,57 @@ class DeliveryMixin:
             return True  # unknown bridge → permissive
         return manifest.accepts_target(target)
 
+    OUTBOX_ENTRY_FIELDS = frozenset({
+        "bridge", "id", "target", "text", "attachments",
+        "typing", "reply_to", "thread_id", "metadata",
+    })
+
+    def _outbox_idempotency_path(self, bridge: str,
+                                 idempotency_key: str) -> Path:
+        """Deterministic outbox path for one logical delivery."""
+        digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        return self._bridge_dir / "outbox" / bridge / f"relay-{digest}.json"
+
+    @staticmethod
+    def _outbox_entry_matches(path: Path, expected: dict) -> bool:
+        """Validate an existing idempotent entry against the expected row.
+
+        Fail closed on any damage or identity mismatch: the entry is the
+        durable hand-off evidence for one logical delivery, so an empty,
+        truncated, schema-incomplete or mismatching file must never be
+        acknowledged as delivered.
+        """
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        if set(data) != DeliveryMixin.OUTBOX_ENTRY_FIELDS:
+            return False
+        if not isinstance(data.get("metadata"), dict):
+            return False
+        if not isinstance(data.get("attachments"), list):
+            return False
+        if not isinstance(data.get("typing"), bool):
+            return False
+        for field in ("bridge", "id", "target", "text",
+                      "attachments", "typing", "reply_to", "thread_id",
+                      "metadata"):
+            if data.get(field) != expected.get(field):
+                return False
+        return True
+
     def _atomic_create_json(self, path: Path, data: dict) -> bool:
         """Atomically create ``path`` only if it does not exist yet.
 
         Writes the JSON into a unique temp file and hard-links it into
         place: a wrapper scanning ``*.json`` never sees a torn file, and
         a concurrent second writer hits ``FileExistsError`` instead of
-        replacing the first entry. Returns ``True`` when the file exists
-        after the call (written now or by the other writer), ``False``
-        on any other error.
+        replacing the first entry. On ``FileExistsError`` the existing
+        entry is validated against ``data``; a damaged or mismatching
+        entry is fail-closed (``False``, never overwritten). Returns
+        ``True`` only when the entry exists and matches.
         """
         tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -703,7 +745,11 @@ class DeliveryMixin:
             try:
                 os.link(tmp, path)
             except FileExistsError:
-                return True
+                if not self._outbox_entry_matches(path, data):
+                    logger.error(
+                        "Existing outbox entry is damaged or mismatches the "
+                        "expected delivery: %s", path)
+                    return False
             return True
         except OSError as e:
             logger.error("Failed to create %s: %s", path, e)
@@ -737,9 +783,9 @@ class DeliveryMixin:
         _mkdir_private(outbox_dir)  # S-F3: owner-only, umask-independent
 
         if idempotency_key:
-            digest = hashlib.sha256(
-                idempotency_key.encode("utf-8")).hexdigest()
-            msg_id = f"relay-{digest}"
+            filepath = self._outbox_idempotency_path(bridge, idempotency_key)
+            msg_id = filepath.stem
+            digest = msg_id[len("relay-"):]
             entry_id = f"out_{digest[:8]}"
         else:
             msg_id = str(uuid.uuid4())
@@ -756,11 +802,19 @@ class DeliveryMixin:
             "metadata": dict(metadata or {}),
         }
 
-        filepath = outbox_dir / f"{msg_id}.json"
+        filepath = (self._outbox_idempotency_path(bridge, idempotency_key)
+                    if idempotency_key else outbox_dir / f"{msg_id}.json")
         if idempotency_key:
             if filepath.exists():
-                logger.debug("Outbox entry already present: %s", filepath)
-                return SendResult(success=True, message_id=outbox["id"])
+                if self._outbox_entry_matches(filepath, outbox):
+                    logger.debug("Outbox entry already present: %s", filepath)
+                    return SendResult(success=True, message_id=outbox["id"])
+                logger.error(
+                    "Existing outbox entry is damaged or mismatches the "
+                    "expected delivery: %s", filepath)
+                return SendResult(
+                    success=False, message_id="",
+                    error=f"outbox entry mismatch: {filepath}")
             if not self._atomic_create_json(filepath, outbox):
                 logger.error("Failed to write outbox %s", filepath)
                 return SendResult(success=False, message_id="",

@@ -804,22 +804,29 @@ class BridgeAdapter(FunnelMixin, IngressMixin, BuffersMixin, UnifiedMixin, Deliv
         relay_name = self._resolve_unified_handle(bridge, sender)
         if relay_name.startswith("unified~"):
             relay_name = relay_name[len("unified~"):]
+        # F10: the relay occurrence identity is stable per inbox row (the
+        # inbound dedupe_key when the row carries one, else a deterministic
+        # hash over the row location and content). It is computed first so
+        # the mirror/loop identity can derive from it too — the gateway id
+        # is a fresh uuid per attempt and must never leak into either key.
+        try:
+            row_stamp = str(filepath.stat().st_mtime_ns)
+        except OSError:
+            row_stamp = ""
+        relay_progress_key = inbound_dedupe_key or (
+            "row-" + hashlib.sha256(
+                f"{bridge}|{filepath.name}|{row_stamp}|{sender}|{text}"
+                .encode("utf-8")).hexdigest()[:16])
         # the logical message identity for this dispatch. A
         # first-sighting copy that already carries a dedupe_key (a hop
         # of a mirrored message) propagates ITS key so every further
-        # hop stays the same logical message; a fresh inbound mints one
-        # from its gateway_msg_id. Every mirror copy carries it — and
-        # the ledger saw/notes it, so a later loop-back hop is dropped.
-        mirror_key = inbound_dedupe_key or self._mint_dedupe_key(gateway_msg_id)
+        # hop stays the same logical message; a fresh inbound derives
+        # one from the stable occurrence key. Every mirror copy carries
+        # it — and the ledger saw/notes it, so a later loop-back hop is
+        # dropped. A retry of the same row yields the same key.
+        mirror_key = inbound_dedupe_key or self._mint_dedupe_key(
+            relay_progress_key)
         receipt_key = mirror_key
-        # F10: the relay-progress identity is stable per inbox occurrence
-        # (the dedupe_key if the row carries one, else a hash over the
-        # bridge + the inbox row path) so a retry of the SAME row skips the
-        # targets it already mirrored
-        relay_progress_key = inbound_dedupe_key or (
-            "row-" + hashlib.sha256(
-                f"{bridge}|{filepath.name}|{sender}|{text}"
-                .encode("utf-8")).hexdigest()[:16])
         if self._is_user_allowed(bridge, _qualified_user_id(bridge, sender)):
             relay_failed = await self._relay_to_other_members(
                 unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
