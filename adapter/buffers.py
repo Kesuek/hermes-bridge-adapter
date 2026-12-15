@@ -111,25 +111,45 @@ class BuffersMixin:
                 return True
         return False
 
+    @staticmethod
+    def _member_bridges(member: dict) -> set:
+        """Every bridge a member record reaches: primary + merged addresses."""
+        bridges = {str(member.get("bridge") or "")}
+        for addr in member.get("addresses") or []:
+            if isinstance(addr, dict):
+                bridges.add(str(addr.get("bridge") or ""))
+        bridges.discard("")
+        return bridges
+
     def _legacy_mid_bridge(self, name: str, sender: str) -> str:
         """The ONE bridge an unqualified legacy mid can be attributed to.
 
         Returns ``""`` when the attribution is ambiguous (a unified thread
         spans bridges and a local id is only unique per bridge, I1). The
         sender's own member entry is the primary evidence; a single-bridge
-        thread needs none.
+        thread needs none. A member's merged ``addresses`` count as the
+        same member's bridge reach (``_find_unified_for_member`` routes
+        them here), so a merged second bridge makes the bare id ambiguous
+        too — a wrong drop would lose a distinct message.
         """
         thread = self._unified_threads.get(name) or {}
         members = [m for m in (thread.get("members") or {}).values()
                    if isinstance(m, dict)]
-        bridges = {str(m.get("bridge") or "") for m in members}
-        bridges.discard("")
+        bridges = set()
+        for member in members:
+            bridges |= self._member_bridges(member)
         if len(bridges) == 1:
             return next(iter(bridges))
-        sender_bridges = {
-            str(m.get("bridge") or "") for m in members
-            if str(m.get("user_id") or "") == str(sender)
-        }
+        sender_bridges = set()
+        for member in members:
+            addresses = [a for a in (member.get("addresses") or [])
+                         if isinstance(a, dict)]
+            if str(member.get("user_id") or "") == str(sender):
+                sender_bridges |= self._member_bridges(member)
+                continue
+            for addr in addresses:
+                if str(addr.get("user_id") or "") == str(sender):
+                    sender_bridges.add(str(addr.get("bridge") or ""))
         sender_bridges.discard("")
         return next(iter(sender_bridges)) if len(sender_bridges) == 1 else ""
 

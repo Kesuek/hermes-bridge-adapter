@@ -288,6 +288,42 @@ def test_bare_mid_is_not_evidence_when_its_bridge_is_ambiguous(tmp_path):
     assert "m501" in [e.get("mid") for e in buffer]        # legacy kept
 
 
+def test_merged_member_address_makes_the_bare_mid_ambiguous(tmp_path):
+    """N3: a member's merged ``addresses`` span another bridge too.
+
+    A pre-revision bare mid is attributable only when the thread's member
+    addresses resolve to ONE bridge. Here the member's primary key is
+    imsg but a merged discord address exists, so the bare local id
+    ``collision`` could be either bridge's id. The incoming imsg row is a
+    DISTINCT message: it must be buffered, never suppressed as
+    already-buffered (a wrong drop loses a message).
+    """
+    a = _make_adapter(tmp_path)
+    st = _seed_thread(a, mode="silent")
+    a._unified_threads["team"]["members"] = {
+        "imsg:tc": {
+            "bridge": "imsg", "chat_id": "tc", "user_id": "u1",
+            "addresses": [
+                {"bridge": "imsg", "chat_id": "tc", "user_id": "u1"},
+                {"bridge": "discord", "chat_id": "tc2", "user_id": "u1"},
+            ],
+        },
+    }
+    st["digest_until"] = time.time() + 3600.0
+    st["buffer"] = [_entry("discord-original", mid="collision")]
+    a._save_unified_threads()
+    a.handle_message = AsyncMock()
+    data, row = _row(a, "collision", text="imsg-distinct")
+    rec = asyncio.run(a._process_incoming("imsg", data, row))
+    assert rec["drop_reason"] == "silent_buffered"
+    assert not row.exists()
+    buffer = _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]
+    assert [(e["text"], e.get("mid")) for e in buffer] == [
+        ("discord-original", "collision"),
+        ("imsg-distinct", "imsg~collision"),
+    ]
+
+
 def test_restart_qualifies_the_bare_legacy_mid(tmp_path):
     """The load migration rewrites an attributable bare id into its
     qualified form on the next persist, so the file converges on the
