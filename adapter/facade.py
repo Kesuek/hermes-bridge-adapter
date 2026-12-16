@@ -20,6 +20,7 @@ from .config import (
     MAX_MESSAGE_LENGTH,
     REGISTRY_DIR_NAME,
 )
+from .auth import Auth
 from .buffers import BufferMachine, BufferService
 from .commands import Commands
 from .delivery import Receipts, ReplyMap
@@ -32,11 +33,11 @@ from .pipeline import Pipeline
 from .poll import Poller
 from .protokoll import Protokoll
 from .registry import Registry
-from .relay import Relay
+from .router import Router
 from .rules import Mentions, Rules
 from .send import Outbox, SendService
 from .storage import JsonStore
-from .unified import UnifiedService, UnifiedStore
+from .unified import Relay, UnifiedService, UnifiedStore
 
 _log = get_logger("facade")
 
@@ -180,6 +181,8 @@ class BridgeAdapter(BasePlatformAdapter):
         self.unified_store = UnifiedStore(self)
         self.identity = Identity(self)
         self.relay = Relay(self)
+        self.auth = Auth(self)
+        self.router = Router(self)
         self.commands = Commands(self)
         self.protokoll = Protokoll(self)
         self.buffers_machine = BufferMachine(self)

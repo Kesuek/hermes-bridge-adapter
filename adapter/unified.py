@@ -1,15 +1,25 @@
-"""Unified module — unified thread store, membership routing and service composition.
+"""Unified module — unified thread store, membership management and fan-out.
 
 Docking point: constructor takes the host collaborator; public methods
 are the module API, private names stay for the compatibility facade.
+
+Fan-out expands a thread into one ``Copy`` per member except the sender;
+copy-key durability helpers (introduced with the former relay module)
+live here because they protect the copy keys.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import hashlib
 import json
+import os
+import time
+import uuid
 from pathlib import Path
 from .config import _now_iso
+from .contracts import Copy, Envelope, Target
 from .state import StateCorrupt, _migrate_unified_state, _migrated_copy, load_unified_state
 from .log import get_logger
 
@@ -20,6 +30,7 @@ class UnifiedStore:
     """UnifiedStore — see module docstring."""
 
     UNIFIED_MODES = ("participant", "reactive", "off", "silent", "protokoll")
+
     def __init__(self, host):
         self._host = host
         host._unified_threads = {}
@@ -160,6 +171,8 @@ class UnifiedStore:
         """
         key = f"{bridge}:{chat_id}"
         for name, thread in self._host._unified_threads.items():
+            if thread.get("_llm_direct"):
+                continue
             members = thread.get("members", {})
             if key in members:
                 return name
@@ -258,17 +271,203 @@ class UnifiedStore:
     def threads(self):
         return self._host._unified_threads
 
-    def route(self, row):
-        """Docking point: route one inbound row to direct/unified/command/drop."""
-        from .contracts import RouteDecision
-        text = (row.text or "").strip()
-        if text.startswith("/unified") or text.startswith("/u "):
-            return RouteDecision(kind="command", chat_type=row.chat_type)
-        name = self._find_unified_for_member(row.bridge, row.chat_id)
-        if name:
-            return RouteDecision(kind="unified", unified_thread=name,
-                                 chat_type=row.chat_type)
-        return RouteDecision(kind="direct", chat_type=row.chat_type)
+    # ── Stage D: member management and fan-out ─────────────────────────
+
+    def list_threads(self):
+        """List the managed thread names (direct-message buffer state excluded)."""
+        return [name for name, thread in self._host._unified_threads.items()
+                if not (isinstance(thread, dict) and thread.get("_llm_direct"))]
+
+    def members(self, name):
+        """Return the member map of one thread (empty for unknown)."""
+        thread = self._host._unified_threads.get(name) or {}
+        return dict(thread.get("members", {}))
+
+    def identities(self, name):
+        """Return the address identities of all members of one thread."""
+        out = []
+        for member in self.members(name).values():
+            if not isinstance(member, dict):
+                continue
+            pairs = [(member.get("bridge"), member.get("chat_id"))]
+            for addr in member.get("addresses") or []:
+                if isinstance(addr, dict):
+                    pairs.append((addr.get("bridge"), addr.get("chat_id")))
+            for mb, mc in pairs:
+                if mb and mc:
+                    label = "llm" if mb == "llm" or mc == "llm" else f"{mb}~{mc}"
+                    if label not in out:
+                        out.append(label)
+        return out
+
+    def add_member(self, name, bridge, chat_id, user_id="", user_name=""):
+        """Add one address member to a thread (idempotent)."""
+        thread = self._host._unified_threads.get(name)
+        if thread is None:
+            return False
+        key = f"{bridge}:{chat_id}"
+        members = thread.setdefault("members", {})
+        if key in members:
+            return True
+        person = self._host._resolve_identity(bridge, user_id or chat_id)
+        members[key] = {
+            "bridge": bridge,
+            "chat_id": chat_id,
+            "user_id": user_id or chat_id,
+            "user_name": user_name or user_id or chat_id,
+            "person": person,
+            "joined_at": _now_iso(),
+            "addresses": [{
+                "bridge": bridge, "chat_id": chat_id,
+                "user_id": user_id or chat_id,
+            }],
+        }
+        self._host._save_unified_threads()
+        return True
+
+    def remove_member(self, name, bridge, chat_id):
+        """Remove one address member from a thread."""
+        thread = self._host._unified_threads.get(name)
+        if thread is None:
+            return False
+        key = f"{bridge}:{chat_id}"
+        if key not in thread.get("members", {}):
+            return False
+        del thread["members"][key]
+        self._host._save_unified_threads()
+        return True
+
+    @staticmethod
+    def _copy_key(thread_name, occurrence_key, sender_key, mb, mc):
+        canon = json.dumps(
+            ["copy", thread_name, occurrence_key or sender_key, mb, mc],
+            ensure_ascii=False, separators=(",", ":"))
+        return "copy-" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _sender_tokens(sender):
+        if sender is None:
+            return set()
+        if isinstance(sender, Envelope):
+            tokens = {sender.sender, f"{sender.bridge}~{sender.sender}",
+                      f"{sender.bridge}:{sender.chat_id}"}
+            if sender.origin == "llm":
+                tokens.add("llm")
+            return {t for t in tokens if t}
+        if isinstance(sender, dict):
+            bridge = str(sender.get("bridge") or "")
+            user = str(sender.get("sender") or sender.get("user_id") or "")
+            chat = str(sender.get("chat_id") or "")
+            return {t for t in (user, f"{bridge}~{user}", f"{bridge}:{chat}") if t}
+        text = str(sender).strip()
+        tokens = {text} if text else set()
+        if "~" in text:
+            bridge, _, user = text.partition("~")
+            tokens.update({user, f"{bridge}:{user}"})
+        elif ":" in text:
+            bridge, _, user = text.partition(":")
+            tokens.update({user, f"{bridge}~{user}"})
+        return {t for t in tokens if t}
+
+    def _member_tokens(self, member):
+        tokens = set()
+        pairs = [(member.get("bridge"), member.get("chat_id"),
+                  member.get("user_id"))]
+        for addr in member.get("addresses") or []:
+            if isinstance(addr, dict):
+                pairs.append((addr.get("bridge"), addr.get("chat_id"),
+                              addr.get("user_id")))
+        for mb, mc, mu in pairs:
+            mb = str(mb or "")
+            mc = str(mc or "")
+            mu = str(mu or "")
+            tokens.update({v for v in (mb, mc, mu) if v})
+            if mb and mu:
+                tokens.update({f"{mb}~{mu}", f"{mb}:{mu}"})
+            if mb and mc:
+                tokens.update({f"{mb}~{mc}", f"{mb}:{mc}"})
+        person = member.get("person")
+        if person:
+            tokens.add(str(person))
+        if (str(member.get("bridge") or "") == "llm"
+                or str(member.get("chat_id") or "") == "llm"):
+            tokens.add("llm")
+        return tokens
+
+    @staticmethod
+    def _copy_envelope(envelope, sender, text):
+        if isinstance(envelope, Envelope):
+            if text:
+                return dataclasses.replace(envelope, text=text)
+            return envelope
+        return Envelope(
+            origin="unified",
+            sender="" if isinstance(sender, (dict, Envelope)) else str(sender),
+            text=text or "",
+        )
+
+    def expand(self, thread, sender="", *, occurrence_key="", text="",
+               envelope=None):
+        """Expand one thread into one fan-out copy per member except sender.
+
+        The sender comparison runs over identity labels (``bridge~sender``,
+        ``bridge:chat``, canonical person, unified handle and ``llm``), so
+        the sending member is skipped on every merged address. A member
+        address without a bridge yields a copy with a drop target instead
+        of aborting the other copies.
+        """
+        if isinstance(thread, str):
+            thread_name = thread
+            thread_obj = self._host._unified_threads.get(thread)
+        elif isinstance(thread, dict):
+            thread_obj = thread
+            thread_name = str(thread.get("name") or "")
+        else:
+            return []
+        if not isinstance(thread_obj, dict):
+            return []
+        sender_tokens = self._sender_tokens(sender)
+        sender_key = "|".join(sorted(sender_tokens))
+        copies = []
+        seen = set()
+        for member in (thread_obj.get("members") or {}).values():
+            if not isinstance(member, dict):
+                continue
+            if sender_tokens & self._member_tokens(member):
+                continue
+            pairs = [(member.get("bridge"), member.get("chat_id"))]
+            for addr in member.get("addresses") or []:
+                if isinstance(addr, dict):
+                    pairs.append((addr.get("bridge"), addr.get("chat_id")))
+            for mb, mc in pairs:
+                mb = str(mb or "")
+                mc = str(mc or "")
+                if not mb or not mc:
+                    copies.append(Copy(
+                        copy_key=self._copy_key(
+                            thread_name, occurrence_key, sender_key, mb, mc),
+                        target=Target(
+                            scope="drop", drop_reason="invalid_target",
+                            detail="fan-out member address has no bridge or target"),
+                        envelope=self._copy_envelope(envelope, sender, text),
+                    ))
+                    continue
+                if (mb, mc) in seen:
+                    continue
+                seen.add((mb, mc))
+                if mb == "llm" or mc == "llm":
+                    target = Target(scope="llm", session="llm")
+                else:
+                    target = Target(
+                        scope="bridge", bridge=mb, recipient=mc,
+                        session=f"{mb}~{mc}")
+                copies.append(Copy(
+                    copy_key=self._copy_key(
+                        thread_name, occurrence_key, sender_key, mb, mc),
+                    target=target,
+                    envelope=self._copy_envelope(envelope, sender, text),
+                ))
+        return copies
 
 
 
@@ -286,6 +485,493 @@ class UnifiedService:
     def find_for_member(self, bridge, chat_id):
         return self.store._find_unified_for_member(bridge, chat_id)
 
-    def route(self, row):
-        return self.store.route(row)
+    def expand(self, thread, sender="", **kwargs):
+        return self.store.expand(thread, sender, **kwargs)
 
+    def list_threads(self):
+        return self.store.list_threads()
+
+    def members(self, name):
+        return self.store.members(name)
+
+    def identities(self, name):
+        return self.store.identities(name)
+
+
+# ── Copy-key durability helpers (former relay module) ─────────────────
+
+
+class Relay:
+    """Durable copy-key markers, progress notes and garbage collection."""
+
+    RELAY_PROGRESS_FILE = "relay_progress.json"
+    RELAY_HANDOFF_DIR = "relay_handoff"
+    RELAY_HANDOFF_MAX = 500
+    RELAY_ROWLESS_RETENTION = 7 * 24 * 3600
+
+    def __init__(self, host):
+        self._host = host
+
+    async def _relay_to_other_members(
+        self, unified_name: str, source_bridge: str, sender_name: str, text: str,
+        dedupe_key: str = "", progress_key: str = "",
+        row_path: str | None = None,
+    ) -> bool:
+        """Mirror an inbound unified-thread message to the OTHER members.
+
+        Kept as the durable copy-key path: every target copy is keyed by
+        the stable occurrence identity and written through the hand-off
+        markers so a retry never duplicates a visible outbox entry.
+        """
+        thread = self._host._unified_threads.get(unified_name)
+        if not thread:
+            return False
+        members = thread.get("members", {})
+        targets: set[tuple[str, str]] = set()
+        for m in members.values():
+            addrs = [(m.get("bridge"), m.get("chat_id"))]
+            for addr in m.get("addresses", []):
+                addrs.append((addr.get("bridge"), addr.get("chat_id")))
+            for mb, mc in addrs:
+                if mb and mc and mb != source_bridge:
+                    targets.add((mb, mc))
+        if not targets:
+            return False
+        relay_text = f"[{sender_name}] {text}"
+        meta = {"dedupe_key": dedupe_key} if dedupe_key else None
+        pkey = str(progress_key or dedupe_key)
+        identity = pkey or self._host._relay_content_identity(sender_name, text)
+        if not pkey:
+            pkey = identity
+        failed = False
+        async with self._host._relay_key_lock(identity):
+            for mb, mc in targets:
+                if await self._host._relay_one_target(
+                        mb, mc, sender_name, text, relay_text, meta,
+                        dedupe_key, progress_key, pkey, identity, row_path):
+                    failed = True
+        return failed
+
+    async def _relay_one_target(
+        self, mb: str, mc: str, sender_name: str, text: str,
+        relay_text: str, meta: dict | None, dedupe_key: str,
+        progress_key: str, pkey: str, identity: str,
+        row_path: str | None,
+    ) -> bool:
+        """Hand off one relay target (F-STAGE protocol). Returns failed."""
+        target = f"{mb}~{mc}"
+        idempotency_key = json.dumps(
+            ["relay", mb, mc, identity],
+            ensure_ascii=False, separators=(",", ":"))
+        visible = self._host._outbox_idempotency_path(mb, idempotency_key)
+        staged = self._host._outbox_staged_path(mb, idempotency_key)
+        expected, _ = self._host._build_outbox_entry(
+            mb, target, text=relay_text, metadata=meta,
+            idempotency_key=idempotency_key)
+        legacy_idem = self._host._legacy_relay_key(
+            target, dedupe_key, progress_key, sender_name, text)
+        legacy_path = self._host._outbox_idempotency_path(mb, legacy_idem)
+        legacy_expected, _ = self._host._build_outbox_entry(
+            mb, target, text=relay_text, metadata=meta,
+            idempotency_key=legacy_idem)
+        state = self._host._relay_progress_state(pkey, target)
+
+        # 1. A visible entry already exists: validate / adopt it.
+        if visible.exists():
+            if not self._host._outbox_entry_matches(visible, expected):
+                _log.warning(
+                    "relay mirror to %s: existing outbox entry is damaged "
+                    "or mismatches — fail closed", target)
+                return True
+            if legacy_path.exists():
+                if not self._host._outbox_entry_matches(legacy_path, legacy_expected):
+                    _log.warning(
+                        "relay mirror to %s: legacy outbox entry mismatches "
+                        "— fail closed", target)
+                    return True
+                try:
+                    legacy_path.unlink()
+                    _log.warning(
+                        "relay mirror to %s: reconciled duplicate legacy "
+                        "outbox entry %s", target, legacy_path.name)
+                except OSError as e:
+                    _log.warning(
+                        "relay mirror to %s: legacy duplicate unlink failed: "
+                        "%s", target, e)
+                    return True
+            if state != "created" and not self._host._relay_progress_set(
+                    pkey, target, "created", row=row_path,
+                    bridge=mb, chat=mc):
+                _log.warning(
+                    "relay hand-off state for %s/%s not durable — row "
+                    "retry kept", pkey, target)
+                return True
+            if not self._host._relay_progress_note(pkey, target):
+                _log.warning(
+                    "relay progress note for %s/%s not durable — "
+                    "hand-off state stays authoritative", pkey, target)
+                return True
+            return False
+
+        # 2. Legacy-format entry without a visible entry: adopt it.
+        if legacy_path.exists():
+            if not self._host._outbox_entry_matches(legacy_path, legacy_expected):
+                _log.warning(
+                    "relay mirror to %s: legacy outbox entry mismatches — "
+                    "fail closed", target)
+                return True
+            if staged.exists():
+                if not self._host._outbox_entry_matches(staged, expected):
+                    _log.warning(
+                        "relay mirror to %s: staged entry mismatches — "
+                        "fail closed", target)
+                    return True
+                try:
+                    legacy_path.unlink()
+                except OSError as e:
+                    _log.warning(
+                        "relay mirror to %s: legacy duplicate unlink failed: "
+                        "%s", target, e)
+                    return True
+            else:
+                try:
+                    os.replace(legacy_path, staged)
+                except OSError as e:
+                    _log.warning(
+                        "relay mirror to %s: legacy entry adoption failed: %s",
+                        target, e)
+                    return True
+
+        # 2b. Normalize a staged legacy payload while invisible.
+        if staged.exists() and not self._host._outbox_entry_matches(staged, expected):
+            if self._host._outbox_entry_matches(staged, legacy_expected):
+                if not self._host._atomic_write_json(staged, expected):
+                    _log.warning(
+                        "relay mirror to %s: staged normalization failed",
+                        target)
+                    return True
+            else:
+                _log.warning(
+                    "relay mirror to %s: staged entry mismatches — fail closed",
+                    target)
+                return True
+
+        # 3. Durable created marker with no visible entry.
+        if state == "created":
+            if staged.exists():
+                if not self._host._promote_staged_outbox(
+                        mb, target, relay_text, meta, idempotency_key):
+                    _log.warning(
+                        "relay mirror to %s: staged promote failed after "
+                        "created marker — retry kept", target)
+                    return True
+                if not self._host._relay_progress_note(pkey, target):
+                    _log.warning(
+                        "relay progress note for %s/%s not durable — "
+                        "hand-off state stays authoritative", pkey, target)
+                    return True
+            return False
+
+        # 4. Fresh/intent delivery: durable intent before any staging.
+        if state != "intent":
+            if not self._host._relay_progress_set(
+                    pkey, target, "intent", row=row_path,
+                    bridge=mb, chat=mc):
+                _log.warning(
+                    "relay hand-off intent for %s/%s not durable — "
+                    "no outbox entry created", pkey, target)
+                return True
+        # 5. Ensure the staged (invisible) entry exists.
+        if not staged.exists():
+            result = await self._host._write_outbox(
+                mb, target, text=relay_text, metadata=meta,
+                idempotency_key=idempotency_key, staged=True,
+            )
+            ok = getattr(result, "success", result)
+            if ok is not True:
+                _log.warning(
+                    "relay mirror to %s: staged outbox write failed — target "
+                    "stays unserved for the retry", target)
+                return True
+        # 6. Durable created marker BEFORE the entry becomes visible.
+        if not self._host._relay_progress_set(
+                pkey, target, "created", row=row_path, bridge=mb, chat=mc):
+            _log.warning(
+                "relay hand-off state for %s/%s not durable — staged entry "
+                "kept invisible for the retry", pkey, target)
+            return True
+        # 7. Atomic promotion staged -> visible.
+        if not self._host._promote_staged_outbox(
+                mb, target, relay_text, meta, idempotency_key):
+            _log.warning(
+                "relay mirror to %s: staged promote failed — retry kept",
+                target)
+            return True
+        if not self._host._relay_progress_note(pkey, target):
+            _log.warning(
+                "relay progress note for %s/%s not durable — "
+                "hand-off state stays authoritative", pkey, target)
+            return True
+        return False
+
+    def _relay_key_lock(self, identity: str) -> asyncio.Lock:
+        """Per-identity lock scoped to the current event loop."""
+        loop = asyncio.get_running_loop()
+        if getattr(self._host, "_relay_lock_loop", None) is not loop:
+            self._host._relay_lock_loop = loop
+            self._host._relay_locks = {}
+        lock = self._host._relay_locks.get(identity)
+        if lock is None:
+            lock = self._host._relay_locks[identity] = asyncio.Lock()
+        return lock
+
+    @staticmethod
+    def _relay_content_identity(sender_name: str, text: str) -> str:
+        return "content-" + hashlib.sha256(
+            f"{sender_name}|{text}".encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _legacy_relay_key(target: str, dedupe_key: str, progress_key: str,
+                          sender_name: str, text: str) -> str:
+        """25e2e7a outbox idempotency key: relay|<target>|<identity>."""
+        legacy_identity = (
+            dedupe_key or progress_key
+            or Relay._relay_content_identity(sender_name, text))
+        return f"relay|{target}|{legacy_identity}"
+
+    def _relay_progress_path(self):
+        return (self._host._bridge_dir / self._host.RELAY_PROGRESS_FILE
+                if self._host._bridge_dir else None)
+
+    def _relay_handoff_dir(self):
+        return (self._host._bridge_dir / self._host.RELAY_HANDOFF_DIR
+                if self._host._bridge_dir else None)
+
+    @staticmethod
+    def _relay_state_digest(key: str, target: str) -> str:
+        canon = json.dumps(
+            ["relay_state", key, target],
+            ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+    def _relay_marker_paths(self, key: str, target: str):
+        d = self._host._relay_handoff_dir()
+        if not d:
+            return None, None
+        digest = self._host._relay_state_digest(key, target)
+        return (d / f"{digest}.intent.json",
+                d / f"{digest}.created.json")
+
+    def _relay_marker_write(self, path: Path, data: dict) -> bool:
+        """Create-once marker file (atomic link; existing marker = success)."""
+        if path.exists():
+            return True
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            _log.warning("Cannot create relay handoff dir: %s", e)
+            return False
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                pass
+            except OSError as e:
+                _log.warning("Cannot write relay marker %s: %s", path, e)
+                return False
+            return True
+        except OSError as e:
+            _log.warning("Cannot write relay marker %s: %s", path, e)
+            return False
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _relay_handoff_records(self) -> dict:
+        """Read all v2 marker files -> {digest: record}."""
+        d = self._host._relay_handoff_dir()
+        if not d or not d.exists():
+            return {}
+        records = {}
+        for path in sorted(d.glob("*.json")):
+            name = path.name
+            if name.endswith(".created.json"):
+                kind = "created"
+            elif name.endswith(".intent.json"):
+                kind = "intent"
+            else:
+                continue
+            base = name.rsplit(".", 2)[0]
+            try:
+                data = json.loads(path.read_text("utf-8"))
+            except (OSError, ValueError):
+                _log.warning("Unreadable relay handoff marker: %s", path)
+                continue
+            if not isinstance(data, dict):
+                continue
+            key = data.get("key")
+            target = data.get("target")
+            if not isinstance(key, str) or not isinstance(target, str):
+                continue
+            rec = records.setdefault(base, {
+                "key": key, "target": target, "state": "",
+                "row": None, "bridge": "", "chat": "", "ts": 0.0,
+            })
+            if data.get("row"):
+                rec["row"] = data["row"]
+            if data.get("bridge"):
+                rec["bridge"] = data["bridge"]
+            if data.get("chat"):
+                rec["chat"] = data["chat"]
+            try:
+                rec["ts"] = max(rec["ts"], float(data.get("ts") or 0))
+            except (TypeError, ValueError):
+                pass
+            if kind == "created":
+                rec["state"] = "created"
+            elif rec["state"] != "created":
+                rec["state"] = "intent"
+        return records
+
+    def _relay_handoff_gc(self) -> None:
+        """Eligibility-gated retention: never evict active evidence."""
+        d = self._host._relay_handoff_dir()
+        if not d or not d.exists():
+            return
+        records = self._host._relay_handoff_records()
+        count = len(records)
+        if count <= self._host.RELAY_HANDOFF_MAX:
+            return
+        now = time.time()
+        for base, rec in sorted(records.items(),
+                                key=lambda kv: kv[1].get("ts", 0.0)):
+            if count <= self._host.RELAY_HANDOFF_MAX:
+                break
+            key, target = rec["key"], rec["target"]
+            bridge, chat = rec.get("bridge", ""), rec.get("chat", "")
+            if not bridge or not chat:
+                continue  # cannot verify outbox absence -> keep
+            idem = json.dumps(
+                ["relay", bridge, chat, key],
+                ensure_ascii=False, separators=(",", ":"))
+            try:
+                if (self._host._outbox_idempotency_path(bridge, idem).exists()
+                        or self._host._outbox_staged_path(bridge, idem).exists()):
+                    continue
+            except OSError:
+                continue
+            row = rec.get("row")
+            if row:
+                try:
+                    if Path(row).exists():
+                        continue
+                except OSError:
+                    continue
+            elif now - rec.get("ts", 0.0) < self._host.RELAY_ROWLESS_RETENTION:
+                continue
+            for suffix in (".created.json", ".intent.json"):
+                try:
+                    (d / f"{base}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            count -= 1
+        if count > self._host.RELAY_HANDOFF_MAX:
+            _log.warning(
+                "relay handoff store above cap (%d > %d): active evidence "
+                "retained", count, self._host.RELAY_HANDOFF_MAX)
+
+    def _relay_progress_load(self) -> dict:
+        """Durable per-(key, target) hand-off state."""
+        data = {}
+        for rec in self._host._relay_handoff_records().values():
+            entry = {"state": rec["state"], "ts": rec.get("ts", 0.0)}
+            if rec.get("row"):
+                entry["row"] = rec["row"]
+            data.setdefault(rec["key"], {})[rec["target"]] = entry
+        p = self._host._relay_progress_path()
+        if not p or not p.exists():
+            return data
+        try:
+            raw = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            return data
+        if not isinstance(raw, dict):
+            return data
+        for key, value in raw.items():
+            recs = data.setdefault(key, {})
+            if isinstance(value, list):
+                for t in value:
+                    if isinstance(t, str):
+                        recs[str(t)] = {"state": "created"}
+            elif isinstance(value, dict):
+                for target, rec in value.items():
+                    if (isinstance(rec, dict)
+                            and rec.get("state") in ("intent", "created")):
+                        existing = recs.get(str(target))
+                        if not (isinstance(existing, dict)
+                                and existing.get("state") == "created"):
+                            recs[str(target)] = {"state": rec["state"]}
+        return data
+
+    def _relay_progress_state(self, key: str, target: str) -> str:
+        """Current durable hand-off state for one (key, target), or ''."""
+        rec = self._host._relay_progress_load().get(key, {}).get(target)
+        return str(rec.get("state", "")) if isinstance(rec, dict) else ""
+
+    def _relay_progress_set(
+        self, key: str, target: str, state: str,
+        *, row: str | None = None, bridge: str = "", chat: str = "",
+    ) -> bool:
+        """Durably record one hand-off state transition (create-once marker)."""
+        if state not in ("intent", "created"):
+            return False
+        intent_path, created_path = self._host._relay_marker_paths(key, target)
+        if not intent_path:
+            return True
+        if created_path.exists():
+            return True
+        if state == "intent":
+            if intent_path.exists():
+                return True
+            path = intent_path
+        else:
+            path = created_path
+        record = {
+            "key": key,
+            "target": target,
+            "state": state,
+            "row": row,
+            "bridge": bridge,
+            "chat": chat,
+            "ts": time.time(),
+        }
+        if not self._host._relay_marker_write(path, record):
+            return False
+        if state == "created":
+            self._host._relay_handoff_gc()
+        return True
+
+    def _relay_progress_reset(self) -> None:
+        """Clear all relay hand-off evidence (legacy file + v2 markers)."""
+        d = self._host._relay_handoff_dir()
+        if d and d.exists():
+            for f in d.glob("*.json"):
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        p = self._host._relay_progress_path()
+        if p:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _relay_progress_note(self, dedupe_key: str, target: str) -> bool:
+        """Legacy note hook: the durable created record is the evidence."""
+        return self._host._relay_progress_state(dedupe_key, target) == "created"

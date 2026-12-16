@@ -57,7 +57,6 @@ LAYERS = {
     "media": 1,
     "unified": 1,
     "identity": 1,
-    "relay": 1,
     "commands": 1,
     "protokoll": 1,
     "buffers": 1,
