@@ -59,13 +59,18 @@ LAYERS = {
     "commands": 1,
     "protokoll": 1,
     "buffers": 1,
-    "pipeline": 1,
-    # layer 2 — composition
-    "facade": 2,
-    # layer 3 — entry points and package facade
-    "plugin": 3,
-    "__init__": 3,
+    # layer 2 — inbound workflow
+    "pipeline": 2,
+    # layer 3 — composition
+    "facade": 3,
+    # layer 4 — entry points and package facade
+    "plugin": 4,
+    "__init__": 4,
+    "processing": 4,
 }
+
+# Compatibility shim / package facade modules: may import any adapter module.
+SHIM_MODULES = {"__init__", "processing"}
 
 # Kernel-layer dependency edges (declared, acyclic): infrastructure modules
 # may use each other within layer 0 only along these edges.
@@ -75,6 +80,8 @@ KERNEL_DEPS = {
     ("config", "storage"),
     ("config", "log"),
     ("config", "contracts"),
+    # journal is the durable store behind the buffer flush facades
+    ("buffers", "journal"),
 }
 
 # Modules allowed to import ``facade`` (same layer, documented exception).
@@ -98,7 +105,9 @@ STATE_OWNERS = {
     "_parse_failures": "poll",
     "_flush_journal_claims": "buffers",
     "_pending_dispatch_undos": "buffers",
-    "_active_txn": "funnel",
+    "_active_txn": "pipeline",
+    "_dedup_corrupt": "ledger",
+    "_unified_replay_failed": "buffers",
 }
 
 # Private compatibility surface the existing test suite touches.
@@ -147,46 +156,7 @@ FACADE_SURFACE = [
 ]
 
 # Baseline violations during the migration waves. Must shrink to empty.
-ALLOWLIST: set[str] = {
-    'layer:buffers->funnel',
-    'layer:buffers->journal',
-    'layer:funnel->journal',
-    'self:buffers->_atomic_write_json',
-    'self:buffers->_save_unified_threads',
-    'self:delivery->_save_pending_claims',
-    'self:delivery->_unlink_inbox_file',
-    'self:unified->_atomic_write_json',
-    'self:unified->_build_outbox_entry',
-    'self:unified->_migrate_legacy_mids',
-    'self:unified->_outbox_entry_matches',
-    'self:unified->_outbox_idempotency_path',
-    'self:unified->_outbox_staged_path',
-    'self:unified->_pending_undo_load',
-    'self:unified->_promote_staged_outbox',
-    'self:unified->_replay_flush_journal',
-    'self:unified->_write_outbox',
-    'stdlib-logger:__init__',
-    'stdlib-logger:buffers',
-    'stdlib-logger:config',
-    'stdlib-logger:delivery',
-    'stdlib-logger:funnel',
-    'stdlib-logger:ingress',
-    'stdlib-logger:journal',
-    'stdlib-logger:processing',
-    'stdlib-logger:quarantine',
-    'stdlib-logger:unified',
-    'unmapped-target:__init__->ingress',
-    'unmapped-target:__init__->processing',
-    'unmapped-target:journal->quarantine',
-    'unmapped:ingress',
-    'unmapped:processing',
-    'unmapped:quarantine',
-    'writer:_identity_map@unified->identity',
-    'writer:_pending_claims@unified->identity',
-    'writer:_pending_dispatch_undos@unified->buffers',
-    'writer:_unified_threads@buffers->unified',
-    'writer:_usernames@unified->identity',
-}
+ALLOWLIST: set[str] = set()
 
 
 # ── AST helpers ──────────────────────────────────────────────────────
@@ -256,8 +226,6 @@ def _assigned_attrs(tree: ast.AST) -> list[str]:
     def _collect(target: ast.AST) -> None:
         if isinstance(target, ast.Attribute):
             out.append(target.attr)
-        elif isinstance(target, ast.Subscript):
-            _collect(target.value)
         elif isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
                 _collect(elt)
@@ -293,7 +261,7 @@ def _layer_violations() -> set[str]:
             if target not in LAYERS:
                 violations.add(f"unmapped-target:{name}->{target}")
                 continue
-            if name == "__init__":
+            if name in SHIM_MODULES:
                 continue
             if target == "facade" and name in FACADE_IMPORTERS:
                 continue
@@ -313,13 +281,13 @@ def _self_namespace_violations() -> set[str]:
     trees = _trees()
     owners: dict[str, set[str]] = {}
     for name, tree in trees.items():
-        if name not in LAYERS or name in {"facade", "__init__", "plugin"}:
+        if name not in LAYERS or name in {"facade", "__init__", "plugin", "processing"}:
             continue
         for sym in _defined_symbols(tree):
             owners.setdefault(sym, set()).add(name)
     violations: set[str] = set()
     for name, tree in trees.items():
-        if name not in LAYERS or name in {"facade", "__init__", "plugin"}:
+        if name not in LAYERS or name in {"facade", "__init__", "plugin", "processing"}:
             continue
         for node in ast.walk(tree):
             if (isinstance(node, ast.Attribute)

@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+# Entries restored by a journal replay open their digest window for this
+# many seconds when the record carried no usable window of its own.
+DEFAULT_WINDOW = 25.0
+
 DropReason = Literal[
     "echo_rule",
     "duplicate",
@@ -209,6 +213,7 @@ class CorruptStateError(RuntimeError):
 
 __all__ = [
     "AtomicStore",
+    "DEFAULT_WINDOW",
     "Clock",
     "CorruptStateError",
     "DeliveryReceipt",

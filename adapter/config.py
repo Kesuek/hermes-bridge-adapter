@@ -3,17 +3,19 @@
 Holds the module-wide constants, the shared helpers, ``BridgeManifest``
 with its loaders (``load_manifest`` / ``read_manifest``) and
 ``BridgeConfig``. Every other package module imports the names it needs
-from here — this module must not import sibling modules.
+from here; it only uses kernel modules (logging, storage).
 """
 
 
 
 import ast
 import json
-import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .log import get_logger
+from .storage import mkdir_private as _mkdir_private
 try:
     import hermes_yaml as yaml_mod
 except ImportError:  # Hermes releases before hermes_yaml shipped
@@ -22,9 +24,7 @@ except ImportError:  # Hermes releases before hermes_yaml shipped
 
 
 
-# Pinned channel: the split modules share the former flat-module
-# logger name so log records keep the ``adapter`` identity.
-logger = logging.getLogger("adapter")
+_log = get_logger("config")
 
 DEFAULT_POLL_INTERVAL = 1.0  # seconds
 MAX_MESSAGE_LENGTH = 4000
@@ -57,7 +57,7 @@ def _warn_manifest_once(key, msg: str, *args) -> None:
     if key in _WARNED_MANIFEST_NOTES:
         return
     _WARNED_MANIFEST_NOTES.add(key)
-    logger.warning(msg, *args)
+    _log.warning(msg, *args)
 
 
 DEFAULT_MENTION_PATTERNS = [
@@ -209,7 +209,6 @@ def _safe_manifest_field(value: str, field: str) -> str:
     return value
 
 
-from .storage import mkdir_private as _mkdir_private  # noqa: E402
 
 
 def load_manifest(data: dict) -> BridgeManifest:
@@ -262,7 +261,7 @@ def load_manifest(data: dict) -> BridgeManifest:
             )
         unknown = [k for k in raw.keys() if k not in INBOUND_RULE_KEYS]
         if unknown:
-            logger.warning(
+            _log.warning(
                 "Manifest inbound_rules: unknown keys %s ignored "
                 "(allowed: %s)", unknown, INBOUND_RULE_KEYS,
             )
@@ -281,7 +280,7 @@ def load_manifest(data: dict) -> BridgeManifest:
                 text = str(own).strip()
                 lower = text.lower()
                 if lower in ("true", "1", "yes", "on"):
-                    logger.warning(
+                    _log.warning(
                         "Manifest inbound_rules.drop_own_sender=%r has no "
                         "identity to compare against — declare the wrapper's "
                         "own sender id(s) as a list. Rule ignored.", own,
