@@ -5,6 +5,25 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Adapter package modularized (one module per concern, typed contracts).**
+  The former mixin files are split into 22 modules layered from kernel
+  (`contracts`, `log`, `storage`, `config`) through domain modules (`ledger`,
+  `registry`, `poll`, `rules`, `delivery`, `send`, `media`, `unified`,
+  `identity`, `relay`, `commands`, `protokoll`, `buffers`, `journal`,
+  `funnel`) up to `pipeline`, the `facade` composition root and the `plugin`
+  entry point. `BridgeAdapter` keeps its full compatibility surface via thin
+  delegations, and `processing.py` remains as a re-export shim. A boundary
+  test enforces the import layers, single-writer state ownership and facade
+  completeness.
+- **Unified logging through the module hub.** Every log call goes through
+  `log.get_logger("<module-id>")` and the `bridgeadapter://<module>` target
+  format; the stdlib bridge keeps existing log capture working.
+- No wire-format, state-file, journal or JSON-contract changes.
+
 ## [2.5.0] - 2026-12-14
 
 ### Migration (from 2.0.x)

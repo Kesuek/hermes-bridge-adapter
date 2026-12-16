@@ -6,6 +6,14 @@ Instead of each messaging platform connecting directly to the Gateway, the Bridg
 
 **Terminology:** an **External Service** is the messaging platform itself (your messaging service, a chatbot, …). An **External Service Wrapper** (or just *wrapper*) is the script that binds that platform to the JSON-file contract — it reads `outbox/`, writes `inbox/` and `status/`, and copies attachments. The adapter never talks to the platform directly; it only exchanges JSON files with the wrapper.
 
+## Package Structure
+
+The adapter is a package of small modules with typed contracts: one module per
+concern, explicit docking points, and a single composition root
+(`adapter/facade.py`). The import direction is enforced by an AST test. See
+[`adapter/README.md`](adapter/README.md) for the module map, the import rule
+and how to add a new gate or service.
+
 ## How It Works
 
 ```
