@@ -118,23 +118,25 @@ class ModuleLogger:
         self._hub = hub
         self.module = module
 
-    def log(self, level: str, message: str, /, **fields: Any) -> None:
+    def log(self, level: str, message: str, *args: Any, **fields: Any) -> None:
+        if args:
+            message = message % args
         self._hub.emit(level, self.module, message, **fields)
 
-    def debug(self, message: str, /, **fields: Any) -> None:
-        self.log("debug", message, **fields)
+    def debug(self, message: str, *args: Any, **fields: Any) -> None:
+        self.log("debug", message, *args, **fields)
 
-    def info(self, message: str, /, **fields: Any) -> None:
-        self.log("info", message, **fields)
+    def info(self, message: str, *args: Any, **fields: Any) -> None:
+        self.log("info", message, *args, **fields)
 
-    def warn(self, message: str, /, **fields: Any) -> None:
-        self.log("warn", message, **fields)
+    def warn(self, message: str, *args: Any, **fields: Any) -> None:
+        self.log("warn", message, *args, **fields)
 
-    def warning(self, message: str, /, **fields: Any) -> None:
-        self.log("warn", message, **fields)
+    def warning(self, message: str, *args: Any, **fields: Any) -> None:
+        self.log("warn", message, *args, **fields)
 
-    def error(self, message: str, /, **fields: Any) -> None:
-        self.log("error", message, **fields)
+    def error(self, message: str, *args: Any, **fields: Any) -> None:
+        self.log("error", message, *args, **fields)
 
 
 class LogModule:

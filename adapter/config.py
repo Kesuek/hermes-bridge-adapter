@@ -209,38 +209,7 @@ def _safe_manifest_field(value: str, field: str) -> str:
     return value
 
 
-def _mkdir_private(path: Path) -> None:
-    """Create ``path`` with guaranteed owner-only permissions.
-
-    ``path.mkdir()`` without a mode derives permissions from the process
-    umask: an adapter launched under a permissive umask would create the
-    per-bridge data directories group/world-accessible. Every directory
-    this helper CREATES — the leaf and each missing intermediate — is
-    chmod'ed 0700 right away (a writable parent would let a local user
-    rename or replace the private leaf); pre-existing directories are
-    left untouched (shared roots stay shared). ``chmod`` AFTER mkdir is
-    umask-independent (unlike ``mkdir(mode=...)``, whose mode is AND-ed
-    with the umask) and the leaf is re-tightened on every call, so dirs
-    created by older adapter versions are closed the next time they are
-    used.
-    """
-    missing: list[Path] = []
-    cur = path
-    while True:
-        if cur.exists():
-            break
-        missing.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    for d in reversed(missing):
-        # mode is AND-ed with the umask — under umask 000 the directory is
-        # created owner-only directly (no briefly-permissive window);
-        # the explicit chmod keeps the guarantee umask-independent.
-        d.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(d, 0o700)
-    os.chmod(path, 0o700)
+from .storage import mkdir_private as _mkdir_private  # noqa: E402
 
 
 def load_manifest(data: dict) -> BridgeManifest:
