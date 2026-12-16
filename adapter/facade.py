@@ -29,9 +29,11 @@ from .identity import Identity
 from .ledger import Ledger
 from .log import get_logger
 from .media import Media
+from .operator import Operator
 from .pipeline import Pipeline
 from .poll import Poller
 from .protokoll import Protokoll
+from .quarantine import Quarantine
 from .registry import Registry
 from .router import Router
 from .rules import Mentions, Rules
@@ -183,6 +185,8 @@ class BridgeAdapter(BasePlatformAdapter):
         self.identity = Identity(self)
         self.relay = Relay(self)
         self.auth = Auth(self)
+        self.operator = Operator(self)
+        self.quarantine = Quarantine(self, operator=self.operator)
         self.router = Router(self)
         self.commands = Commands(self)
         self.protokoll = Protokoll(self)
@@ -1000,6 +1004,22 @@ class BridgeAdapter(BasePlatformAdapter):
 
     def _txn(self, *args, **kwargs):
         return self._service("pipeline", Pipeline)._txn(*args, **kwargs)
+
+    def system_query(self, text, on_behalf_of=None, requester="llm"):
+        """LLM-origin read-only query against an operator-gated system module.
+
+        Calls ``quarantine.query`` for the requesting session's user
+        (``on_behalf_of``: qualified user id or None). Returns the answer
+        text to the session context; no outbox/bridge write happens here.
+        """
+        return self.quarantine.query(
+            text, requester=requester, on_behalf_of=on_behalf_of)
+
+    def _pi_drop_receipt(self, *args, **kwargs):
+        return self._service("pipeline", Pipeline)._pi_drop_receipt(*args, **kwargs)
+
+    async def _pi_system_target_gate(self, *args, **kwargs):
+        return await self._service("pipeline", Pipeline)._pi_system_target_gate(*args, **kwargs)
 
     async def _process_incoming(self, *args, **kwargs):
         return await self._service("pipeline", Pipeline)._process_incoming(*args, **kwargs)

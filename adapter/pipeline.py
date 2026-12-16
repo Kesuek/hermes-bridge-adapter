@@ -20,7 +20,7 @@ from .config import A2A_AGENT_SERVICE, _now_iso, _qualified_user_id, _raw_mid
 from .contracts import Envelope
 from .state import _adaptive_restore, _adaptive_snapshot, _messages_restore, _messages_snapshot
 from .funnel import InboxTransaction
-from .log import get_logger
+from .log import bind_trace, clear_trace, current_trace, get_logger
 
 _log = get_logger("pipeline")
 
@@ -59,36 +59,37 @@ class Pipeline:
         txn = InboxTransaction(self._host, bridge, filepath)
         previous = getattr(self._host, "_active_txn", None)
         self._host._active_txn = txn
-        if (getattr(self._host, "_unified_state_unreadable", False)
-                or getattr(self._host, "_unified_replay_failed", False)):
-            # F03: fail before the first side effect — no ledger stamp, no
-            # dispatch, no seen-marker, no row consumption while the state
-            # file is unreadable or the journal has not converged (the
-            # gates would run on an empty thread map and free the row)
-            self._host._active_txn = previous
-            raise RuntimeError(
-                "unified state unreadable — ingress halted, row stays")
-        if getattr(self._host, "_dedup_corrupt", False):
-            # F05: a corrupt dedupe ledger blocks ALL dependent deliveries
-            # before the first effect — nothing dispatches or gets acked
-            # while the ledger cannot record what happened
-            self._host._active_txn = previous
-            raise RuntimeError(
-                "dedup ledger corrupt — ingress halted, row stays")
+        row_data = data.raw if isinstance(data, Envelope) else data
+        bind_trace(self._host.quarantine.qid_for(bridge, row_data))
         try:
+            if (getattr(self._host, "_unified_state_unreadable", False)
+                    or getattr(self._host, "_unified_replay_failed", False)):
+                # F03: fail before the first side effect — no ledger stamp, no
+                # dispatch, no seen-marker, no row consumption while the state
+                # file is unreadable or the journal has not converged (the
+                # gates would run on an empty thread map and free the row)
+                raise RuntimeError(
+                    "unified state unreadable — ingress halted, row stays")
+            if getattr(self._host, "_dedup_corrupt", False):
+                # F05: a corrupt dedupe ledger blocks ALL dependent deliveries
+                # before the first effect — nothing dispatches or gets acked
+                # while the ledger cannot record what happened
+                raise RuntimeError(
+                    "dedup ledger corrupt — ingress halted, row stays")
             try:
                 receipt = await self._host._process_incoming_impl(
                     bridge, data, filepath)
             except asyncio.CancelledError:
-                txn.abort()          # F2 — release, then re-arm, then stop
+                txn.abort()      # F2 — release, then re-arm, then stop
                 raise
             except Exception:
-                txn.abort()          # F2 — row stays on disk for the retry
+                txn.abort()      # F2 — row stays on disk for the retry
                 raise
-            txn.settle(receipt)      # F1 / F3
+            txn.settle(receipt)  # F1 / F3
             return receipt
         finally:
             self._host._active_txn = previous
+            clear_trace()
 
     async def _process_incoming_impl(
         self, bridge: str, data: dict, filepath: Path
@@ -168,6 +169,14 @@ class Pipeline:
         if await self._host._pi_unified_command_gate(bridge, data, filepath, text):
             return None
 
+        # Phase: system-module target (bridge-origin). A leading
+        # ``system~<module>`` address resolves through the router to the
+        # system scope; unauthorized senders fall through untouched.
+        system_receipt = await self._host._pi_system_target_gate(
+            bridge, data, envelope, filepath, text)
+        if system_receipt is not None:
+            return system_receipt
+
         # ── Stable gateway message_id ───────────────────────────
         # The framework does not auto-assign a message_id for plugin-emitted
         # events (only in the text-debounce path), so ``event.message_id``
@@ -211,9 +220,10 @@ class Pipeline:
         target = self._host.router.resolve(target_raw)
         decision = self._host.router.decide(target)
         if decision.kind == "drop":
-            return self._host._write_delivery_receipt(
-                bridge, data, filepath, delivered=False,
-                reason=decision.drop_reason or "invalid_target",
+            return self._host._pi_drop_receipt(
+                bridge, data, envelope, filepath,
+                decision.drop_reason or "invalid_target",
+                decision.detail or "",
             )
 
         if unified_name:
@@ -299,6 +309,84 @@ class Pipeline:
             bridge, data, filepath, delivered=True, reason=None,
             dedupe_key=receipt_key,
         )
+
+    def _pi_drop_receipt(
+        self, bridge: str, data: dict, envelope, filepath: Path,
+        reason: str, detail: str = "",
+    ) -> dict:
+        """Deterministic drop disposition: quarantine first, then receipt.
+
+        The dropped row is archived as one complete quarantine entry (its
+        bound trace excerpt included) before the receipt is written; the
+        receipt carries the ``quarantine_id``. The row still settles F1
+        (unlink, no retry).
+        """
+        qid = self._host.quarantine.store(
+            bridge, data, envelope, reason, detail, current_trace())
+        return self._host._write_delivery_receipt(
+            bridge, data, filepath, delivered=False, reason=reason,
+            quarantine_id=qid,
+        )
+
+    async def _pi_system_target_gate(
+        self, bridge: str, data: dict, envelope, filepath: Path, text: str,
+    ) -> dict | None:
+        """Bridge-origin ``system~<module>`` query gate.
+
+        Returns the terminal receipt when the row was answered (or dropped
+        as an invalid system target), ``None`` when the row continues on
+        the normal path. An unauthorized sender is never answered here:
+        it falls through to the gateway like any unauthorized message.
+        """
+        stripped = (text or "").strip()
+        if not stripped.startswith("system~"):
+            return None
+        target_raw, _, query = stripped.partition(" ")
+        target = self._host.router.resolve(target_raw)
+        decision = self._host.router.decide(target)
+        if decision.kind == "drop":
+            return self._host._pi_drop_receipt(
+                bridge, data, envelope, filepath,
+                decision.drop_reason or "invalid_target",
+                decision.detail or "",
+            )
+        if decision.kind != "system":
+            return None
+        sender = data.get("sender", "") or ""
+        if not self._host.auth.is_allowed(bridge, sender):
+            _log.info(
+                "system target %r refused: sender %s not allowed on %s — "
+                "message falls through to the gateway",
+                target_raw, sender, bridge)
+            return None
+        requester = _qualified_user_id(bridge, sender)
+        module = decision.target or ""
+        if module != "quarantine":
+            return self._host._pi_drop_receipt(
+                bridge, data, envelope, filepath, "invalid_target",
+                f"Target '{target_raw}' has no system handler.",
+            )
+        answer = self._host.quarantine.query(
+            query.strip(), requester=requester, on_behalf_of=sender)
+        reply_target = self._host.router.resolve(requester)
+        reply_decision = self._host.router.decide(reply_target)
+        if reply_decision.kind != "user":
+            raise RuntimeError(
+                f"system reply target {requester!r} not routable: "
+                f"{reply_decision.drop_reason}")
+        local_mid = data.get("id") or data.get("message_id") or ""
+        if local_mid:
+            self._host._record_dispatched_id(bridge, local_mid)
+            txn = getattr(self._host, "_active_txn", None)
+            if txn is not None:
+                txn.stamp_id(f"{bridge}~{local_mid}")
+        result = await self._host.send_api.send(reply_target, answer)
+        if getattr(result, "success", False) is not True:
+            raise RuntimeError(
+                f"system reply to {requester!r} not written: "
+                f"{getattr(result, 'error', '')}")
+        return self._host._write_delivery_receipt(
+            bridge, data, filepath, delivered=False, reason=None)
 
     def _pi_missing_sender(
         self, bridge: str, data: dict, filepath: Path
@@ -405,9 +493,8 @@ class Pipeline:
                 "Dropped by inbound_rules (reason=%s, bridge '%s'): %s",
                 drop_reason, bridge, filepath,
             )
-            receipt = self._host._write_delivery_receipt(
-                bridge, data, filepath, delivered=False,
-                reason=drop_reason,
+            receipt = self._host._pi_drop_receipt(
+                bridge, data, rule_env, filepath, drop_reason, "",
             )
             return receipt, text
         if gate.text is not None:

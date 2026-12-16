@@ -34,14 +34,15 @@ class Receipts:
     def _write_delivery_receipt(
         self, bridge: str, data: dict, filepath: Path, *,
         delivered: bool, reason: str | None = None,
-        dedupe_key: str = "",
+        dedupe_key: str = "", quarantine_id: str = "",
     ) -> dict:
         """Append one receipt line to ``delivery_receipts/<bridge>.jsonl``.
 
         Best-effort (a receipt failure must never break dispatch) and
         bounded (keeps the last ``DELIVERY_RECEIPT_CAP`` lines). Returns
         the receipt dict — this is the Task-Result shape the wrapper side
-        (and callers of ``_process_incoming``) see.
+        (and callers of ``_process_incoming``) see. A drop disposition
+        carries its ``quarantine_id`` (the archived entry of this row).
         """
         receipt = {
             "ts": _now_iso(),
@@ -52,6 +53,8 @@ class Receipts:
             "delivered_to_agent": bool(delivered),
             "drop_reason": reason,
         }
+        if quarantine_id:
+            receipt["quarantine_id"] = quarantine_id
         p = self._host.delivery_receipts_path(bridge)
         if p:
             lines: list[str] = []

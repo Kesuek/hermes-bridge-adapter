@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Quarantine instead of a silent drop (`quarantine`, `log`).** A router drop
+  and a drop-only `inbound_rules` gate no longer discard a message: the row
+  is archived as `quarantine/<qid>.json` through the storage module (message
+  header, `reason`, `detail`, `state "new"`, `stored_at` and the row's log
+  excerpt) and the drop receipt carries the `quarantine_id`. The row still
+  settles F1 (unlinked, no retry). The logging module now binds one trace id
+  per row (`bind_trace`, bounded in-memory ring, `trace_excerpt`, cleared at
+  row end) so the excerpt (up to 40 lines) travels with the entry.
+- **Operator gate and router scope `system` (`operator`, `router`).** The new
+  `operator` module reads `BRIDGE_OPERATORS` (comma-separated qualified ids
+  `<bridge>~<id>`) at call time and is fail-closed (unset/empty means nobody
+  is an operator). Bridge-origin requests check the requester itself, LLM
+  origin checks `on_behalf_of` (denied when absent) and cron/system origin is
+  internal. The router gains the scope `system` with the grammar
+  `system~<module>`; v1 module is `system~quarantine` (unknown/empty modules
+  drop as `invalid_target`). Bridge messages addressed to
+  `system~quarantine` are answered only for an allowlisted sender
+  (`list`, `show <qid>`, `log <qid>`) and the answer is sent back as a
+  normal USER message over the router/outbox path; an unauthorized sender
+  falls through to the gateway unchanged. Non-operators receive exactly
+  `You are not authorized to use this module.`
+- **LLM query hook.** `BridgeAdapter.system_query(text, on_behalf_of=None,
+  requester="llm")` returns the quarantine answer text into the agent
+  session (no outbox write); a non-operator or a missing `on_behalf_of`
+  yields the denial text.
+
+### Changed
+
+- `Target.scope` and `RouteDecision.kind` gained `system`; `Target` carries
+  the resolved `module` name and drop receipts carry `quarantine_id`.
 - **Universal target check (`auth`, `router`, `standalone`).** Every message
   now passes through one funnel: `commands.parse` recognizes adapter commands
   on every ingress path, `auth` gates bridge-origin envelopes against the
