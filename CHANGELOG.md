@@ -46,8 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Buffering is LLM-only.** Bridge direct messages to the agent now pass
   through the adaptive buffer as well; messages to users are written to the
   outbox directly.
-- **Unauthorized bridge-origin messages are dropped at the adapter gate**
-  with an `unauthorized` receipt instead of flowing on to the gateway.
+- **Unauthorized bridge-origin messages fall through to the gateway.** The
+  `auth` module supplies the authorization predicate for side-effect paths
+  (commands, unified relay, protocol collection, buffering) but never drops
+  the normal message path: an unauthorized sender reaches the core gateway,
+  whose gate decides (pairing / decline), matching the 2.0.1 review contract.
 - **Unified logging through the module hub.** Every log call goes through
   `log.get_logger("<module-id>")` and the `bridgeadapter://<module>` target
   format; the stdlib bridge keeps existing log capture working.

@@ -137,15 +137,16 @@ class Pipeline:
         if receipt:
             return receipt
 
-        # Phase: authorization gate — bridge-origin messages only.
+        # Authorization signal — bridge-origin messages only. Unauthorized
+        # senders are NOT dropped here: they fall through to the core
+        # gateway, whose gate decides (pairing / decline). The signal gates
+        # every side-effect path below (commands, unified relay, protocol
+        # collection, buffering), never the normal message path.
         auth_gate = self._host.auth.check(envelope)
         if not auth_gate.passed:
-            _log.warning(
-                "dropping unauthorized bridge message from %s on %s (%s)",
-                sender, bridge, auth_gate.drop_reason)
-            return self._host._write_delivery_receipt(
-                bridge, data, filepath, delivered=False,
-                reason=auth_gate.drop_reason)
+            _log.info(
+                "unauthorized bridge sender %s on %s — side effects gated, "
+                "message falls through to the gateway", sender, bridge)
 
         # Phase: dedupe gates — keyed mirror copies first (the loop
         # breaker), then wrapper-id duplicates; first-sighting keys are
@@ -447,8 +448,7 @@ class Pipeline:
             txn = getattr(self._host, "_active_txn", None)
             if txn is not None:
                 txn.command_row = True
-            allowed = self._host._is_user_allowed(
-                bridge, _qualified_user_id(bridge, sender_id))
+            allowed = self._host.auth.is_allowed(bridge, sender_id)
             if not allowed:
                 _log.warning(
                     "Rejecting /unified command from unauthorized sender %s "
@@ -592,7 +592,7 @@ class Pipeline:
         mirror_key = inbound_dedupe_key or self._host._mint_dedupe_key(
             relay_progress_key)
         receipt_key = mirror_key
-        if self._host._is_user_allowed(bridge, _qualified_user_id(bridge, sender)):
+        if self._host.auth.is_allowed(bridge, sender):
             relay_failed = await self._host._relay_to_other_members(
                 unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
                 progress_key=relay_progress_key, row_path=str(filepath),
@@ -664,8 +664,7 @@ class Pipeline:
             # mode=protokoll without /unified protokoll open doesn't
             # silently swallow messages.
             prot = self._host._unified_threads[unified_name].get("protokoll")
-            if prot is not None and not self._host._is_user_allowed(
-                    bridge, _qualified_user_id(bridge, sender)):
+            if prot is not None and not self._host.auth.is_allowed(bridge, sender):
                 # an unauthorized sender may never contribute to the
                 # protocol: no message append, no collection receipt — the
                 # row falls through to the normal (gateway-gated) dispatch
@@ -775,8 +774,7 @@ class Pipeline:
         queued by the aborted transition is redundant evidence then and is
         dropped instead of being stranded until the next restart.
         """
-        sender_qualified = _qualified_user_id(bridge, sender)
-        if not self._host._is_user_allowed(bridge, sender_qualified):
+        if not self._host.auth.is_allowed(bridge, sender):
             _log.info(
                 "%s: unauthorized sender %s on %s — skipping buffer "
                 "(falls through to the gateway gate)", label, sender, bridge,

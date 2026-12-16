@@ -19,7 +19,7 @@ domain modules never import the facade or each other across layers.
 | `registry.py` | 1 | Bridge discovery/reconcile, register/unregister | `Registry` (`reconcile`, `bridges`, `manifest`), `scan_registry` | `_bridges`, `_manifests`, `_bridge_configs` |
 | `poll.py` | 1 | Inbox poll loop, parsing once into an `Envelope`, parse retry/quarantine | `Poller` (`poll_once`/`_poll_loop`, `_poll_all`) | `_seen_files`, `_parse_failures` |
 | `rules.py` | 1 | Inbound shaping (`inbound_rules`) and mention gating | `Rules.apply(envelope)`, `Mentions` | pattern cache |
-| `auth.py` | 1 | Bridge-origin authorization gate (exact-qualified allowlist, fail-closed) | `Auth.check(envelope) -> GateDecision` | – |
+| `auth.py` | 1 | Bridge-origin authorization predicate (exact-qualified allowlist, fail-closed); gates side effects, never drops the normal path | `Auth.check(envelope) -> GateDecision`, `Auth.is_allowed(bridge, sender) -> bool` | – |
 | `router.py` | 1 | Destination address grammar and per-copy decision | `Router.resolve(target) -> Target`, `Router.decide(copy) -> RouteDecision` | – |
 | `delivery.py` | 1 | Delivery evidence (receipts) and reply correlation | `Receipts`, `ReplyMap` | `_reply_map` |
 | `send.py` | 1 | USER delivery only: outbox staging/idempotency/promote and platform send API | `Outbox` (`send`, `_write_outbox`, `_promote_staged_outbox`), `SendService` | outbox files, reaction handler |

@@ -1,11 +1,19 @@
-"""Auth module — first eligibility gate for externally arrived messages.
+"""Auth module — eligibility predicate for bridge-origin messages.
 
-Docking point: ``Auth(host).check(envelope) -> GateDecision``.
+Docking points: ``Auth(host).check(envelope) -> GateDecision`` and
+``Auth.is_allowed(bridge, sender) -> bool``.
 
 The check runs ONLY for bridge-origin envelopes. Internal origins (llm,
 cron, unified) already passed their own entry point and never call this
-gate. The allowlist is exact-qualified (``bridge~sender``) and fail-closed:
-a missing predicate, a missing sender, or a raised error all drop.
+module. The allowlist is exact-qualified (``bridge~sender``) and
+fail-closed: a missing predicate, a missing sender, or a raised error
+yield "not allowed".
+
+Authorization is a side-effect gate, never an adapter-level drop: an
+unauthorized bridge message must still fall through to the core gateway
+so the gateway gate can decide (pairing / decline). The adapter consults
+this predicate before commands, unified relay, protocol collection and
+buffering, but does not discard the normal message path.
 """
 
 from __future__ import annotations
@@ -32,24 +40,25 @@ class Auth:
             manifest=manifest)
         return bc.is_user_allowed(user_id)
 
-    def check(self, envelope: Envelope) -> GateDecision:
-        if getattr(envelope, "origin", "bridge") != "bridge":
-            return GateDecision()
-        bridge = getattr(envelope, "bridge", "") or ""
-        sender = getattr(envelope, "sender", "") or ""
+    def is_allowed(self, bridge: str, sender: str) -> bool:
+        """Fail-closed allowlist predicate for one bridge-local sender."""
         if not sender:
-            return GateDecision(drop_reason="unauthorized")
+            return False
         qualified = _qualified_user_id(bridge, sender)
         try:
-            allowed = bool(self._host._is_user_allowed(bridge, qualified))
+            return bool(self._host._is_user_allowed(bridge, qualified))
         except Exception as exc:  # fail-closed on any allowlist failure
             _log.warning(
                 "authorization check failed for %s on %s: %s",
                 qualified, bridge, exc)
-            allowed = False
-        if not allowed:
-            _log.info(
-                "unauthorized bridge sender %s on %s — dropped",
-                sender, bridge)
+            return False
+
+    def check(self, envelope: Envelope) -> GateDecision:
+        """Authorization signal for one envelope (bridge-origin only)."""
+        if getattr(envelope, "origin", "bridge") != "bridge":
+            return GateDecision()
+        bridge = getattr(envelope, "bridge", "") or ""
+        sender = getattr(envelope, "sender", "") or ""
+        if not self.is_allowed(bridge, sender):
             return GateDecision(drop_reason="unauthorized")
         return GateDecision()
