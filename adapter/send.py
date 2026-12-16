@@ -12,6 +12,7 @@ import json
 import os
 import uuid
 from pathlib import Path
+from typing import Any, Callable, Optional
 from gateway.platforms.base import SendResult
 from .config import CLEANUP_INTERVAL, STATUS_POLL_INTERVAL
 from .contracts import OutboundMessage, Target
@@ -358,7 +359,7 @@ class SendService:
         return {"name": chat_id, "type": "dm"}
 
     def set_reaction_handler(
-        self, handler: Optional[callable]
+        self, handler: Optional[Callable[[dict], Any]]
     ) -> None:
         """Register a handler for reaction events from the inbox."""
         self._host._reaction_handler = handler
