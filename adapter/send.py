@@ -13,7 +13,8 @@ import os
 import uuid
 from pathlib import Path
 from gateway.platforms.base import SendResult
-from .config import BridgeConfig, CLEANUP_INTERVAL, STATUS_POLL_INTERVAL
+from .config import CLEANUP_INTERVAL, STATUS_POLL_INTERVAL
+from .contracts import OutboundMessage, Target
 from .log import get_logger
 from .storage import mkdir_private as _mkdir_private
 
@@ -30,18 +31,6 @@ class Outbox:
     OUTBOX_STAGED_SUFFIX = ".staged"
     def __init__(self, host):
         self._host = host
-
-    def _validate_target(self, bridge: str, target: str) -> bool:
-        """Validate a target against a bridge's declared target_format.
-
-        Permissive by design: if the bridge has no manifest or declares no
-        ``target_format``, we accept anything (the full routing fallback —
-        decides what happens when validation fails).
-        """
-        manifest = self._host._manifests.get(bridge)
-        if manifest is None:
-            return True  # unknown bridge → permissive
-        return manifest.accepts_target(target)
 
     def _outbox_idempotency_path(self, bridge: str,
                                  idempotency_key: str) -> Path:
@@ -281,126 +270,53 @@ class SendService:
 
         self._host._unlink_inbox_file(filepath)
 
-    async def send(self, chat_id, content, reply_to=None, metadata=None):
-        """Write an outgoing text message to the outbox.
+    @staticmethod
+    def _resolved_bridge(target):
+        if (isinstance(target, Target) and target.scope == "bridge"
+                and target.bridge and target.recipient):
+            return target.bridge, target.session or f"{target.bridge}~{target.recipient}"
+        return None, None
 
-        Routing fallback: if the target isn't routable — the bridge
-        prefix isn't registered, or the target doesn't match the bridge's
-        ``target_format`` — no outbox file is written. Instead a
-        ``SendResult(success=False, error=...)`` is returned with a clear
-        message so the caller (agent) can correct the addressing instead of
-        silently dropping or misrouting the message.
+    async def send(self, target, content, reply_to=None, metadata=None):
+        """USER delivery for one resolved bridge target.
 
-        Unified threads: a target of the form ``unified~<name>`` is
-        special-cased *before* bridge resolution — the message is multicast
-        to every member's own routable address (one outbox JSON per member
-        bridge), so a single agent reply reaches all bridges sharing the
-        thread.
+        The caller (router) already validated the destination; this method
+        never parses addresses, never multicasts and never validates a
+        target format.
         """
+        bridge, chat_id = self._resolved_bridge(target)
+        if bridge is None:
+            return SendResult(
+                success=False, message_id="",
+                error="send requires a resolved bridge target",
+                error_kind="routing",
+            )
         if isinstance(content, list):
             text = " ".join(str(c) for c in content if c)
         else:
             text = str(content)
-
-        # Unified multicast: must run before _resolve_bridge_or_none,
-        # since "unified" is not a registered bridge prefix and would
-        # otherwise trigger the routing fallback.
-        if chat_id.startswith("unified~"):
-            name = chat_id.split("~", 1)[1]
-            thread = self._host._unified_threads.get(name)
-            if not thread:
-                return SendResult(
-                    success=False,
-                    message_id="",
-                    error=f"Unified thread '{name}' not found",
-                    error_kind="routing",
-                )
-            members = thread.get("members", {})
-            if not members:
-                return SendResult(
-                    success=False,
-                    message_id="",
-                    error=f"Unified thread '{name}' has no members",
-                    error_kind="routing",
-                )
-            results = []
-            resolved_reply_to = self._host._resolve_reply_to(reply_to)
-            # Agent replies into a unified thread are prefixed with the
-            # agent's handle so recipients see the handle, not an
-            # anonymous message.
-            agent_text = f"[{self._host._agent_handle}] {text}" if text else text
-            for member in members.values():
-                # A member may have multiple bridge addresses (the
-                # same person joined from several bridges). Multicast to
-                # the primary address AND every merged address, deduping
-                # so a duplicate address (shouldn't happen, but defensive)
-                # isn't sent twice.
-                addrs = [(member.get("bridge"), member.get("chat_id"))]
-                for a in member.get("addresses", []):
-                    addrs.append((a.get("bridge"), a.get("chat_id")))
-                seen: set[tuple] = set()
-                for mb, mc in addrs:
-                    if not mb or not mc:
-                        continue
-                    if (mb, mc) in seen:
-                        continue
-                    seen.add((mb, mc))
-                    r = await self._host._write_outbox(
-                        mb, f"{mb}~{mc}", text=agent_text, reply_to=resolved_reply_to,
-                    )
-                    results.append(r)
-            ok = bool(results) and all(r.success for r in results)
-            return SendResult(
-                success=ok,
-                message_id=",".join(r.message_id for r in results if r.message_id),
-                error="" if ok else "one or more member sends failed",
-            )
-
-        bridge = self._host._resolve_bridge_or_none(chat_id)
-        if bridge is None:
-            return SendResult(
-                success=False,
-                message_id="",
-                error=(
-                    f"Target '{chat_id}' is not routable: bridge prefix "
-                    f"unknown. Registered bridges: "
-                    f"{', '.join(self._host._bridges) or '(none)'}. "
-                    f"Address as <bridge>~<target>, e.g. imsg~user@example.com."
-                ),
-                error_kind="routing",
-            )
-
-        # Extract the target portion (after "<bridge>~") for format validation.
-        # The ~ separator keeps the bridge prefix out of the target
-        # so it can't mask an invalid target (e.g. a digit in the prefix
-        # satisfying the ``phone`` digit check).
-        target_part = chat_id.split("~", 1)[1] if "~" in chat_id else chat_id
-        if not self._host._validate_target(bridge, target_part):
-            manifest = self._host._manifests.get(bridge)
-            formats = ", ".join(manifest.target_format) if manifest else "any"
-            return SendResult(
-                success=False,
-                message_id="",
-                error=(
-                    f"Target '{chat_id}' is not routable: '{target_part}' does "
-                    f"not match bridge '{bridge}' target_format ({formats}). "
-                    f"Use a valid target for this bridge."
-                ),
-                error_kind="routing",
-            )
-
         thread_id = (metadata or {}).get("thread_id")
         resolved_reply_to = self._host._resolve_reply_to(reply_to)
-        return await self._host._write_outbox(bridge, chat_id, text=text, reply_to=resolved_reply_to, thread_id=thread_id)
+        return await self._host._write_outbox(
+            bridge, chat_id, text=text, reply_to=resolved_reply_to,
+            thread_id=thread_id)
 
-    async def send_typing(self, chat_id):
-        """Write a typing indicator to the outbox."""
-        bridge = self._host._resolve_bridge(chat_id)
+    async def send_typing(self, target):
+        """Write a typing indicator to the outbox for a resolved target."""
+        bridge, chat_id = self._resolved_bridge(target)
+        if bridge is None:
+            return SendResult(success=False, message_id="",
+                              error="send_typing requires a resolved target",
+                              error_kind="routing")
         return await self._host._write_outbox(bridge, chat_id, typing=True)
 
-    async def send_image(self, chat_id, image_url, caption=None, reply_to=None):
-        """Write an image message to the outbox."""
-        bridge = self._host._resolve_bridge(chat_id)
+    async def send_image(self, target, image_url, caption=None, reply_to=None):
+        """Write an image message to the outbox for a resolved target."""
+        bridge, chat_id = self._resolved_bridge(target)
+        if bridge is None:
+            return SendResult(success=False, message_id="",
+                              error="send_image requires a resolved target",
+                              error_kind="routing")
         out_id = str(uuid.uuid4())[:8]
         rel_path = self._host._copy_to_media_dir(bridge, image_url, out_id, "outgoing")
         if not rel_path:
@@ -416,9 +332,13 @@ class SendService:
             reply_to=resolved_reply_to,
         )
 
-    async def send_document(self, chat_id, path, caption=None, reply_to=None):
-        """Write a document message to the outbox."""
-        bridge = self._host._resolve_bridge(chat_id)
+    async def send_document(self, target, path, caption=None, reply_to=None):
+        """Write a document message to the outbox for a resolved target."""
+        bridge, chat_id = self._resolved_bridge(target)
+        if bridge is None:
+            return SendResult(success=False, message_id="",
+                              error="send_document requires a resolved target",
+                              error_kind="routing")
         out_id = str(uuid.uuid4())[:8]
         rel_path = self._host._copy_to_media_dir(bridge, path, out_id, "outgoing")
         if not rel_path:
@@ -492,64 +412,6 @@ class SendService:
             except Exception as e:
                 _log.debug("Cleanup error: %s", e)
             await asyncio.sleep(CLEANUP_INTERVAL)
-
-    def _resolve_bridge(self, chat_id: str) -> str:
-        """Determine which bridge a chat_id belongs to (defaults to first).
-
-        The bridge-target separator is ``~``: a chat_id of the form
-        ``<bridge>~<target>`` routes to that bridge if its prefix is
-        registered. ``~`` was chosen so it does not collide with any target
-        format (email, phone, chat_id) or the platform separator ``:`` used
-        by the cron scheduler.
-        """
-        if "~" in chat_id:
-            prefix, _, _ = chat_id.partition("~")
-            if prefix in self._host._bridges:
-                return prefix
-        return self._host._bridges[0] if self._host._bridges else "default"
-
-    def _resolve_bridge_or_none(self, chat_id: str) -> str | None:
-        """Resolve the bridge for a chat_id, or ``None`` if not routable.
-
-        Unlike :meth:`_resolve_bridge`, this does NOT fall back to a default
-        bridge. Returns the bridge only when the ``<bridge>~`` prefix is an
-        actually registered bridge (routing fallback). The bridge-
-        target separator is ``~``.
-        """
-        if "~" in chat_id:
-            prefix, _, _ = chat_id.partition("~")
-            if prefix in self._host._bridges:
-                return prefix
-        # Bare chat_id without a registered bridge prefix is unroutable
-        if not self._host._bridges:
-            return None
-        # A bare target with no '~' and exactly one bridge → route to it
-        if "~" not in chat_id and len(self._host._bridges) == 1:
-            return self._host._bridges[0]
-        return None
-
-    def _is_user_allowed(self, bridge: str, user_id: str) -> bool:
-        """Authorization check for a sender on a given bridge.
-
-        Delegates to the per-bridge ``BridgeConfig.is_user_allowed`` so the
-        allow-list semantics match what the gateway framework uses for
-        normal messages. If no ``BridgeConfig`` is registered for this
-        bridge yet (e.g. the registry was reconciled out-of-band), fall
-        back to a temporary ``BridgeConfig`` built from the global extra
-        dict so the test-suite and ad-hoc setups without a manifest still
-        honour ``allow_all`` / ``allowed_users``.
-
-        This is intentionally separate from the framework authz that runs
-        inside ``handle_message``: ``/unified`` commands are dispatched
-        *before* ``handle_message`` (Z.1733) and have outbound side effects
-        (identity-claim sends a code to an arbitrary target; protokoll
-        writes artifacts). They must be gated at the dispatch point, not
-        rely on the framework gate that never runs for them.
-        """
-        bc = self._host._bridge_configs.get(bridge) if bridge else None
-        if bc is None:
-            bc = BridgeConfig(bridge or "", self._host._extra)
-        return bc.is_user_allowed(user_id)
 
     def _agent_instructions_footer(self, bridge: str) -> str | None:
         """Labeled agent-instructions line from the manifest.

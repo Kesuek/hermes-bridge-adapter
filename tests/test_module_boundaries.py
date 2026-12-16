@@ -62,6 +62,7 @@ LAYERS = {
     "buffers": 1,
     # layer 2 — inbound workflow
     "pipeline": 2,
+    "standalone": 2,
     # layer 3 — composition
     "facade": 3,
     # layer 4 — entry points and package facade
@@ -153,7 +154,7 @@ FACADE_SURFACE = [
     "_unified_help_text", "_unified_path", "_unified_state_unreadable",
     "_unified_threads", "_unlink_inbox_file", "_usernames",
     "_validate_target", "_write_delivery_receipt", "_write_ledger",
-    "_write_outbox",
+    "_write_outbox", "_run_invite", "_cmd_unified_invite",
 ]
 
 # Baseline violations during the migration waves. Must shrink to empty.
@@ -308,6 +309,10 @@ def _single_writer_violations() -> set[str]:
     for name, tree in _trees().items():
         if name not in LAYERS:
             continue
+        if name == "standalone":
+            # out-of-process entry point: its context mirrors local state
+            # files and is not the adapter's shared in-process state
+            continue
         for attr in _assigned_attrs(tree):
             owner = STATE_OWNERS.get(attr)
             if owner is not None and owner != name:
@@ -334,12 +339,28 @@ def _direct_logger_violations() -> set[str]:
     return violations
 
 
+def _raw_json_violations() -> set[str]:
+    """Opaque wrapper JSON (``Envelope.raw``) stays at the parsing edges."""
+    allowed = {"poll", "pipeline", "delivery"}
+    violations: set[str] = set()
+    for path in sorted(ADAPTER.glob("*.py")):
+        name = _module_name(path)
+        if name in allowed:
+            continue
+        tree = ast.parse(path.read_text("utf-8"))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute) and node.attr == "raw"):
+                violations.add(f"raw-json:{name}")
+    return violations
+
+
 def _all_violations() -> set[str]:
     return (
         _layer_violations()
         | _self_namespace_violations()
         | _single_writer_violations()
         | _direct_logger_violations()
+        | _raw_json_violations()
     )
 
 

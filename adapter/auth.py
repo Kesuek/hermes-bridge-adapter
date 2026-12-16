@@ -10,7 +10,7 @@ a missing predicate, a missing sender, or a raised error all drop.
 
 from __future__ import annotations
 
-from .config import _qualified_user_id
+from .config import BridgeConfig, _qualified_user_id
 from .contracts import Envelope, GateDecision
 from .log import get_logger
 
@@ -22,6 +22,15 @@ class Auth:
 
     def __init__(self, host):
         self._host = host
+
+    def _is_user_allowed(self, bridge: str, user_id: str) -> bool:
+        """Allowlist predicate delegated to the per-bridge BridgeConfig."""
+        manifests = getattr(self._host, "_manifests", None) or {}
+        manifest = manifests.get(bridge) if bridge else None
+        bc = BridgeConfig(
+            bridge or "", getattr(self._host, "_extra", {}) or {},
+            manifest=manifest)
+        return bc.is_user_allowed(user_id)
 
     def check(self, envelope: Envelope) -> GateDecision:
         if getattr(envelope, "origin", "bridge") != "bridge":

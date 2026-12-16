@@ -20,7 +20,10 @@ import uuid
 from pathlib import Path
 from .config import _now_iso
 from .contracts import Copy, Envelope, Target
-from .state import StateCorrupt, _migrate_unified_state, _migrated_copy, load_unified_state
+from .state import (
+    StateCorrupt, _adaptive_restore, _adaptive_snapshot,
+    _migrate_unified_state, _migrated_copy, load_unified_state,
+)
 from .log import get_logger
 
 _log = get_logger("unified")
@@ -471,6 +474,13 @@ class UnifiedStore:
 
 
 
+def expand_thread(host, thread, sender="", **kwargs):
+    """Module-level fan-out entry point (no store instance required)."""
+    store = object.__new__(UnifiedStore)
+    store._host = host
+    return store.expand(thread, sender, **kwargs)
+
+
 class UnifiedService:
     """UnifiedService — see module docstring."""
 
@@ -515,42 +525,88 @@ class Relay:
     async def _relay_to_other_members(
         self, unified_name: str, source_bridge: str, sender_name: str, text: str,
         dedupe_key: str = "", progress_key: str = "",
-        row_path: str | None = None,
+        row_path: str | None = None, sender_identity: str | None = None,
     ) -> bool:
-        """Mirror an inbound unified-thread message to the OTHER members.
+        """Fan an inbound unified-thread message out to all other members.
 
-        Kept as the durable copy-key path: every target copy is keyed by
-        the stable occurrence identity and written through the hand-off
-        markers so a retry never duplicates a visible outbox entry.
+        Expansion goes through ``UnifiedStore.expand``; every copy is
+        decided by the router and delivered in parallel under its own copy
+        key. Per-copy failures are isolated and reported as a single
+        failed flag so the row retry only re-sends copy keys that did not
+        land.
         """
         thread = self._host._unified_threads.get(unified_name)
         if not thread:
             return False
-        members = thread.get("members", {})
-        targets: set[tuple[str, str]] = set()
-        for m in members.values():
-            addrs = [(m.get("bridge"), m.get("chat_id"))]
-            for addr in m.get("addresses", []):
-                addrs.append((addr.get("bridge"), addr.get("chat_id")))
-            for mb, mc in addrs:
-                if mb and mc and mb != source_bridge:
-                    targets.add((mb, mc))
-        if not targets:
-            return False
+        sender_key = sender_identity or source_bridge
         relay_text = f"[{sender_name}] {text}"
+        envelope = Envelope(
+            origin="bridge", bridge=source_bridge, sender=sender_key,
+            text=relay_text, metadata={"dedupe_key": dedupe_key} if dedupe_key else {},
+        )
+        copies = self._host.unified_store.expand(
+            unified_name, sender_key,
+            occurrence_key=progress_key or dedupe_key,
+            text=relay_text, envelope=envelope,
+        )
+        if not copies:
+            return False
         meta = {"dedupe_key": dedupe_key} if dedupe_key else None
         pkey = str(progress_key or dedupe_key)
-        identity = pkey or self._host._relay_content_identity(sender_name, text)
+        base_identity = pkey or self._host._relay_content_identity(sender_name, text)
         if not pkey:
-            pkey = identity
+            pkey = base_identity
+
+        async def _deliver_one(copy):
+            decision = self._host.router.decide(copy)
+            if decision.kind == "drop":
+                _log.warning(
+                    "fan-out copy dropped: %s",
+                    decision.detail or decision.drop_reason)
+                return False
+            if decision.kind == "llm":
+                return await self._relay_llm_copy(
+                    unified_name, sender_name, relay_text, copy)
+            if decision.kind != "user" or not decision.bridge or not decision.target:
+                return False
+            copy_identity = base_identity
+            async with self._host._relay_key_lock(copy_identity):
+                return await self._host._relay_one_target(
+                    decision.bridge, decision.target, sender_name, text,
+                    relay_text, meta, dedupe_key, progress_key, pkey,
+                    copy_identity, row_path)
+
+        results = await asyncio.gather(
+            *(_deliver_one(c) for c in copies), return_exceptions=True)
         failed = False
-        async with self._host._relay_key_lock(identity):
-            for mb, mc in targets:
-                if await self._host._relay_one_target(
-                        mb, mc, sender_name, text, relay_text, meta,
-                        dedupe_key, progress_key, pkey, identity, row_path):
-                    failed = True
+        for result in results:
+            if isinstance(result, Exception):
+                _log.warning("fan-out copy raised: %s", result)
+                failed = True
+            elif result:
+                failed = True
         return failed
+
+    async def _relay_llm_copy(self, unified_name: str, sender_name: str,
+                              text: str, copy) -> bool:
+        """Persist one LLM-target fan-out copy into the LLM buffer state."""
+        if "_adaptive_state" not in dir(self._host):
+            return False
+        st = self._host._adaptive_state(unified_name)
+        pre = _adaptive_snapshot(st)
+        profile = self._host._buffer_profile_frequency("")
+        act, _detail = self._host._buffer_note(
+            st, sender_name, text, profile, peer=unified_name)
+        if act == "flush":
+            # the caller is the fan-out path, not a session dispatch: keep
+            # the entries durable instead of dropping a rendered bundle
+            _adaptive_restore(st, pre)
+        if not self._host._save_unified_threads():
+            _adaptive_restore(st, pre)
+            _log.warning(
+                "llm fan-out copy for %r could not be persisted", unified_name)
+            return True
+        return False
 
     async def _relay_one_target(
         self, mb: str, mc: str, sender_name: str, text: str,

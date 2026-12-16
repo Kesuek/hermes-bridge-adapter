@@ -17,6 +17,7 @@ from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from .config import A2A_AGENT_SERVICE, _now_iso, _qualified_user_id, _raw_mid
+from .contracts import Envelope
 from .state import _adaptive_restore, _adaptive_snapshot, _messages_restore, _messages_snapshot
 from .funnel import InboxTransaction
 from .log import get_logger
@@ -112,6 +113,11 @@ class Pipeline:
         sentinel, or its outputs threaded forward — dispatch contract
         (unlinks, receipts, ledger stamps, relay order) is unchanged.
         """
+        if isinstance(data, Envelope):
+            envelope = data
+            data = envelope.raw
+        else:
+            envelope = Envelope.from_wrapper(bridge, data)
         # Check for reaction events
         if data.get("type") == "reaction":
             await self._host._process_reaction(bridge, data, filepath)
@@ -130,6 +136,16 @@ class Pipeline:
         receipt = self._host._pi_missing_sender(bridge, data, filepath)
         if receipt:
             return receipt
+
+        # Phase: authorization gate — bridge-origin messages only.
+        auth_gate = self._host.auth.check(envelope)
+        if not auth_gate.passed:
+            _log.warning(
+                "dropping unauthorized bridge message from %s on %s (%s)",
+                sender, bridge, auth_gate.drop_reason)
+            return self._host._write_delivery_receipt(
+                bridge, data, filepath, delivered=False,
+                reason=auth_gate.drop_reason)
 
         # Phase: dedupe gates — keyed mirror copies first (the loop
         # breaker), then wrapper-id duplicates; first-sighting keys are
@@ -188,6 +204,17 @@ class Pipeline:
         # same "unified~<name>", so the shared session is preserved.
         unified_name = self._host._pi_resolve_unified_target(bridge, sender, chat_id)
 
+        # Universal target check: every message resolves one target and one
+        # destination class before any delivery branch runs.
+        target_raw = f"unified~{unified_name}" if unified_name else ""
+        target = self._host.router.resolve(target_raw)
+        decision = self._host.router.decide(target)
+        if decision.kind == "drop":
+            return self._host._write_delivery_receipt(
+                bridge, data, filepath, delivered=False,
+                reason=decision.drop_reason or "invalid_target",
+            )
+
         if unified_name:
             source, routing_ctx, receipt_key, text, terminal = \
                 await self._host._pi_unified_phase(
@@ -200,6 +227,23 @@ class Pipeline:
             source, routing_ctx = self._host._pi_direct_phase(
                 bridge, data, sender, chat_id, chat_type, chat_name, thread_id,
             )
+            # Direct LLM path runs through the adaptive buffer as well;
+            # user-addressed copies never enter this path.
+            dm_name = f"llm~{bridge}~{chat_id}"
+            if dm_name not in self._host._unified_threads:
+                self._host._unified_threads[dm_name] = {"_llm_direct": True}
+            text, terminal = self._host._pi_buffer_gate(
+                bridge, data, sender, text, dm_name, filepath,
+                self._host._buffer_profile_frequency(bridge),
+                label="llm direct",
+                buffered_reason=lambda detail: (
+                    "adaptive_frequency_buffered"
+                    if detail == "flip"
+                    else "adaptive_digest_buffered"
+                ),
+            )
+            if terminal:
+                return terminal
 
         effective_text = f"{text}\n\n[{routing_ctx}]" if text else f"[{routing_ctx}]"
 
@@ -352,8 +396,10 @@ class Pipeline:
         # stay operator-owned at the core gates. A manifest without rules
         # behaves exactly like before. Sits BEFORE the /unified handling so
         # dropped echoes never enter thread bookkeeping.
-        drop_reason, text = self._host._apply_inbound_rules(bridge, data, text)
-        if drop_reason:
+        rule_env = Envelope.from_wrapper(bridge, {**data, "text": text})
+        gate = self._host.rules.apply(rule_env)
+        if not gate.passed:
+            drop_reason = gate.drop_reason
             _log.info(
                 "Dropped by inbound_rules (reason=%s, bridge '%s'): %s",
                 drop_reason, bridge, filepath,
@@ -363,6 +409,8 @@ class Pipeline:
                 reason=drop_reason,
             )
             return receipt, text
+        if gate.text is not None:
+            text = gate.text
         return None, text
 
     async def _pi_unified_command_gate(
@@ -377,29 +425,14 @@ class Pipeline:
         # /unified commands : treat as adapter command, not a normal
         # message. Parsed and dispatched here so they never reach the agent.
         # Alias: /u <sub> is shorthand for /unified <sub> .
+        from .commands import parse
         stripped = text.strip()
-        if stripped.startswith("/unified") or stripped.startswith("/u "):
+        command = parse(stripped)
+        if command is not None:
             # the handler parses from ``data["text"]`` — feed it the
             # marker-stripped effective text, not the raw row copy
             data = dict(data)
             data["text"] = stripped
-            if stripped.startswith("/u "):
-                # normalize /u c Team1 → /unified create Team1
-                # (subcommand aliases: c→create, j→join, l→leave, x→exit,
-                # m→mode, s→switch, st→status, me→members, d→send)
-                alias_text = stripped[3:].strip()
-                parts2 = alias_text.split()
-                sub = parts2[0] if parts2 else "help"
-                sub_aliases = {
-                    "c": "create", "j": "join", "l": "leave", "x": "exit",
-                    "m": "mode", "s": "switch", "st": "status",
-                    "me": "members", "d": "send", "h": "help", "?": "help",
-                }
-                mapped = sub_aliases.get(sub, sub)
-                rest = " ".join(parts2[1:]) if len(parts2) > 1 else ""
-                text = f"/unified {mapped} {rest}".strip()
-                data = dict(data)
-                data["text"] = text
             # /unified commands have OUTBOUND side effects
             # (identity claim sends a code to an arbitrary target; protokoll
             # writes artifacts). Unlike plain messages (the DM pairing flow
@@ -563,6 +596,7 @@ class Pipeline:
             relay_failed = await self._host._relay_to_other_members(
                 unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
                 progress_key=relay_progress_key, row_path=str(filepath),
+                sender_identity=f"{bridge}~{sender}",
             )
             if relay_failed:
                 raise RuntimeError(

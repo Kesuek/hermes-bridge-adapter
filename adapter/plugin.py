@@ -6,15 +6,12 @@ out-of-process standalone send path.
 
 from __future__ import annotations
 
-import json
 import os
-import uuid
 from pathlib import Path
 
-from .config import MAX_MESSAGE_LENGTH, _safe_manifest_field, read_manifest
+from .config import MAX_MESSAGE_LENGTH
 from .facade import BridgeAdapter
 from .log import get_logger
-from .storage import mkdir_private
 
 _log = get_logger("plugin")
 
@@ -43,12 +40,8 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
                            media_files=None, force_document=False) -> dict:
     """Out-of-process cron delivery for the bridge adapter.
 
-    Implements the ``standalone_sender_fn`` contract so ``deliver=bridge-adapter``
-    cron jobs can write to the outbox even when the cron process runs separately
-    from the gateway (no live adapter). Mirrors ``BridgeAdapter._write_outbox``:
-    parses ``<bridge>~<target>``, validates the target against the bridge's
-    ``target_format``, and writes a JSON file to ``outbox/<bridge>/``.
-
+    Thin client over the standalone module: builds the internal cron
+    envelope and routes it through the shared command parser and router.
     Returns a dict with ``success``/``error`` per the framework contract.
     """
     if not chat_id:
@@ -58,64 +51,13 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
     if bridge_dir is None:
         return {"error": "bridge standalone send: BRIDGE_DIR not configured"}
 
-    # Parse <bridge>~<target> ( separator).
-    if "~" in chat_id:
-        bridge, _, target = chat_id.partition("~")
-    else:
-        bridge, target = chat_id, chat_id
+    from .standalone import Standalone
 
-    # The bridge half constructs filesystem paths below (the
-    # manifest lookup and the outbox dir) — validate it with the same
-    # validator family the manifest loader uses for manifest names
-    # so a crafted chat_id cannot traverse outside the bridge dir.
-    try:
-        bridge = _safe_manifest_field(bridge, "name")
-    except ValueError as e:
-        return {"error": f"bridge standalone send: invalid bridge name: {e}"}
-
-    # Validate the target against the bridge's declared target_format.
-    manifest = None
-    manifest_path = bridge_dir / "registry" / f"{bridge}.yaml"
-    try:
-        if manifest_path.exists():
-            manifest = read_manifest(manifest_path)
-    except Exception:
-        manifest = None
-    if manifest is not None and not manifest.accepts_target(target):
-        formats = ", ".join(manifest.target_format) or "any"
-        return {
-            "error": (
-                f"Target '{target}' does not match bridge '{bridge}' "
-                f"target_format ({formats}). Address as <bridge>~<target>."
-            )
-        }
-
-    # Write the outbox JSON (same shape as _write_outbox).
-    outbox_dir = bridge_dir / "outbox" / bridge
-    try:
-        mkdir_private(outbox_dir)  # owner-only, umask-independent
-    except OSError as e:
-        return {"error": f"bridge standalone send: cannot create outbox dir: {e}"}
-
-    msg_id = str(uuid.uuid4())
-    outbox = {
-        "bridge": bridge,
-        "id": f"out_{msg_id[:8]}",
-        "target": target,
-        "text": str(message),
-        "attachments": [],
-        "typing": False,
-        "reply_to": None,
-        "thread_id": thread_id,
-        "metadata": {},
-    }
-    filepath = outbox_dir / f"{msg_id}.json"
-    try:
-        filepath.write_text(json.dumps(outbox, ensure_ascii=False, indent=2), "utf-8")
-    except OSError as e:
-        return {"error": f"bridge standalone send: write failed: {e}"}
-    return {"success": True, "platform": "bridge-adapter", "chat_id": chat_id,
-            "message_id": outbox["id"]}
+    extra = getattr(pconfig, "extra", {}) or {}
+    return await Standalone(bridge_dir, extra=extra).deliver(
+        chat_id, message, thread_id=thread_id,
+        media_files=media_files, force_document=force_document,
+    )
 
 
 def env_enablement_fn() -> dict | None:

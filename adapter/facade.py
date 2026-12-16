@@ -36,6 +36,7 @@ from .registry import Registry
 from .router import Router
 from .rules import Mentions, Rules
 from .send import Outbox, SendService
+from .standalone import Standalone
 from .storage import JsonStore
 from .unified import Relay, UnifiedService, UnifiedStore
 
@@ -192,6 +193,7 @@ class BridgeAdapter(BasePlatformAdapter):
             self, store=self.unified_store, identity=self.identity,
             relay=self.relay, commands=self.commands,
             protokoll=self.protokoll)
+        self.standalone = Standalone(self)
 
 
     async def connect(self, **kwargs) -> bool:
@@ -438,7 +440,7 @@ class BridgeAdapter(BasePlatformAdapter):
         return self._service("replymap", ReplyMap)._resolve_reply_to(*args, **kwargs)
 
     def _validate_target(self, *args, **kwargs):
-        return self._service("outbox", Outbox)._validate_target(*args, **kwargs)
+        return self.router._validate_target(*args, **kwargs)
 
     def _outbox_idempotency_path(self, *args, **kwargs):
         return self._service("outbox", Outbox)._outbox_idempotency_path(*args, **kwargs)
@@ -462,17 +464,143 @@ class BridgeAdapter(BasePlatformAdapter):
     async def _process_reaction(self, *args, **kwargs):
         return await self._service("send_api", SendService)._process_reaction(*args, **kwargs)
 
-    async def send(self, *args, **kwargs):
-        return await self._service("send_api", SendService).send(*args, **kwargs)
+    def _resolve_api_target(self, chat_id):
+        return self.router.resolve(chat_id)
 
-    async def send_typing(self, *args, **kwargs):
-        return await self._service("send_api", SendService).send_typing(*args, **kwargs)
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        """Route one outbound message through the universal target check."""
+        from gateway.platforms.base import SendResult
+        from .commands import parse
+        from .contracts import Envelope
 
-    async def send_image(self, *args, **kwargs):
-        return await self._service("send_api", SendService).send_image(*args, **kwargs)
+        if isinstance(content, list):
+            text = " ".join(str(c) for c in content if c)
+        else:
+            text = str(content)
 
-    async def send_document(self, *args, **kwargs):
-        return await self._service("send_api", SendService).send_document(*args, **kwargs)
+        cmd = parse(text)
+        if cmd is not None:
+            target = self.router.resolve(chat_id)
+            if target.scope == "bridge":
+                data = {
+                    "sender": "llm",
+                    "chat": {"id": target.recipient, "type": "direct"},
+                    "text": text,
+                }
+                await self._handle_unified_command(target.bridge, data, Path())
+                return SendResult(success=True, message_id="", error="")
+            if target.scope == "unified":
+                await self._handle_unified_command(
+                    "llm",
+                    {"sender": "llm",
+                     "chat": {"id": target.thread or "llm", "type": "direct"},
+                     "text": text},
+                    Path())
+                return SendResult(success=True, message_id="", error="")
+
+        target = self.router.resolve(chat_id)
+        decision = self.router.decide(target)
+        if decision.kind == "drop":
+            return SendResult(
+                success=False, message_id="",
+                error=target.detail or target.drop_reason or "invalid target",
+                error_kind="routing",
+            )
+        if decision.kind == "user":
+            return await self._service("send_api", SendService).send(
+                target, text, reply_to=reply_to, metadata=metadata)
+        if decision.kind == "unified":
+            return await self._send_unified_outbound(
+                target.thread, text, reply_to=reply_to, metadata=metadata)
+        return SendResult(
+            success=False, message_id="",
+            error="Target 'llm' is not an outbound user address",
+            error_kind="routing",
+        )
+
+    async def _send_unified_outbound(self, name, text, reply_to=None,
+                                     metadata=None):
+        """Fan a unified-thread reply out as parallel user copies."""
+        from gateway.platforms.base import SendResult
+        from .contracts import Envelope
+
+        thread = self.unified_store.threads().get(name)
+        if not thread:
+            return SendResult(
+                success=False, message_id="",
+                error=f"Unified thread '{name}' not found",
+                error_kind="routing",
+            )
+        if not thread.get("members", {}):
+            return SendResult(
+                success=False, message_id="",
+                error=f"Unified thread '{name}' has no members",
+                error_kind="routing",
+            )
+        agent_text = f"[{self._agent_handle}] {text}" if text else text
+        copies = self.unified_store.expand(
+            thread, "llm",
+            envelope=Envelope(origin="llm", bridge="llm",
+                              sender="llm", text=agent_text),
+        )
+        async def _send_one(copy):
+            decision = self.router.decide(copy)
+            if decision.kind == "user":
+                return await self._service("send_api", SendService).send(
+                    copy.target, copy.envelope.text, reply_to=reply_to,
+                    metadata=metadata)
+            if decision.kind == "drop":
+                return SendResult(
+                    success=False, message_id="",
+                    error=copy.target.detail or "invalid target",
+                    error_kind="routing")
+            return None
+
+        raw_results = await asyncio.gather(
+            *(_send_one(c) for c in copies), return_exceptions=True)
+        results = []
+        for item in raw_results:
+            if isinstance(item, Exception):
+                results.append(SendResult(
+                    success=False, message_id="", error=str(item),
+                    error_kind="routing"))
+            elif item is not None:
+                results.append(item)
+        ok = bool(results) and all(r.success for r in results)
+        return SendResult(
+            success=ok,
+            message_id=",".join(r.message_id for r in results if r.message_id),
+            error="" if ok else "one or more member sends failed",
+        )
+
+    async def send_typing(self, chat_id):
+        from gateway.platforms.base import SendResult
+        target = self._resolve_api_target(chat_id)
+        if target.scope != "bridge":
+            return SendResult(success=False, message_id="",
+                              error="send_typing requires a bridge target",
+                              error_kind="routing")
+        return await self._service("send_api", SendService).send_typing(target)
+
+    async def send_image(self, chat_id, image_url, caption=None, reply_to=None):
+        from gateway.platforms.base import SendResult
+        target = self._resolve_api_target(chat_id)
+        if target.scope != "bridge":
+            return SendResult(success=False, message_id="",
+                              error="send_image requires a bridge target",
+                              error_kind="routing")
+        return await self._service("send_api", SendService).send_image(
+            target, image_url, caption=caption, reply_to=reply_to)
+
+    async def send_document(self, chat_id, path, caption=None, reply_to=None):
+        from gateway.platforms.base import SendResult
+        target = self._resolve_api_target(chat_id)
+        if target.scope != "bridge":
+            return SendResult(success=False, message_id="",
+                              error="send_document requires a bridge target",
+                              error_kind="routing")
+        return await self._service("send_api", SendService).send_document(
+            target, path, caption=caption, reply_to=reply_to)
 
     async def get_chat_info(self, *args, **kwargs):
         return await self._service("send_api", SendService).get_chat_info(*args, **kwargs)
@@ -490,13 +618,13 @@ class BridgeAdapter(BasePlatformAdapter):
         return await self._service("send_api", SendService)._cleanup_loop(*args, **kwargs)
 
     def _resolve_bridge(self, *args, **kwargs):
-        return self._service("send_api", SendService)._resolve_bridge(*args, **kwargs)
+        return self.router.resolve_bridge(*args, **kwargs)
 
     def _resolve_bridge_or_none(self, *args, **kwargs):
-        return self._service("send_api", SendService)._resolve_bridge_or_none(*args, **kwargs)
+        return self.router.resolve_bridge_or_none(*args, **kwargs)
 
     def _is_user_allowed(self, *args, **kwargs):
-        return self._service("send_api", SendService)._is_user_allowed(*args, **kwargs)
+        return self.auth._is_user_allowed(*args, **kwargs)
 
     def _agent_instructions_footer(self, *args, **kwargs):
         return self._service("send_api", SendService)._agent_instructions_footer(*args, **kwargs)
@@ -655,6 +783,9 @@ class BridgeAdapter(BasePlatformAdapter):
     async def _run_create(self, *args, **kwargs):
         return await self._service("commands", Commands)._run_create(*args, **kwargs)
 
+    async def _run_invite(self, *args, **kwargs):
+        return await self._service("commands", Commands)._run_invite(*args, **kwargs)
+
     async def _run_status(self, *args, **kwargs):
         return await self._service("commands", Commands)._run_status(*args, **kwargs)
 
@@ -694,6 +825,9 @@ class BridgeAdapter(BasePlatformAdapter):
 
     def _cmd_unified_create(self, *args, **kwargs):
         return self._service("commands", Commands)._cmd_unified_create(*args, **kwargs)
+
+    def _cmd_unified_invite(self, *args, **kwargs):
+        return self._service("commands", Commands)._cmd_unified_invite(*args, **kwargs)
 
     def _cmd_unified_status(self, *args, **kwargs):
         return self._service("commands", Commands)._cmd_unified_status(*args, **kwargs)

@@ -68,7 +68,7 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
 
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir(exist_ok=True)
-    cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir)})
+    cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir), "allow_all": "true"})
     return BridgeAdapter(cfg)
 
 

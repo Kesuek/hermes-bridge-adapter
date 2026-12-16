@@ -11,6 +11,7 @@ import errno
 import json
 import os
 from pathlib import Path
+from .contracts import Envelope
 from .log import get_logger
 
 _log = get_logger("poll")
@@ -174,7 +175,8 @@ class Poller:
                 # untouched: that stays the documented at-least-once
                 # tradeoff.
                 try:
-                    await self._host._process_incoming(bridge, data, filepath)
+                    await self._host._process_incoming(
+                        bridge, Envelope.from_wrapper(bridge, data), filepath)
                 except asyncio.CancelledError:
                     # Loop shutdown is not a transient failure — propagate
                     # so _poll_loop breaks instead of retrying the file.

@@ -97,6 +97,33 @@ class Router:
         _log.info("invalid target %r: no bridge prefix", raw)
         return Target(scope="drop", drop_reason="invalid_target", detail=detail)
 
+    def resolve_bridge_or_none(self, chat_id: str) -> str | None:
+        """Return the registered bridge prefix for a raw address, or None.
+
+        Compatibility helper for the platform API: a qualified
+        ``<bridge>~<target>`` must name a registered bridge; a bare target
+        is accepted only when exactly one bridge is registered.
+        """
+        bridges = getattr(self._host, "_bridges", None) or []
+        if "~" in chat_id:
+            prefix, _, _ = chat_id.partition("~")
+            if prefix in bridges:
+                return prefix
+        if not bridges:
+            return None
+        if "~" not in chat_id and len(bridges) == 1:
+            return bridges[0]
+        return None
+
+    def resolve_bridge(self, chat_id: str) -> str:
+        """Bridge prefix for a chat id (first registered bridge fallback)."""
+        bridges = getattr(self._host, "_bridges", None) or []
+        if "~" in chat_id:
+            prefix, _, _ = chat_id.partition("~")
+            if prefix in bridges:
+                return prefix
+        return bridges[0] if bridges else "default"
+
     def decide(self, copy_or_target) -> RouteDecision:
         """Map one resolved target (or a fan-out ``Copy``) to its class."""
         if isinstance(copy_or_target, Copy):

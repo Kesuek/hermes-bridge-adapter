@@ -54,7 +54,7 @@ def _adapter(tmp_path, bridge="a2a", service="a2a-service", rules=None,
 
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir(exist_ok=True)
-    cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir)} | (extra or {}))
+    cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir), "allow_all": "true"} | (extra or {}))
     a = BridgeAdapter(cfg)
     if bridge:
         a._manifests[bridge] = BridgeManifest(

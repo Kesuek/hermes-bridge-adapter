@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from .config import _WARNED_BAD_PATTERNS, DEFAULT_MENTION_PATTERNS, _parse_list_option
+from .contracts import GateDecision
 from .log import get_logger
 
 _log = get_logger("rules")
@@ -18,6 +19,43 @@ class Rules:
 
     def __init__(self, host):
         self._host = host
+
+    def apply(self, envelope) -> GateDecision:
+        """Apply manifest inbound rules to one envelope (typed field slice)."""
+        drop_reason, text = self._apply_fields(
+            envelope.bridge, envelope.text, envelope.sender,
+            list(envelope.attachments or ()),
+        )
+        if drop_reason:
+            return GateDecision(drop_reason=drop_reason)
+        return GateDecision(text=text)
+
+    def _apply_fields(self, bridge: str, text: str, sender: str,
+                      attachments) -> tuple[str | None, str]:
+        manifest = self._host._manifests.get(bridge)
+        rules = getattr(manifest, "inbound_rules", None) if manifest else None
+        if not rules:
+            return None, text
+        marker = rules.get("echo_marker")
+        if marker and text.strip().startswith(marker):
+            payload = text.strip()[len(marker):].strip()
+            if not payload:
+                return "echo_marker_empty", text
+            text = payload
+        empty_from = rules.get("drop_empty_from")
+        if (
+            empty_from
+            and getattr(manifest, "service", None) == empty_from
+            and not text.strip()
+            and not attachments
+        ):
+            return "echo_ack_dropped", text
+        own_senders = rules.get("drop_own_sender")
+        if own_senders:
+            sender = str(sender or "").strip()
+            if sender and sender in own_senders:
+                return "echo_own_sender", text
+        return None, text
 
     def _apply_inbound_rules(
         self, bridge: str, data: dict, text: str
@@ -44,33 +82,10 @@ class Rules:
         a wrapper may only narrow its own stream; the gateway gates decide
         what is authorized).
         """
-        manifest = self._host._manifests.get(bridge)
-        rules = getattr(manifest, "inbound_rules", None) if manifest else None
-        if not rules:
-            return None, text
-        marker = rules.get("echo_marker")
-        if marker and text.strip().startswith(marker):
-            payload = text.strip()[len(marker):].strip()
-            if not payload:
-                return "echo_marker_empty", text
-            # Strip the marker but KEEP evaluating the remaining rules:
-            # an own-identity sender must not ride a marker-prefixed
-            # payload past ``drop_own_sender`` (no guard bypass).
-            text = payload
-        empty_from = rules.get("drop_empty_from")
-        if (
-            empty_from
-            and getattr(manifest, "service", None) == empty_from
-            and not text.strip()
-            and not data.get("attachments")
-        ):
-            return "echo_ack_dropped", text
-        own_senders = rules.get("drop_own_sender")
-        if own_senders:
-            sender = str(data.get("sender", "")).strip()
-            if sender and sender in own_senders:
-                return "echo_own_sender", text
-        return None, text
+        return self._apply_fields(
+            bridge, text, str(data.get("sender", "") or ""),
+            data.get("attachments"),
+        )
 
 
 

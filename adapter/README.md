@@ -5,37 +5,66 @@ module owns one concern, keeps its state private and exposes named docking
 points. `facade.py` is the single composition root (`BridgeAdapter`); the
 domain modules never import the facade or each other across layers.
 
-## Modules (22)
+## Modules (24)
 
 | Module | Layer | Responsibility | Main docking points | Owns state |
 |---|---|---|---|---|
 | `log.py` | 0 | Logging hub (`bridgeadapter://<module>` targets, sinks) | `get_logger(id)`, `LogModule`, `LogSink`, `FileSink`, `JournalSink`, `StdlibSink` | default hub, sink list |
-| `contracts.py` | 0 | Value types, ports and errors (no logic) | `InboundRow`, `GateDecision`, `DeliveryReceipt`, `OutboundMessage`, `RouteDecision`, `RowContext`, `AtomicStore`, `Clock`, `LedgerPort`, `JournalPort`, `OutboxPort`, `GatewaySink`, `FunnelHost`, `CorruptStateError` | – |
+| `contracts.py` | 0 | Value types, ports and errors (no logic) | `Envelope`, `Target`, `Copy`, `Command`, `InboundRow`, `GateDecision`, `DeliveryReceipt`, `OutboundMessage`, `RouteDecision`, `RowContext`, `AtomicStore`, `Clock`, `LedgerPort`, `JournalPort`, `OutboxPort`, `GatewaySink`, `FunnelHost`, `CorruptStateError` | – |
 | `storage.py` | 0 | Atomic JSON writes, private directories, path guards | `JsonStore`, `mkdir_private`, `ensure_within` | filesystem primitives |
 | `config.py` | 0 | Manifest + bridge configuration | `read_manifest`, `load_manifest`, `BridgeConfig`, authz predicate | manifest fields/caps |
 | `journal.py` | 1 | Durable flush journal, replay, quarantine sidecar | `FlushJournal`, `QuarantineStore` | journal + quarantine files |
 | `funnel.py` | 1 | Single place that orders durable writes per inbox row | `InboxTransaction`, `gateway_accepted` | one transaction object per call |
 | `ledger.py` | 1 | Inbound dedup ledger (seen keys, pending ids, command markers) | `Ledger` | `_dedup_map`, `_dedup_corrupt` |
 | `registry.py` | 1 | Bridge discovery/reconcile, register/unregister | `Registry` (`reconcile`, `bridges`, `manifest`), `scan_registry` | `_bridges`, `_manifests`, `_bridge_configs` |
-| `poll.py` | 1 | Inbox poll loop, parsing, parse retry/quarantine | `Poller` (`poll_once`/`_poll_loop`, `_poll_all`) | `_seen_files`, `_parse_failures` |
-| `rules.py` | 1 | Inbound shaping (`inbound_rules`) and mention gating | `Rules`, `Mentions` | pattern cache |
+| `poll.py` | 1 | Inbox poll loop, parsing once into an `Envelope`, parse retry/quarantine | `Poller` (`poll_once`/`_poll_loop`, `_poll_all`) | `_seen_files`, `_parse_failures` |
+| `rules.py` | 1 | Inbound shaping (`inbound_rules`) and mention gating | `Rules.apply(envelope)`, `Mentions` | pattern cache |
+| `auth.py` | 1 | Bridge-origin authorization gate (exact-qualified allowlist, fail-closed) | `Auth.check(envelope) -> GateDecision` | – |
+| `router.py` | 1 | Destination address grammar and per-copy decision | `Router.resolve(target) -> Target`, `Router.decide(copy) -> RouteDecision` | – |
 | `delivery.py` | 1 | Delivery evidence (receipts) and reply correlation | `Receipts`, `ReplyMap` | `_reply_map` |
-| `send.py` | 1 | Outbox staging/idempotency/promote and platform send API | `Outbox` (`send`, `_write_outbox`, `_promote_staged_outbox`), `SendService` | outbox files, reaction handler |
+| `send.py` | 1 | USER delivery only: outbox staging/idempotency/promote and platform send API | `Outbox` (`send`, `_write_outbox`, `_promote_staged_outbox`), `SendService` | outbox files, reaction handler |
 | `media.py` | 1 | Media tree directories, path resolution/copy, cleanup | `Media` | `media/` tree |
-| `unified.py` | 1 | Unified thread store, membership routing, service composition | `UnifiedStore` (`route`, `threads`), `UnifiedService` | `_unified_threads`, `_active_threads`, `_paused_threads` |
+| `unified.py` | 1 | Member management, fan-out (`expand`), copy-key durability | `UnifiedStore` (`expand`, `threads`), `expand_thread`, `UnifiedService`, `Relay` | `_unified_threads`, `_active_threads`, `_paused_threads` |
 | `identity.py` | 1 | Canonical identity map, handle resolution, claims, usernames | `Identity` | `_identity_map`, `_pending_claims`, `_usernames` |
-| `relay.py` | 1 | Member mirror relay, progress/handoff markers, GC | `Relay` | relay progress/handoff files, locks |
-| `commands.py` | 1 | `/unified` parser and command handlers (pure text replies) | `Commands` | – |
+| `commands.py` | 1 | Token-bounded `/unified` parser and command handlers (pure text replies) | `parse(text) -> Command`, `Commands` | – |
 | `protokoll.py` | 1 | Conversation protocol collector and open/close lifecycle | `Protokoll` | `protokoll` slice, artifact files |
-| `buffers.py` | 1 | Adaptive buffer machine and flush orchestration | `BufferMachine`, `BufferService` | `_adaptive` slice, claims, pending undo |
+| `buffers.py` | 1 | Adaptive buffer machine and flush orchestration (LLM path only) | `BufferMachine`, `BufferService` | `_adaptive` slice, claims, pending undo |
 | `pipeline.py` | 2 | Inbound workflow gates plus funnel wrapper | `Pipeline` (`run_inbound(ctx)`), `RowContext` gates | `_active_txn` |
+| `standalone.py` | 2 | Out-of-process cron ingress (`Envelope(origin="cron")` -> commands/router) | `Standalone.deliver(chat_id, message, ...)` | local state view |
 | `facade.py` | 3 | `BridgeAdapter`: composition root, lifecycle, compatibility delegations | `BridgeAdapter` | task handles, service references |
 | `plugin.py` | 4 | Hermes plugin entry point | `register(ctx)`, `env_enablement_fn`, `check_requirements`, `validate_config`, `_standalone_send` | – |
-| `__init__.py` | 4 | Package re-exports (import compatibility) | all legacy names | – |
 
-Helper: `state.py` holds thread-state schema validation and migration helpers
-used by the store and journal modules. The compatibility shim `processing.py`
-only re-exports the legacy plugin entry points from `facade.py`/`plugin.py`.
+Helpers: `state.py` holds thread-state schema validation and migration
+helpers used by the store and journal modules. The compatibility shim
+`processing.py` only re-exports the legacy plugin entry points from
+`facade.py`/`plugin.py`; `__init__.py` is the package re-export surface.
+
+## Message flow (Stage D)
+
+```
+EXTERN (bridge):  poll -> auth -> rules -> ledger -> commands.parse -> router.resolve
+INTERN (llm):     facade.send / standalone (origin=cron) -> commands.parse -> router.resolve
+                  unified thread session reply -> router.resolve
+
+router (user)     -> send/outbox (USER delivery)
+router (llm)      -> buffer -> journal -> flush -> SessionSource + handle_message
+router (unified)  -> unified.expand -> parallel Copies -> router.decide -> send | buffer
+```
+
+- **`Envelope`** is the immutable data contract: `poll` parses the wrapper
+  JSON once and fills typed fields; the opaque wrapper dict stays in
+  `Envelope.raw` and is read only by `poll`/`pipeline`/`delivery`
+  (enforced by the boundary test).
+- **`auth`** runs only for `origin == "bridge"`; internal origins go straight
+  into the router. **`router`** is the only module that parses address
+  syntax (`<bridge>~<target>`, `unified~<name>`, `llm`) and validates
+  `target_format`. **`send`** receives a resolved target and never parses
+  addresses or multicasts.
+- **`unified`** stores members and expands a thread into one `Copy` per
+  member except the sender (identity comparison), each with its own
+  `copy_key`; **`commands.parse`** runs on every ingress path before routing.
+- **`buffers`** lives only on the LLM path; user copies are written directly
+  to the outbox and never buffered.
 
 ## Import rule
 
@@ -48,8 +77,10 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 2. **Self namespace** — a module never reaches another module's symbols
    through its own `self`; collaborators come in through the constructor host.
 3. **Single writer** — each shared state attribute is assigned in exactly one
-   owner module.
-4. **Facade completeness** — the private compatibility surface stays available
+   owner module (`standalone` keeps its own out-of-process local view).
+4. **Opaque raw JSON** — `Envelope.raw` is referenced only by `poll`,
+   `pipeline` and `delivery`.
+5. **Facade completeness** — the private compatibility surface stays available
    on `BridgeAdapter`.
 
 ## Standard interfaces
@@ -65,8 +96,9 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
   through that module's public methods.
 - Each module logs through `log.get_logger("<module-id>")` with its canonical
   module id (`unified`, `send`, `journal`, `poll`, `buffer`, `funnel`,
-  `config`, `registry`, `ledger`, `rules`, `media`, `delivery`, `identity`,
-  `relay`, `commands`, `protokoll`, `plugin`, `pipeline`, `facade`).
+  `config`, `registry`, `ledger`, `rules`, `auth`, `router`, `media`,
+  `delivery`, `identity`, `commands`, `protokoll`, `standalone`, `plugin`,
+  `pipeline`, `facade`).
 - Durable ordering of inbox rows stays exclusively in `funnel.py`
   (`InboxTransaction`); no other module promotes, unlinks or pops a row.
 

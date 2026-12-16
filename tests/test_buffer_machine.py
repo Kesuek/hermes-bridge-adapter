@@ -260,7 +260,7 @@ def test_keyed_buffered_message_is_ledgered_immediately(tmp_path):
 
 def test_unauthorized_silent_sender_falls_through(tmp_path):
     """Silent mode must buffer ONLY authorized traffic: an unauthorized
-    sender falls through to the normal path (gateway gate decides)."""
+    bridge-origin sender is dropped by the auth gate before any buffering."""
     a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~alex"})
     name = _mk_thread(a)
     a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
@@ -269,7 +269,8 @@ def test_unauthorized_silent_sender_falls_through(tmp_path):
     r = _proc(a, "imsg", _msg("stranger hello", chat_id="u1", sender="stranger"),
               tmp_path / "u1.json")
 
-    assert a.handle_message.await_count == 1  # normal path (gateway decides)
+    assert a.handle_message.await_count == 0  # dropped at the auth gate
+    assert r["drop_reason"] == "unauthorized"
     st = a._unified_threads[name].get("_adaptive", {})  # never initialized
     assert st.get("buffer") in ([], None)  # never buffered
     assert st.get("state", "idle") != "digesting"
@@ -287,8 +288,8 @@ def test_unauthorized_adaptive_sender_falls_through(tmp_path):
 
     r = _proc(a, "imsg", _msg("hi", sender="intruder"), tmp_path / "u2.json")
 
-    assert a.handle_message.await_count == 1
-    assert r["drop_reason"] is None  # not a buffer receipt
+    assert a.handle_message.await_count == 0
+    assert r["drop_reason"] == "unauthorized"
     st = a._adaptive_state(name)
     assert len(st["buffer"]) == 0  # never entered the persisted digest state
 

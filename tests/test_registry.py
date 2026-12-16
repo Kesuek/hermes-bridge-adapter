@@ -280,7 +280,7 @@ def _make_adapter(tmp_path: Path) -> BridgeAdapter:
     bridge_dir.mkdir()
     cfg = PlatformConfig(
         enabled=True,
-        extra={"bridge_dir": str(bridge_dir)},
+        extra={"bridge_dir": str(bridge_dir), "allow_all": "true"},
     )
     return BridgeAdapter(cfg)
 

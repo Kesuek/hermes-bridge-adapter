@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 from .config import _now_iso
-from .contracts import Command
+from .contracts import Command, Target
 from .log import get_logger
 
 _log = get_logger("commands")
@@ -60,25 +60,37 @@ class Commands:
     async def _send_reply(self, bridge: str, data: dict, message: str) -> None:
         """Write an outbox reply to the sender of a ``/unified`` command.
 
-        Uses the ``~``-addressed routable form so the wrapper on the other
-        end can route it back to the originating chat.
+        The reply is an ordinary user-target message: it resolves the
+        sender's qualified address through the router before the send
+        module writes the outbox entry.
         """
         chat_id = (data.get("chat", {}) or {}).get("id", "") or data.get("sender", "")
-        target = f"{bridge}~{chat_id}"
-        result = await self._host._write_outbox(bridge, target, text=message)
+        raw_target = f"{bridge}~{chat_id}"
+        router = getattr(self._host, "router", None)
+        if router is not None:
+            target = Target(
+                scope="bridge", bridge=bridge, recipient=chat_id,
+                session=raw_target)
+            decision = router.decide(target)
+            if decision.kind == "drop":
+                raise RuntimeError(
+                    f"/unified command reply to {raw_target} not routable: "
+                    f"{decision.drop_reason}")
+        result = await self._host._write_outbox(bridge, raw_target, text=message)
         if getattr(result, "success", result) is False:
             raise RuntimeError(
-                f"/unified command reply to {target} not accepted — the "
+                f"/unified command reply to {raw_target} not accepted — the "
                 "command is not confirmed, row stays for the retry")
 
     async def _handle_unified_command(
         self, bridge: str, data: dict, filepath: Path
     ) -> None:
         """Parse and dispatch a ``/unified`` command from an inbox message."""
-        parts = (data.get("text", "") or "").split()
-        # parts[0] == "/unified"
-        sub = parts[1] if len(parts) > 1 else "help"
-        args = parts[2:]
+        cmd = parse(data.get("text", "") or "")
+        if cmd is None:
+            return
+        sub = cmd.name
+        args = list(cmd.args)
 
         # the dispatch dict is the single dispatch mechanism — every
         # subcommand maps to a ``_run_*`` wrapper with the uniform
@@ -96,6 +108,7 @@ class Commands:
             "mode": self._host._run_mode,
             "switch": self._host._run_switch,
             "send": self._host._run_send,
+            "invite": self._host._run_invite,
             "identity": self._host._run_identity,
             "set": self._host._run_set,
             "protokoll": self._host._run_protokoll,
@@ -115,8 +128,30 @@ class Commands:
     async def _run_create(self, bridge: str, data: dict, args: list) -> str:
         name = args[0] if args else ""
         if not name:
-            return "Usage: /unified create <name>"
-        return self._host._cmd_unified_create(bridge, data, name)
+            return "Usage: /unified create <name> [members...]"
+        return self._host._cmd_unified_create(
+            bridge, data, name, members=tuple(args[1:]))
+
+    async def _run_invite(self, bridge: str, data: dict, args: list) -> str:
+        name = ""
+        addr = ""
+        if len(args) >= 2 and args[0] in self._host._unified_threads:
+            name, addr = args[0], args[1]
+        elif len(args) == 1:
+            addr = args[0]
+            person = self._host._resolve_identity(bridge, data.get("sender", ""))
+            name = self._host._active_threads.get(person, "")
+            if not name:
+                name = self._host._find_unified_for_member(
+                    bridge,
+                    (data.get("chat", {}) or {}).get("id", "")
+                    or data.get("sender", ""),
+                ) or ""
+        if not name:
+            if len(args) < 2:
+                return "Usage: /unified invite <name> <addr> (or activate a thread first)"
+            name, addr = args[0], args[1]
+        return self._cmd_unified_invite(bridge, data, name, addr)
 
     async def _run_status(self, bridge: str, data: dict, args: list) -> str:
         return self._host._cmd_unified_status(bridge, data)
@@ -227,7 +262,69 @@ class Commands:
             "thread with the address unified~<name> (multicast to all members)."
         )
 
-    def _cmd_unified_create(self, bridge: str, data: dict, name: str) -> str:
+    def _member_from_address(self, address: str) -> tuple[dict | None, str | None]:
+        """Resolve one member address through the router into a member record."""
+        router = getattr(self._host, "router", None)
+        if router is None:
+            return None, f"router unavailable for '{address}'"
+        target = router.resolve(address)
+        decision = router.decide(target)
+        if decision.kind == "drop":
+            return None, target.detail or target.drop_reason or "invalid target"
+        if decision.kind == "llm":
+            return {
+                "bridge": "llm", "chat_id": "llm", "user_id": "llm",
+                "user_name": "llm", "person": "llm",
+                "joined_at": _now_iso(),
+                "addresses": [{"bridge": "llm", "chat_id": "llm",
+                               "user_id": "llm"}],
+            }, None
+        if decision.kind == "user":
+            mb, mc = target.bridge, target.recipient
+            return {
+                "bridge": mb, "chat_id": mc, "user_id": mc,
+                "user_name": mc,
+                "person": self._host._resolve_identity(mb, mc),
+                "joined_at": _now_iso(),
+                "addresses": [{"bridge": mb, "chat_id": mc,
+                               "user_id": mc}],
+            }, None
+        return None, f"unsupported member address '{address}'"
+
+    def _add_member_addresses(self, thread: dict, addresses) -> tuple[list, list]:
+        added, rejected = [], []
+        members = thread.setdefault("members", {})
+        for address in addresses or ():
+            member, error = self._member_from_address(address)
+            if member is None:
+                rejected.append(f"{address}: {error}")
+                continue
+            key = f"{member['bridge']}:{member['chat_id']}"
+            if key in members:
+                continue
+            members[key] = member
+            added.append(f"{member['bridge']}~{member['chat_id']}" if member["bridge"] != "llm" else "llm")
+        return added, rejected
+
+    def _cmd_unified_invite(self, bridge: str, data: dict, name: str,
+                            address: str) -> str:
+        """Invite one resolved address into a unified thread."""
+        thread = self._host._unified_threads.get(name)
+        if not thread:
+            return f"Unified thread '{name}' not found."
+        member, error = self._member_from_address(address)
+        if member is None:
+            return f"Cannot invite '{address}': {error}"
+        members = thread.setdefault("members", {})
+        key = f"{member['bridge']}:{member['chat_id']}"
+        if key in members:
+            return f"{address} is already a member of '{name}'."
+        members[key] = member
+        self._host._save_unified_threads()
+        return f"Invited {address} to unified thread '{name}'."
+
+    def _cmd_unified_create(self, bridge: str, data: dict, name: str,
+                            members=()) -> str:
         """Create a unified thread with the sender as first member."""
         if not name:
             return "Usage: /unified create <name>"
@@ -263,17 +360,34 @@ class Commands:
                 f"Adopted recovered unified thread '{name}' — you are the "
                 f"first member. Reply to unified~{name}."
             )
-        member = self._host._unified_member_record(bridge, data)
-        self._host._unified_threads[name] = {
+        system_origin = bool(data.get("_system_origin"))
+        member_map = {}
+        if not system_origin:
+            member = self._host._unified_member_record(bridge, data)
+            member_map[self._host._unified_member_key(bridge, data)] = member
+        thread = {
             "name": name,
             "created_at": _now_iso(),
             "created_by": data.get("sender", ""),
-            "members": {self._host._unified_member_key(bridge, data): member},
+            "members": member_map,
             "aliases": [],
             "mode": "participant",
         }
+        added, rejected = self._add_member_addresses(thread, members)
+        self._host._unified_threads[name] = thread
         self._host._save_unified_threads()
-        return f"Created unified thread '{name}'. You are the first member. Reply to unified~{name}."
+        if system_origin:
+            message = f"Created unified thread '{name}'."
+        else:
+            message = (
+                f"Created unified thread '{name}'. You are the first member. "
+                f"Reply to unified~{name}."
+            )
+        if added:
+            message += f" Added: {', '.join(added)}."
+        if rejected:
+            message += f" Rejected: {'; '.join(rejected)}."
+        return message
 
     def _cmd_unified_status(self, bridge: str, data: dict) -> str:
         """List all unified threads, the merged identities, and usernames.
@@ -286,6 +400,8 @@ class Commands:
             return "No unified threads yet. Create one with /unified create <name>."
         lines = ["Unified threads:"]
         for name, thread in self._host._unified_threads.items():
+            if thread.get("_llm_direct"):
+                continue
             n = len(thread.get("members", {}))
             lines.append(f"  • {name} — {n} member(s), mode={thread.get('mode', 'participant')}")
         # Identities section: show merged addresses per person + username.
