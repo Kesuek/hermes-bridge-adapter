@@ -68,14 +68,11 @@ class Commands:
         raw_target = f"{bridge}~{chat_id}"
         router = getattr(self._host, "router", None)
         if router is not None:
-            target = Target(
-                scope="bridge", bridge=bridge, recipient=chat_id,
-                session=raw_target)
-            decision = router.decide(target)
-            if decision.kind == "drop":
+            target = router.resolve(raw_target)
+            if target.scope == "drop":
                 raise RuntimeError(
                     f"/unified command reply to {raw_target} not routable: "
-                    f"{decision.drop_reason}")
+                    f"{target.drop_reason} ({target.detail})")
         result = await self._host._write_outbox(bridge, raw_target, text=message)
         if getattr(result, "success", result) is False:
             raise RuntimeError(

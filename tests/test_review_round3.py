@@ -254,6 +254,8 @@ def test_r3_f10_two_targets_one_row_each(a):
 
 def test_r3_f10_plain_reply_and_command_do_not_collide_with_relay(a):
     _relay_adapter(a)
+    if "a2a" not in a._bridges:
+        a._bridges.append("a2a")
     a._relay_progress_note = lambda *x: False
     asyncio.run(a._relay_to_other_members(
         "team", "imsg", "U", "hi", dedupe_key="stable", progress_key="p"))

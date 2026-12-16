@@ -1219,6 +1219,7 @@ def test_paused_thread_does_not_route_to_unified(tmp_path):
 def test_unified_alias_u_shortcut(tmp_path):
     from unittest.mock import AsyncMock
     a = _make_adapter(tmp_path)
+    a._bridges = ["imsg"]
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
     a.handle_message = AsyncMock()
