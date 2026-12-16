@@ -7,18 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Universal target check (`auth`, `router`, `standalone`).** Every message
+  now passes through one funnel: `commands.parse` recognizes adapter commands
+  on every ingress path, `auth` gates bridge-origin envelopes against the
+  exact-qualified allowlist (fail-closed), and `router` owns the destination
+  grammar (`<bridge>~<target>`, `unified~<name>`, `llm`) plus manifest
+  `target_format` validation. Out-of-process cron delivery moved into the
+  `standalone` module and uses the same command/router path. Message data is
+  carried in an immutable `Envelope` (wrapper JSON stays opaque in
+  `Envelope.raw`).
+- **Parallel unified fan-out.** A unified thread expands into one `Copy` per
+  member except the sender (identity comparison), each with its own copy key
+  and routed independently; a failing or invalid copy does not block the
+  others. The LLM is an optional member, not an implicit one.
+- **`/unified create <name> [members...]`** accepts explicit member
+  addresses, and **`/unified invite <addr>`** validates the target through the
+  router before adding it.
+
 ### Changed
 
 - **Adapter package modularized (one module per concern, typed contracts).**
-  The former mixin files are split into 22 modules layered from kernel
+  The former mixin files are split into layered modules from kernel
   (`contracts`, `log`, `storage`, `config`) through domain modules (`ledger`,
-  `registry`, `poll`, `rules`, `delivery`, `send`, `media`, `unified`,
-  `identity`, `relay`, `commands`, `protokoll`, `buffers`, `journal`,
-  `funnel`) up to `pipeline`, the `facade` composition root and the `plugin`
-  entry point. `BridgeAdapter` keeps its full compatibility surface via thin
-  delegations, and `processing.py` remains as a re-export shim. A boundary
-  test enforces the import layers, single-writer state ownership and facade
+  `registry`, `poll`, `rules`, `auth`, `router`, `delivery`, `send`,
+  `media`, `unified`, `identity`, `commands`, `protokoll`, `buffers`,
+  `journal`, `funnel`) up to `pipeline`, `standalone`, the `facade`
+  composition root and the `plugin` entry point. `BridgeAdapter` keeps its
+  full compatibility surface via thin delegations, and `processing.py`
+  remains as a re-export shim. A boundary test enforces the import layers,
+  single-writer state ownership, the opaque-raw-JSON rule and facade
   completeness.
+- **`send` delivers to user addresses only.** It receives resolved targets,
+  no longer parses addresses, validates target formats or multicasts a
+  unified thread; the former relay module's copy-key durability helpers live
+  in `unified`.
+- **Buffering is LLM-only.** Bridge direct messages to the agent now pass
+  through the adaptive buffer as well; messages to users are written to the
+  outbox directly.
+- **Unauthorized bridge-origin messages are dropped at the adapter gate**
+  with an `unauthorized` receipt instead of flowing on to the gateway.
 - **Unified logging through the module hub.** Every log call goes through
   `log.get_logger("<module-id>")` and the `bridgeadapter://<module>` target
   format; the stdlib bridge keeps existing log capture working.

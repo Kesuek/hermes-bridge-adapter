@@ -10,7 +10,10 @@ Instead of each messaging platform connecting directly to the Gateway, the Bridg
 
 The adapter is a package of small modules with typed contracts: one module per
 concern, explicit docking points, and a single composition root
-(`adapter/facade.py`). The import direction is enforced by an AST test. See
+(`adapter/facade.py`). Every message runs through one universal target check
+(`commands.parse` then the `auth`/`router` modules), and a fan-out from a
+unified thread expands into parallel per-copy deliveries. The import
+direction and the opaque-raw-JSON rule are enforced by an AST test. See
 [`adapter/README.md`](adapter/README.md) for the module map, the import rule
 and how to add a new gate or service.
 
