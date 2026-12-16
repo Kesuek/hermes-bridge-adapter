@@ -50,6 +50,8 @@ LAYERS = {
     "rules": 1,
     "auth": 1,
     "router": 1,
+    "operator": 1,
+    "quarantine": 1,
     "registry": 1,
     "poll": 1,
     "send": 1,

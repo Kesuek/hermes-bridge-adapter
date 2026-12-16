@@ -17,6 +17,11 @@ Docking points
   can be attached live (``LogModule.add_sink`` / ``remove_sink``).
 * ``LogModule.bind(module) -> ModuleLogger``: a module-scoped logger with
   ``debug/info/warn/error`` (``warn``/``warning`` are the same level).
+* Per-row trace binding: ``bind_trace(trace_id)`` / ``clear_trace()`` capture
+  every record emitted while a trace is bound into a bounded in-memory ring
+  (``TRACE_RING_CAP`` lines per trace); ``trace_excerpt(trace_id, limit=40)``
+  returns the last ``limit`` lines. Without a bound trace nothing is captured
+  and behavior is unchanged.
 * Sinks fail soft: an exception in one sink is swallowed so logging can never
   break the calling workflow; remaining sinks still receive the record.
 
@@ -27,11 +32,13 @@ to a default file path — wiring sinks is the composition root's job.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging as _stdlib_logging
 import os
 import re
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +55,60 @@ _STDLIB_LEVEL = {
 }
 _LEVEL_ALIASES = {"warning": "warn"}
 _MODULE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+# Per-row trace binding: while a trace id is bound every log record emitted
+# through any hub is also captured into that trace's bounded in-memory ring.
+# Bounded on both axes (lines per trace, traces kept) so a long-lived
+# process can never grow the capture without limit.
+TRACE_RING_CAP = 200
+TRACE_MAX = 256
+
+_trace_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bridgeadapter_trace", default=None)
+_trace_rings: dict[str, deque[str]] = {}
+_trace_lock = threading.Lock()
+
+
+def bind_trace(trace_id: str | None) -> None:
+    """Bind the current context to ``trace_id`` (None clears the binding)."""
+    _trace_var.set(str(trace_id) if trace_id else None)
+
+
+def clear_trace() -> None:
+    """Clear the current context's trace binding (row end)."""
+    _trace_var.set(None)
+
+
+def current_trace() -> str | None:
+    """The trace id bound in the current context, or None."""
+    return _trace_var.get()
+
+
+def trace_excerpt(trace_id: str, limit: int = 40) -> list[str]:
+    """Return the last ``limit`` captured lines of ``trace_id`` (oldest first)."""
+    if not trace_id:
+        return []
+    with _trace_lock:
+        ring = _trace_rings.get(trace_id)
+        lines = list(ring) if ring is not None else []
+    if limit is not None and limit >= 0:
+        return lines[-limit:] if limit else []
+    return lines
+
+
+def _capture_trace_line(line: str) -> None:
+    """Append one log line to the ring of the trace bound in this context."""
+    trace_id = _trace_var.get()
+    if not trace_id:
+        return
+    with _trace_lock:
+        ring = _trace_rings.get(trace_id)
+        if ring is None:
+            if len(_trace_rings) >= TRACE_MAX:
+                _trace_rings.pop(next(iter(_trace_rings)))
+            ring = deque(maxlen=TRACE_RING_CAP)
+            _trace_rings[trace_id] = ring
+        ring.append(line)
 
 # Bound-module default: mirror the pre-module channel so the gateway's log
 # configuration and caplog assertions keep seeing records during migration.
@@ -175,6 +236,7 @@ class LogModule:
             ts=_utc_now_iso(),
             fields=dict(fields),
         )
+        _capture_trace_line(f"{record.ts} {record.label}")
         with self._lock:
             snapshot = tuple(self._sinks)
         for sink in snapshot:

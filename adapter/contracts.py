@@ -176,10 +176,11 @@ class Envelope:
 class Target:
     """Resolved destination address (grammar owned by the router module)."""
 
-    scope: Literal["bridge", "unified", "llm", "drop"]
+    scope: Literal["bridge", "unified", "llm", "system", "drop"]
     bridge: str | None = None
     recipient: str | None = None
     thread: str | None = None
+    module: str | None = None
     session: str | None = None
     drop_reason: str | None = None
     detail: str | None = None
@@ -206,7 +207,7 @@ class Command:
 class RouteDecision:
     """Routing outcome for one message or fan-out copy."""
 
-    kind: Literal["user", "llm", "unified", "drop"]
+    kind: Literal["user", "llm", "unified", "system", "drop"]
     unified_thread: str | None = None
     chat_type: str = "direct"
     bridge: str | None = None

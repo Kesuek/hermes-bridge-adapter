@@ -20,6 +20,9 @@ from .log import get_logger
 
 _log = get_logger("router")
 
+# System-scope modules (v1: read-only quarantine queries).
+SYSTEM_MODULES = frozenset({"quarantine"})
+
 
 class Router:
     """Address grammar and per-copy destination decision."""
@@ -64,6 +67,24 @@ class Router:
         raw = (target_raw or "").strip()
         if raw == "" or raw == "llm":
             return Target(scope="llm")
+        if raw.startswith("system~"):
+            name = raw.split("~", 1)[1].strip()
+            if not name:
+                return Target(
+                    scope="drop", drop_reason="invalid_target",
+                    detail=f"Target '{raw}' is not routable: empty system module.",
+                )
+            if name not in SYSTEM_MODULES:
+                _log.info("invalid target %r: unknown system module %r", raw, name)
+                return Target(
+                    scope="drop", drop_reason="invalid_target",
+                    detail=(
+                        f"Target '{raw}' is not routable: unknown system "
+                        f"module '{name}'. Available: "
+                        f"{', '.join(sorted(SYSTEM_MODULES))}."
+                    ),
+                )
+            return Target(scope="system", module=name, session=raw)
         if raw.startswith("unified~"):
             name = raw.split("~", 1)[1].strip()
             if not name:
@@ -145,6 +166,9 @@ class Router:
         if target.scope == "llm":
             return RouteDecision(
                 kind="llm", target="llm", chat_type=chat_type)
+        if target.scope == "system":
+            return RouteDecision(
+                kind="system", target=target.module, chat_type=chat_type)
         if target.scope == "unified":
             return RouteDecision(
                 kind="unified", unified_thread=target.thread,
