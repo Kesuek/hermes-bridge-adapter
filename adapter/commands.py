@@ -604,6 +604,14 @@ class Commands:
                 f"Unknown bridge '{target_bridge}'. "
                 f"Registered: {', '.join(self._host._bridges) or '(none)'}"
             )
+        router = getattr(self._host, "router", None)
+        if router is not None:
+            resolved = router.resolve(target)
+            if resolved.scope == "drop":
+                return (
+                    f"Target '{target}' is not valid: "
+                    f"{resolved.detail or resolved.drop_reason}"
+                )
         source = f"{bridge}:{data.get('sender', '')}"
         code = f"{secrets.randbelow(1_000_000):06d}"
         claim_id = str(uuid.uuid4())[:8]

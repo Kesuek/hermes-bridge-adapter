@@ -77,3 +77,22 @@ def test_command_reply_validates_target_through_router(tmp_path):
         "reply"))
     files = list(outbox.glob("*.json"))
     assert len(files) == 1
+
+
+def test_identity_claim_rejects_target_with_bad_format(tmp_path):
+    """A target that violates the manifest target_format gets an error reply,
+    no pending claim and no outbox write."""
+    a = _make_adapter(tmp_path)
+    outbox = a._bridge_dir / "outbox" / "imsg"
+
+    text = asyncio.run(a._cmd_unified_identity_claim(
+        "imsg", {"sender": "alice"}, "imsg~not-an-email"))
+    assert "not valid" in text
+    assert not a._pending_claims
+    assert not outbox.exists() or list(outbox.glob("*.json")) == []
+
+    text = asyncio.run(a._cmd_unified_identity_claim(
+        "imsg", {"sender": "alice"}, "imsg~bob@example.com"))
+    assert "Claim sent" in text
+    assert len(a._pending_claims) == 1
+    assert len(list(outbox.glob("*.json"))) == 1
