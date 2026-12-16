@@ -267,5 +267,5 @@ def test_standalone_command_result_unknown_subcommand(tmp_path):
     bridge_dir.mkdir()
     res = asyncio.run(Standalone(bridge_dir).deliver(
         "cron", "/unified nosuch"))
-    assert res.get("success") is True
-    assert "Unknown" in res.get("result", "")
+    assert "error" in res
+    assert "not supported out-of-process" in res["error"]

@@ -96,3 +96,20 @@ def test_identity_claim_rejects_target_with_bad_format(tmp_path):
     assert "Claim sent" in text
     assert len(a._pending_claims) == 1
     assert len(list(outbox.glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("message", [
+    "/unified mode team silent",
+    "/unified protokoll open team",
+    "/unified join team",
+    "/unified help",
+])
+def test_standalone_rejects_non_create_commands(tmp_path, message):
+    """Cron/system out-of-process may only /unified create and plain sends."""
+    from adapter.standalone import Standalone
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    res = asyncio.run(Standalone(bridge_dir).deliver("cron", message))
+    assert "error" in res and "success" not in res
+    assert "not supported out-of-process" in res["error"]

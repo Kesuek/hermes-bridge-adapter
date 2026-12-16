@@ -285,6 +285,18 @@ class Standalone:
 
         command = parse(text)
         if command is not None:
+            if command.name != "create":
+                # Out-of-process (cron/system) may only create a unified
+                # thread; every other command touches adapter-owned session
+                # state and belongs to the running adapter.
+                return {
+                    "error": (
+                        "bridge standalone send: command "
+                        f"'/unified {command.name}' is not supported "
+                        "out-of-process (only /unified create and plain "
+                        "messages are allowed)"
+                    ),
+                }
             data = {
                 "sender": "cron",
                 "sender_name": "cron",
@@ -297,8 +309,6 @@ class Standalone:
                 self._host.commands, f"_run_{command.name}", None)
             if handler is None:
                 result = f"Unknown /unified command '{command.name}'. Try /unified help."
-            elif command.name == "help":
-                result = self._host.commands._unified_help_text()
             else:
                 result = await handler(bridge, data, list(command.args))
             return {
