@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (commands, unified relay, protocol collection, buffering) but never drops
   the normal message path: an unauthorized sender reaches the core gateway,
   whose gate decides (pairing / decline), matching the 2.0.1 review contract.
+  A `/unified` command refused for an unauthorized sender is never executed
+  or answered (dedupe key stays unconfirmed) and continues as a normal
+  message through router → buffer (declines) → gateway.
 - **Unified logging through the module hub.** Every log call goes through
   `log.get_logger("<module-id>")` and the `bridgeadapter://<module>` target
   format; the stdlib bridge keeps existing log capture working.

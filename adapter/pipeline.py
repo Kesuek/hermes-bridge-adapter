@@ -420,8 +420,11 @@ class Pipeline:
         """Intercept ``/unified`` (and ``/u``) commands.
 
         Returns the ``_UNIFIED_CMD_HANDLED`` sentinel when the message
-        was a command (handled here — the caller returns ``None`` with
-        no receipt), ``None`` to continue the normal pipeline.
+        was an authorized command (handled here — the caller returns
+        ``None`` with no receipt), ``None`` to continue the normal
+        pipeline (non-commands, and commands refused for an unauthorized
+        sender: refused commands are never executed or answered, but the
+        text falls through to the gateway like any unauthorized message).
         """
         # /unified commands : treat as adapter command, not a normal
         # message. Parsed and dispatched here so they never reach the agent.
@@ -446,21 +449,28 @@ class Pipeline:
             # entries only authorize their own bridge.
             sender_id = data.get("sender", "")
             txn = getattr(self._host, "_active_txn", None)
-            if txn is not None:
-                txn.command_row = True
             allowed = self._host.auth.is_allowed(bridge, sender_id)
             if not allowed:
+                # A refused command "lights up red" at the gate (nothing is
+                # executed, no reply, no side effects) — but the adapter
+                # does not swallow the row: the text continues as a normal
+                # message through router → buffer (which declines for
+                # unauthorized senders) → gateway, whose core gate decides
+                # pairing/decline. The row keeps its usual message
+                # settlement, never the command-row shortcut.
                 _log.warning(
                     "Rejecting /unified command from unauthorized sender %s "
                     "(bridge=%s)", sender_id, bridge,
                 )
                 # F02 key poisoning: a refused command must NOT confirm its
                 # dedupe key durably (a later allowed message with the same
-                # key would be dropped as seen) — drop the pending record
-                # and let the command settle unlink the row
+                # key would be dropped as seen) — drop the pending record;
+                # the row then falls through as a normal message.
                 if txn is not None:
                     txn.abandon_pending()
-                return _UNIFIED_CMD_HANDLED
+                return None
+            if txn is not None:
+                txn.command_row = True
             # F02: durable execution status. The command's occurrence
             # identity (dedupe_key or row hash) is marked EXECUTED right
             # after the handler ran and BEFORE the durable confirmation:

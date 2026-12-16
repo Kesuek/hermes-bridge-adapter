@@ -1726,6 +1726,9 @@ def test_unified_command_requires_authorized_sender(tmp_path):
     assert not files, "unauthorized user must not trigger outbound claim send"
     # And no pending claim was recorded.
     assert not a._pending_claims, "unauthorized user must not create a pending claim"
+    # The refused command is not swallowed: the row falls through to the
+    # gateway like any unauthorized message (core gate decides).
+    assert a.handle_message.await_count == 1
 
 
 def test_unified_command_allowed_for_authorized_sender(tmp_path):
