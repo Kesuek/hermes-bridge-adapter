@@ -7,18 +7,52 @@ are the module API, private names stay for the compatibility facade.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 import uuid
 from pathlib import Path
 from .config import _now_iso
+from .contracts import Command
 from .log import get_logger
 
 _log = get_logger("commands")
 
+_COMMAND_RE = re.compile(r"^/(unified|u)(?:\s+(.*))?$")
+_SUB_ALIASES = {
+    "c": "create", "j": "join", "l": "leave", "x": "exit",
+    "m": "mode", "s": "switch", "st": "status", "me": "members",
+    "d": "send", "h": "help", "?": "help",
+}
+
+
+def parse(text: str) -> Command | None:
+    """Pure command recognizer.
+
+    Token-bounded grammar ``^/(unified|u)(\\s|$)``: ``/unifiedfoo`` is an
+    ordinary message, not a command. The ``/u`` alias normalizes its
+    subcommand aliases (``/u c`` -> ``create``, ``/u ?`` -> ``help``).
+    """
+    stripped = (text or "").strip()
+    match = _COMMAND_RE.match(stripped)
+    if not match:
+        return None
+    head, rest = match.group(1), match.group(2) or ""
+    parts = rest.split()
+    if not parts:
+        return Command(name="help", args=())
+    sub = parts[0]
+    if head == "u":
+        sub = _SUB_ALIASES.get(sub, sub)
+    if sub in ("?", "h"):
+        sub = "help"
+    return Command(name=sub, args=tuple(parts[1:]))
+
 
 class Commands:
     """Commands — see module docstring."""
+
+    parse = staticmethod(parse)
 
     def __init__(self, host):
         self._host = host

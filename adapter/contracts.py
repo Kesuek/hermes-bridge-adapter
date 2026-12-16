@@ -6,8 +6,9 @@ through the dataclasses and protocols defined here.
 
 Docking points
 --------------
-* Value types: ``InboundRow``, ``GateDecision``, ``DeliveryReceipt``,
-  ``OutboundMessage``, ``RouteDecision``, ``RowContext``.
+* Value types: ``Envelope``, ``Target``, ``Copy``, ``Command``,
+  ``InboundRow``, ``GateDecision``, ``DeliveryReceipt``, ``OutboundMessage``,
+  ``RouteDecision``, ``RowContext``.
 * Ports: ``AtomicStore``, ``Clock``, ``LedgerPort``, ``JournalPort``,
   ``OutboxPort``, ``GatewaySink``, ``FunnelHost``.
 * Error: ``CorruptStateError`` (fail-closed state read/write failures).
@@ -119,12 +120,99 @@ class OutboundMessage:
 
 
 @dataclass(frozen=True)
-class RouteDecision:
-    """Routing outcome for an inbound row."""
+class Envelope:
+    """Immutable message envelope produced once by the parsing edge.
 
-    kind: Literal["direct", "unified", "command", "drop"]
+    ``raw`` keeps the opaque wrapper JSON for the few modules that need to
+    hand it on verbatim (the gateway event and delivery evidence). Every
+    other module reads only the typed fields.
+    """
+
+    id: str = ""
+    origin: Literal["bridge", "llm", "cron", "unified"] = "bridge"
+    bridge: str = ""
+    chat_id: str = ""
+    chat_type: str = "direct"
+    sender: str = ""
+    sender_name: str = ""
+    text: str = ""
+    attachments: tuple = ()
+    reply_to: str | None = None
+    thread_id: str | None = None
+    metadata: dict = field(default_factory=dict)
+    received_at: str = ""
+    raw: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_wrapper(
+        cls,
+        bridge: str,
+        data: dict,
+        *,
+        origin: Literal["bridge", "llm", "cron", "unified"] = "bridge",
+    ) -> "Envelope":
+        """Build an envelope from one parsed wrapper JSON document."""
+        chat = data.get("chat", {}) or {}
+        sender = data.get("sender", "") or ""
+        return cls(
+            id=str(data.get("id") or data.get("message_id") or ""),
+            origin=origin,
+            bridge=bridge,
+            chat_id=str(chat.get("id", "") or sender),
+            chat_type=str(chat.get("type", "direct") or "direct"),
+            sender=sender,
+            sender_name=str(data.get("sender_name") or sender),
+            text=str(data.get("text", "") or ""),
+            attachments=tuple(data.get("attachments") or ()),
+            reply_to=data.get("reply_to"),
+            thread_id=data.get("thread_id") or data.get("thread_root"),
+            metadata=dict(data.get("metadata") or {}),
+            received_at=str(data.get("timestamp") or ""),
+            raw=data,
+        )
+
+
+@dataclass(frozen=True)
+class Target:
+    """Resolved destination address (grammar owned by the router module)."""
+
+    scope: Literal["bridge", "unified", "llm", "drop"]
+    bridge: str | None = None
+    recipient: str | None = None
+    thread: str | None = None
+    session: str | None = None
+    drop_reason: str | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class Copy:
+    """One fan-out copy: its own key, resolved target and envelope."""
+
+    copy_key: str
+    target: Target
+    envelope: Envelope
+
+
+@dataclass(frozen=True)
+class Command:
+    """Parsed adapter control command (pure parse result)."""
+
+    name: str
+    args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """Routing outcome for one message or fan-out copy."""
+
+    kind: Literal["user", "llm", "unified", "drop"]
     unified_thread: str | None = None
     chat_type: str = "direct"
+    bridge: str | None = None
+    target: str | None = None
+    drop_reason: str | None = None
+    detail: str | None = None
 
 
 @dataclass
@@ -213,11 +301,14 @@ class CorruptStateError(RuntimeError):
 
 __all__ = [
     "AtomicStore",
+    "Copy",
+    "Command",
     "DEFAULT_WINDOW",
     "Clock",
     "CorruptStateError",
     "DeliveryReceipt",
     "DropReason",
+    "Envelope",
     "FunnelHost",
     "GateDecision",
     "GatewaySink",
@@ -228,4 +319,5 @@ __all__ = [
     "OutboxPort",
     "RouteDecision",
     "RowContext",
+    "Target",
 ]

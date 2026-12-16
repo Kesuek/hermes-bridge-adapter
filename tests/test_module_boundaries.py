@@ -48,6 +48,8 @@ LAYERS = {
     "funnel": 1,
     "ledger": 1,
     "rules": 1,
+    "auth": 1,
+    "router": 1,
     "registry": 1,
     "poll": 1,
     "send": 1,
@@ -360,6 +362,7 @@ def test_contracts_is_stdlib_only_and_declares_ports():
     assert not roots - set(sys.stdlib_module_names), roots
     assert not _package_imports(tree)
     for name in (
+        "Envelope", "Target", "Copy", "Command",
         "InboundRow", "GateDecision", "DeliveryReceipt", "OutboundMessage",
         "RouteDecision", "AtomicStore", "Clock", "LedgerPort", "JournalPort",
         "OutboxPort", "GatewaySink", "FunnelHost", "CorruptStateError",
