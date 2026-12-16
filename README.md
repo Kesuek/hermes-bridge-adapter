@@ -17,6 +17,16 @@ direction and the opaque-raw-JSON rule are enforced by an AST test. See
 [`adapter/README.md`](adapter/README.md) for the module map, the import rule
 and how to add a new gate or service.
 
+## Interactive flow diagram
+
+[`docs/flow.html`](docs/flow.html) is a self-contained interactive walk-through
+of the module flow (26 modules): eight scenarios animate one message step by
+step through the modules — including the unknown-sender gates, a refused
+command, router drop → quarantine and the operator `system~quarantine` query.
+Every module box is clickable for its summary, and each step prints its
+`bridgeadapter://<module>` log line. Open the file in a browser; it needs no
+network access or build step.
+
 ## How It Works
 
 ```
