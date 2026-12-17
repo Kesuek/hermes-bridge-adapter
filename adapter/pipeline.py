@@ -12,7 +12,10 @@ import json
 import time
 import uuid
 from pathlib import Path
-from gateway.platforms.base import MessageEvent, MessageType
+try:
+    from gateway.platforms.event import MessageEvent, MessageType
+except ImportError:  # older Hermes cores without the leaf event module
+    from gateway.platforms.base import MessageEvent, MessageType
 from .config import A2A_AGENT_SERVICE, _now_iso, _qualified_user_id, _raw_mid
 from .contracts import Envelope
 from .state import _adaptive_restore, _adaptive_snapshot, _messages_restore, _messages_snapshot

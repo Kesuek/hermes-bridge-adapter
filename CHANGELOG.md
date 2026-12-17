@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Event-type imports use the leaf module.** `pipeline.py` and `buffers.py`
+  import `MessageEvent` / `MessageType` from `gateway.platforms.event` (with
+  an `ImportError` fallback to `gateway.platforms.base` for older cores).
 - **Documentation:** corrected the deduplication/delivery-semantics wording.
   Root README now describes the persistent two-phase inbound ledger
   (`dedup_map.json`), reconnect/restart suppression and the remaining
