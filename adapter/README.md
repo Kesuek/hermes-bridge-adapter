@@ -29,13 +29,13 @@ domain modules never import the facade or each other across layers.
 | `media.py` | 1 | Media tree directories, path resolution/copy, cleanup | `Media` | `media/` tree |
 | `unified.py` | 1 | Member management, fan-out (`expand`), copy-key durability | `UnifiedStore` (`expand`, `threads`), `expand_thread`, `UnifiedService`, `Relay` | `_unified_threads`, `_active_threads`, `_paused_threads` |
 | `identity.py` | 1 | Canonical identity map, handle resolution, claims, usernames | `Identity` | `_identity_map`, `_pending_claims`, `_usernames` |
-| `commands.py` | 1 | Token-bounded `/unified` parser and command handlers (pure text replies) | `parse(text) -> Command`, `Commands` | – |
+| `commands.py` | 2 | Token-bounded `/unified` parser and command handlers (pure text replies); owns the out-of-process system execution context (fail-closed unified-state load) | `parse(text) -> Command`, `Commands`, `run_system_message(bridge_dir_or_host, extra, chat_id, message, ...) -> dict` | – (offline context has its own local state view) |
 | `protokoll.py` | 1 | Conversation protocol collector and open/close lifecycle | `Protokoll` | `protokoll` slice, artifact files |
 | `buffers.py` | 1 | Adaptive buffer machine and flush orchestration (LLM path only) | `BufferMachine`, `BufferService` | `_adaptive` slice, claims, pending undo |
-| `pipeline.py` | 2 | Inbound workflow gates plus funnel wrapper | `Pipeline` (`run_inbound(ctx)`), `RowContext` gates | `_active_txn` |
-| `standalone.py` | 2 | Out-of-process cron ingress (`Envelope(origin="cron")` -> commands/router) | `Standalone.deliver(chat_id, message, ...)` | local state view |
-| `facade.py` | 3 | `BridgeAdapter`: composition root, lifecycle, compatibility delegations | `BridgeAdapter` | task handles, service references |
-| `plugin.py` | 4 | Hermes plugin entry point | `register(ctx)`, `env_enablement_fn`, `check_requirements`, `validate_config`, `_standalone_send` | – |
+| `pipeline.py` | 3 | Inbound workflow gates plus funnel wrapper | `Pipeline` (`run_inbound(ctx)`), `RowContext` gates | `_active_txn` |
+| `standalone.py` | 3 | Thin out-of-process cron ingress — forwards the message into `commands.run_system_message` (no state, no execution) | `Standalone.deliver(chat_id, message, ...)` | – |
+| `facade.py` | 4 | `BridgeAdapter`: composition root, lifecycle, compatibility delegations | `BridgeAdapter` | task handles, service references |
+| `plugin.py` | 5 | Hermes plugin entry point | `register(ctx)`, `env_enablement_fn`, `check_requirements`, `validate_config`, `_standalone_send` | – |
 
 Helpers: `state.py` holds thread-state schema validation and migration
 helpers used by the store and journal modules. The compatibility shim
@@ -118,7 +118,8 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 2. **Self namespace** — a module never reaches another module's symbols
    through its own `self`; collaborators come in through the constructor host.
 3. **Single writer** — each shared state attribute is assigned in exactly one
-   owner module (`standalone` keeps its own out-of-process local view).
+   owner module (`commands` keeps the offline execution context's own local
+   state view, as the former `standalone` host did).
 4. **Opaque raw JSON** — `Envelope.raw` is referenced only by `poll`,
    `pipeline` and `delivery`.
 5. **Facade completeness** — the private compatibility surface stays available
@@ -156,15 +157,17 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
-- **Standalone (cron) command scope.** Out-of-process ingress accepts only
+- **Standalone (cron) command scope.** Out-of-process ingress forwards the
+  message to the commands module and accepts only
   `/unified create <name> [invite <addr> ...]` and plain sends; every other
   `/unified` command returns an error dict. A thread created without members
   (or whose invitees have not joined yet) rejects sends with `has no members`
   — cron messages go nowhere until someone runs `/unified join <name>`.
-- **No cross-process lock for out-of-process state writes.** `Standalone`
-  loads and writes `unified_threads.json` itself; do not run a cron
-  `/unified create` concurrently with adapter-side unified edits. Atomic
-  writes prevent torn files, not lost updates.
+- **No cross-process lock for out-of-process state writes.** The commands
+  module's offline execution context loads and writes `unified_threads.json`
+  itself (fail-closed on corrupt state: error, no write, original bytes kept);
+  do not run a cron `/unified create` concurrently with adapter-side unified
+  edits. Atomic writes prevent torn files, not lost updates.
 - **Idempotency is opt-in for standalone.** Pass
   `Standalone.deliver(..., idempotency_key="...")` so a retry maps to the same
   outbox files and fan-out copy keys.

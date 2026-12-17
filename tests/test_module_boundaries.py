@@ -60,18 +60,19 @@ LAYERS = {
     "media": 1,
     "unified": 1,
     "identity": 1,
-    "commands": 1,
     "protokoll": 1,
     "buffers": 1,
-    # layer 2 — inbound workflow
-    "pipeline": 2,
-    "standalone": 2,
-    # layer 3 — composition
-    "facade": 3,
-    # layer 4 — entry points and package facade
-    "plugin": 4,
-    "__init__": 4,
-    "processing": 4,
+    # layer 2 — command execution (owns the out-of-process command host)
+    "commands": 2,
+    # layer 3 — inbound workflow
+    "pipeline": 3,
+    "standalone": 3,
+    # layer 4 — composition
+    "facade": 4,
+    # layer 5 — entry points and package facade
+    "plugin": 5,
+    "__init__": 5,
+    "processing": 5,
 }
 
 # Compatibility shim / package facade modules: may import any adapter module.
@@ -312,8 +313,8 @@ def _single_writer_violations() -> set[str]:
     for name, tree in _trees().items():
         if name not in LAYERS:
             continue
-        if name == "standalone":
-            # out-of-process entry point: its context mirrors local state
+        if name in {"standalone", "commands"}:
+            # out-of-process ingress/execution context mirrors local state
             # files and is not the adapter's shared in-process state
             continue
         for attr in _assigned_attrs(tree):
