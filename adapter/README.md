@@ -190,6 +190,17 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
+- **Inbound dedup ledger and reconnect.** `dedup_map.json` persists confirmed
+  ids (`<bridge>~<local_id>`), mirror dedupe keys (`dk~<key>`) and durable
+  command markers (`cx~<marker>`, pinned against TTL/cap). Writes are
+  two-phase: pending `pi~`/`pk~` records are written before dispatch and do
+  not suppress retries; confirmation happens only after the pipeline succeeds.
+  The ledger is loaded on connect, so confirmed ids stay suppressed across
+  adapter rebuilds/reconnects and process restarts (TTL 7 days, cap 5000).
+  Messages without a wrapper id or `metadata.dedupe_key` stay at-least-once,
+  as does a crash between gateway handoff and confirmation. A corrupt ledger
+  fails closed. (Hermes' in-memory `MessageDeduplicator` is shorter-lived and
+  platform-specific; the bridge adapter keeps its persistent ledger.)
 - **`holds_unadmitted_input()` is an in-flight handoff guard only.** It returns
   True only while `await handle_message(event)` (direct message or silent
   digest dispatch) is in progress, bounded to 30 seconds so a hung handler

@@ -129,7 +129,7 @@ Every mirror copy carries **`metadata.dedupe_key`** — the stable identity of t
 
 - **Fresh inbound** (no key) — the first dispatch of a unified-thread message mints `dedupe_key = "bdk1-" + sha256(gateway_msg_id)[:16]` and stamps it into **every mirror copy** (same key for the whole fan-out).
 - **Keyed inbound** — a message that already carries `metadata.dedupe_key` (a later hop of a mirrored message) **propagates that key** into its own mirrors, so all onward hops stay the same logical message.
-- **Ledger gate** — `_process_incoming` checks the inbound key against the persisted seen-ledger (`dk~` namespace inside `dedup_map.json`, same TTL/cap mechanics as idempotency, loaded on `connect`) **before** any turn, relay, or `/unified` command parsing. Seen → drop: no turn, no new mirror. First sighting → recorded immediately (crash-safe against relay-then-crash), so keyed traffic is effectively once-only.
+- **Ledger gate** — `_process_incoming` checks the inbound key against the persisted seen-ledger (`dk~` namespace inside `dedup_map.json`, same TTL/cap mechanics as idempotency, loaded on `connect`) **before** any turn, relay, or `/unified` command parsing. Seen → drop: no turn, no new mirror. First sighting records a **pending** `pk~` entry before the turn and promotes it to confirmed `dk~` after the pipeline succeeds: a crash/retry before confirmation stays at-least-once (pending never suppresses), while confirmed keyed traffic is suppressed across polls, reconnects and restarts.
 - **Wrapper contract** — the key survives hops only if wrappers round-trip the outbox JSON's `metadata` field into the next hop's payload/inbox JSON (the a2a wrapper already forwards `metadata` on the outbound leg; `request_to_inbox` must map `req.metadata` into the inbox JSON for the inbound leg).
 
 ### Deliver receipts
@@ -306,7 +306,7 @@ The **paused threads** live in `<bridge_dir>/paused_threads.json` (`{person → 
 
 The **pending identity claims** live in `<bridge_dir>/pending_claims.json` (`{claim_id → {code, source, target, expires}}`), loaded on `connect` and rewritten on every `claim`/`confirm`. The **usernames** live in `<bridge_dir>/usernames.json` (`{person → display_name}`), loaded on `connect` and rewritten on every `/unified set username`. The **identity map** is now also written programmatically (`_save_identity_map`, atomic write) when a claim is confirmed — previously it was hand-edit only.
 
-The **inbound dedup ledger** lives in `<bridge_dir>/dedup_map.json`: idempotency keys are `bridge~local_id`, the mirror-dedupe keys are prefixed `dk~` (`dk~bdk1-…`). Both namespaces share the TTL-prune/cap persistence path and are loaded on `connect`. The **deliver receipts** are append-only JSONL per bridge at `<bridge_dir>/delivery_receipts/<bridge>.jsonl`, capped to the last 500 lines.
+The **inbound dedup ledger** lives in `<bridge_dir>/dedup_map.json`: confirmed idempotency keys are `bridge~local_id`, pending ids are `pi~bridge~local_id`, mirror-dedupe keys are `dk~<key>` (`dk~bdk1-…`) with pending `pk~<key>`, and `/unified` command markers are `cx~<marker>` (pinned against TTL/cap). All namespaces share the TTL-prune/cap persistence path and are loaded on `connect`; pending records never suppress retries. The **deliver receipts** are append-only JSONL per bridge at `<bridge_dir>/delivery_receipts/<bridge>.jsonl`, capped to the last 500 lines.
 
 ## Notes / limits
 
