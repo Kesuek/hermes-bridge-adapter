@@ -48,7 +48,9 @@ class Auth:
         try:
             return bool(self._host._is_user_allowed(bridge, qualified))
         except Exception as exc:  # fail-closed on any allowlist failure
-            _log.warning(
+            _log.warn(
+                "authorization check failed on %s: %s", bridge, exc)
+            _log.debug(
                 "authorization check failed for %s on %s: %s",
                 qualified, bridge, exc)
             return False

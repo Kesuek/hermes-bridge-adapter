@@ -70,12 +70,15 @@ class Router:
         if raw.startswith("system~"):
             name = raw.split("~", 1)[1].strip()
             if not name:
+                _log.warn("invalid target: empty system module")
+                _log.debug("invalid target %r: empty system module", raw)
                 return Target(
                     scope="drop", drop_reason="invalid_target",
                     detail=f"Target '{raw}' is not routable: empty system module.",
                 )
             if name not in SYSTEM_MODULES:
-                _log.info("invalid target %r: unknown system module %r", raw, name)
+                _log.warn("invalid target: unknown system module")
+                _log.debug("invalid target %r: unknown system module %r", raw, name)
                 return Target(
                     scope="drop", drop_reason="invalid_target",
                     detail=(
@@ -88,6 +91,8 @@ class Router:
         if raw.startswith("unified~"):
             name = raw.split("~", 1)[1].strip()
             if not name:
+                _log.warn("invalid target: empty unified thread name")
+                _log.debug("invalid target %r: empty unified thread name", raw)
                 return Target(
                     scope="drop", drop_reason="invalid_target",
                     detail=f"Target '{raw}' is not routable: empty unified thread name.",
@@ -96,18 +101,22 @@ class Router:
         if "~" in raw:
             bridge, _, target = raw.partition("~")
             if not bridge or not target:
+                _log.warn("invalid target: malformed address")
+                _log.debug("invalid target %r: malformed address", raw)
                 return Target(
                     scope="drop", drop_reason="invalid_target",
                     detail=f"Target '{raw}' is not routable: malformed address.",
                 )
             if not self._known_bridge(bridge):
                 detail = self._unknown_bridge_detail(raw)
-                _log.info("invalid target %r: unknown bridge %r", raw, bridge)
+                _log.warn("invalid target: unknown bridge prefix")
+                _log.debug("invalid target %r: unknown bridge %r", raw, bridge)
                 return Target(
                     scope="drop", drop_reason="invalid_target", detail=detail)
             if not self._validate_target(bridge, target):
                 detail = self._format_detail(raw, bridge, target)
-                _log.info(
+                _log.warn("invalid target: format mismatch on bridge %r", bridge)
+                _log.debug(
                     "invalid target %r: format mismatch on bridge %r",
                     raw, bridge)
                 return Target(
@@ -115,7 +124,8 @@ class Router:
             return Target(
                 scope="bridge", bridge=bridge, recipient=target, session=raw)
         detail = self._unknown_bridge_detail(raw)
-        _log.info("invalid target %r: no bridge prefix", raw)
+        _log.warn("invalid target: no bridge prefix")
+        _log.debug("invalid target %r: no bridge prefix", raw)
         return Target(scope="drop", drop_reason="invalid_target", detail=detail)
 
     def resolve_bridge_or_none(self, chat_id: str) -> str | None:

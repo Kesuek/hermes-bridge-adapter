@@ -140,9 +140,11 @@ class Quarantine:
         except OSError as exc:
             _log.error(
                 "quarantine archive failed step=mkdir qid=%s path=%s "
-                "reason=%s detail=%s error=%s",
-                qid, path, reason, detail, exc,
+                "reason=%s error=%s",
+                qid, path, reason, exc,
             )
+            _log.debug(
+                "quarantine archive failed qid=%s detail=%s", qid, detail)
             self._report_infobox(
                 qid=qid, command="quarantine_error", ok=False,
                 result=(
@@ -156,10 +158,12 @@ class Quarantine:
         if not self._store.write_atomic(path, entry):
             _log.error(
                 "quarantine archive failed step=write qid=%s path=%s "
-                "reason=%s detail=%s error=atomic write returned False "
+                "reason=%s error=atomic write returned False "
                 "(check disk space/permissions)",
-                qid, path, reason, detail,
+                qid, path, reason,
             )
+            _log.debug(
+                "quarantine archive failed qid=%s detail=%s", qid, detail)
             self._report_infobox(
                 qid=qid, command="quarantine_error", ok=False,
                 result=(
@@ -170,8 +174,8 @@ class Quarantine:
                 text=text,
             )
             return qid
-        _log.info("stored %s path=%s reason=%s detail=%s",
-                  qid, path, reason, detail)
+        _log.info("stored %s path=%s reason=%s", qid, path, reason)
+        _log.debug("stored %s detail=%s", qid, detail)
         self._report_infobox(
             qid=qid, command="quarantine", ok=True,
             result=(

@@ -115,8 +115,9 @@ router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row set
   operator, and a missing value never inherits another profile's list).
   Effective requester: bridge origin = the sender; LLM origin = its
   `on_behalf_of` (denied when absent); cron/system = internal, allowed.
-  Every decision logs `bridgeadapter://operator: allowed|denied
-  requester=<r> on_behalf_of=<o>`.
+  Every decision logs `bridgeadapter://operator: allowed|denied origin=<o>
+  bridge=<b> has_on_behalf_of=<bool>` at INFO; the raw `requester=` /
+  `on_behalf_of=` identifiers are DEBUG-only.
 - **Profile-scoped settings.** Bridge dir, poll interval, agent handle and
   bridge allowlists read `config.extra` first and otherwise the active
   profile's secret scope (`get_scoped_secret` / `seed_extra_from_env`), never
@@ -189,6 +190,13 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
+- **Log privacy levels.** Invalid targets, unauthorized senders and operator
+  decisions are logged at WARN/INFO without target addresses or sender
+  identifiers (only reason and bridge/origin). The full raw detail is emitted
+  at DEBUG only. The per-row log trace (`log_excerpt` in quarantine entries)
+  captures INFO and above, never DEBUG, so enabling debug logging cannot leak
+  raw addresses into a quarantine archive. The quarantine file's `detail`
+  keeps the raw text for operator-only `system~quarantine show` analysis.
 - **Gateway admission disposition (`ACK`/`DROP`/`RETRY`).** With a Hermes core
   that exposes `MessageEvent.gateway_status` and `gateway_drop_reason`, the
   adapter follows the public disposition: `ACK` settles as delivered, `DROP`

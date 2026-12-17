@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Log privacy by level.** Invalid-target, unauthorized-sender and
+  operator-decision logs now emit only the reason, bridge/origin and outcome
+  at WARN/INFO; raw target/sender identifiers are DEBUG-only. The quarantine
+  `log_excerpt` trace ring captures INFO and above (never DEBUG), so debug
+  logging cannot leak raw addresses into quarantine archives; the quarantine
+  entry's own `detail` remains for operator analysis.
 - **Profile-scoped configuration and operator scope.** `env_enablement_fn`
   seeds `BRIDGE_DIR` / `BRIDGE_POLL_INTERVAL` through Hermes'
   `seed_extra_from_env`. Facade, bridge config (`BridgeConfig`) and the

@@ -179,11 +179,15 @@ def test_operator_require_logs_decision_lines(monkeypatch):
         op.require("llm", on_behalf_of=OTHER)
     finally:
         default_hub().remove_sink(cap)
-    labels = [r.label for r in cap.records if r.target == "bridgeadapter://operator"]
-    assert any(
-        f"allowed requester={OP} on_behalf_of=" in line for line in labels)
-    assert any(
-        f"denied requester=llm on_behalf_of={OTHER}" in line for line in labels)
+    info_labels = [r.label for r in cap.records
+                   if r.target == "bridgeadapter://operator" and r.level != "debug"]
+    debug_labels = [r.label for r in cap.records
+                    if r.target == "bridgeadapter://operator" and r.level == "debug"]
+    assert any("allowed origin=bridge" in line for line in info_labels)
+    assert any("denied origin=llm" in line for line in info_labels)
+    assert all(OP not in line and OTHER not in line for line in info_labels)
+    assert any(f"allowed requester={OP} on_behalf_of=" in line for line in debug_labels)
+    assert any(f"denied requester=llm on_behalf_of={OTHER}" in line for line in debug_labels)
 
 
 def test_operator_never_raises_on_odd_input(monkeypatch):
@@ -447,9 +451,10 @@ def test_quarantine_query_denies_non_operator_exactly(tmp_path, monkeypatch):
     assert out == DENIAL
     assert DENIAL_TEXT == DENIAL
     assert qid not in out and "invalid_target" not in out
-    labels = [r.label for r in cap.records
-              if r.target == "bridgeadapter://operator"]
-    assert any(f"denied requester={OTHER}" in line for line in labels)
+    info_labels = [r.label for r in cap.records
+                   if r.target == "bridgeadapter://operator" and r.level != "debug"]
+    assert any("denied origin=bridge" in line for line in info_labels)
+    assert all(OTHER not in line for line in info_labels)
 
 
 def test_quarantine_query_operator_list(tmp_path, monkeypatch):

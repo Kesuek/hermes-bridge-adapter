@@ -108,10 +108,16 @@ class Operator:
     @staticmethod
     def _log_decision(allowed: bool, requester: str, on_behalf_of) -> None:
         try:
+            verb = "allowed" if allowed else "denied"
+            origin = Operator._origin(requester)
+            bridge = requester.partition("~")[0] if origin == "bridge" else "-"
             _log.info(
+                "%s origin=%s bridge=%s has_on_behalf_of=%s",
+                verb, origin, bridge or "-", bool(on_behalf_of),
+            )
+            _log.debug(
                 "%s requester=%s on_behalf_of=%s",
-                "allowed" if allowed else "denied",
-                requester, on_behalf_of if on_behalf_of else "-",
+                verb, requester, on_behalf_of if on_behalf_of else "-",
             )
         except Exception:  # noqa: BLE001 - a log failure never gates traffic
             pass
