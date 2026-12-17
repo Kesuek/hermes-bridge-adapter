@@ -67,6 +67,19 @@ def _outbox_files(bridge_dir, bridge="imsg", containing=None):
             if containing in json.loads(f.read_text("utf-8"))["text"]]
 
 
+def _seed_unified_via_adapter(bridge_dir, name, args_tail=()):
+    from adapter import BridgeAdapter
+    from gateway.config import PlatformConfig
+
+    a = BridgeAdapter(PlatformConfig(
+        enabled=True,
+        extra={"bridge_dir": str(bridge_dir), "allow_all": "true"}))
+    a._reconcile_registry_sync()
+    data = {"sender": "cron", "chat": {"id": "cron", "type": "direct"},
+            "_system_origin": True}
+    return asyncio.run(a._run_create("cron", data, [name, *args_tail]))
+
+
 # ── /unified create leaves LLM optional ─────────────────────────────
 
 def test_create_thread_has_no_llm_member(tmp_path):
@@ -151,10 +164,11 @@ def test_cron_team_lifecycle_four_phases(tmp_path):
     _register(bridge_dir, "imsg", "email")
     _register(bridge_dir, "talk", "chat_id")
 
-    # Phase 1: setup via cron command creates the thread with one member
-    setup = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create team imsg~alice@example.com"))
-    assert setup.get("success") is True
+    # Phase 1: one-time setup through the adapter command path creates the
+    # thread with one member (cron ingress itself refuses commands)
+    setup = _seed_unified_via_adapter(
+        bridge_dir, "team", ["imsg~alice@example.com"])
+    assert "Created unified thread 'team'." in setup
     state = json.loads(
         (bridge_dir / "unified_threads.json").read_text("utf-8"))
     assert set(state["team"]["members"]) == {"imsg:alice@example.com"}

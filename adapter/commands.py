@@ -840,7 +840,21 @@ async def run_system_message(bridge_dir_or_host, extra=None, chat_id="",
                              message="", thread_id=None, media_files=None,
                              force_document=False,
                              idempotency_key=None) -> dict:
-    """Execute one out-of-process cron/system message."""
+    """Execute one out-of-process cron/system message.
+
+    Out-of-process ingress (cron/standalone) delivers plain messages to the
+    router only; every ``/unified`` command is refused here — creating rooms
+    and sending invites belongs to the adapter's command path, never to a
+    recurring cron delivery.
+    """
+    if parse(message) is not None:
+        _log.info("system ingress refused /unified command: plain messages only")
+        return {
+            "error": (
+                "bridge standalone send: /unified commands are not supported "
+                "out-of-process (only plain messages are routed)"
+            ),
+        }
     if hasattr(bridge_dir_or_host, "_bridge_dir"):
         host = bridge_dir_or_host
     else:
@@ -1121,42 +1135,6 @@ class _SystemCommandRunner:
             sender="cron", sender_name="cron", text=text,
             thread_id=thread_id,
         )
-
-        command = parse(text)
-        if command is not None:
-            if command.name != "create":
-                # Out-of-process (cron/system) may only create a unified
-                # thread; every other command touches adapter-owned session
-                # state and belongs to the running adapter.
-                return {
-                    "error": (
-                        "bridge standalone send: command "
-                        f"'/unified {command.name}' is not supported "
-                        "out-of-process (only /unified create and plain "
-                        "messages are allowed)"
-                    ),
-                }
-            data = {
-                "sender": "cron",
-                "sender_name": "cron",
-                "chat": {"id": chat_id, "type": "direct"},
-                "text": text,
-                "_system_origin": True,
-            }
-            bridge = ""
-            handler = getattr(
-                self._host.commands, f"_run_{command.name}", None)
-            if handler is None:
-                result = f"Unknown /unified command '{command.name}'. Try /unified help."
-            else:
-                result = await handler(bridge, data, list(command.args))
-            return {
-                "success": True,
-                "platform": "bridge-adapter",
-                "chat_id": chat_id,
-                "command": command.name,
-                "result": result,
-            }
 
         target = self._host.router.resolve(chat_id)
         decision = self._host.router.decide(target)

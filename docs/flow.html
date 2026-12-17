@@ -221,7 +221,7 @@
           <div class="node new" id="auth"><span class="lay">L1</span><div class="nm">auth</div><div class="ds">bridge-origin only · allowed?</div></div>
           <div class="node" id="rules"><span class="lay">L1</span><div class="nm">rules</div><div class="ds">echo · mentions (drop-only)</div></div>
           <div class="node" id="ledger"><span class="lay">L1</span><div class="nm">ledger</div><div class="ds">dedup · canonical ids</div></div>
-          <div class="node new" id="standalone"><span class="lay">L2</span><div class="nm">standalone</div><div class="ds">cron entry · out-of-process<br>builds envelope → router</div></div>
+          <div class="node new" id="standalone"><span class="lay">L2</span><div class="nm">standalone</div><div class="ds">cron entry · out-of-process<br>plain messages only → router</div></div>
         </div>
 
         <div class="col">
@@ -368,10 +368,10 @@
     const phase = PHASE_INFO[p].label;
     if (p === 1) {
       return [
-        { node: 'standalone', module: 'Cron job · one-time setup', layer: 'workflow · L2', phase,
-          docking: 'standalone.deliver("/unified create team imsg~alice@example.com")',
-          text: '<b>Phase 1 — create team:</b> a cron job is created and runs its one-time setup: it opens the unified team and invites the imsg user (alice). <b>No LLM</b> is added.',
-          log: { level:'info', msg:'one-time setup command (origin=cron): /unified create team' }, kernel: ['log','contracts'] },
+        { node: 'commands', module: 'Cron job · one-time setup', layer: 'command path', phase,
+          docking: 'adapter command: /unified create team invite imsg~alice@example.com',
+          text: '<b>Phase 1 — create team:</b> when the cron job is created, its one-time setup creates the unified team and invites the imsg user (alice) through the adapter command path. Cron ingress itself only delivers plain messages. <b>No LLM</b> is added.',
+          log: { level:'info', msg:'one-time setup via adapter command: /unified create team' }, kernel: ['log','config'] },
         { node: 'commands', module: 'commands', layer: 'system commands · L1', phase,
           docking: 'commands.parse(text) → Command("create")',
           text: 'Command check hits: <code>commands.parse</code> recognizes <code>/unified create</code> (token boundary). Control command — runs once, no router.',

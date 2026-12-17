@@ -160,12 +160,15 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
-- **Standalone (cron) command scope.** Out-of-process ingress forwards the
-  message to the commands module and accepts only
-  `/unified create <name> [invite <addr> ...]` and plain sends; every other
-  `/unified` command returns an error dict. A thread created without members
-  (or whose invitees have not joined yet) rejects sends with `has no members`
-  — cron messages go nowhere until someone runs `/unified join <name>`.
+- **Standalone (cron) is plain-message ingress only.** Out-of-process ingress
+  forwards the message to the commands module; **every** `/unified` command
+  (including `/unified create`) is refused with an error dict
+  (`… not supported out-of-process (only plain messages are routed)`).
+  Rooms and invites are created once through the adapter command path (e.g.
+  the setup step when a cron job is created), never by a recurring cron
+  delivery. A thread without members (or whose invitees have not joined yet)
+  rejects cron sends with `has no members` until someone runs
+  `/unified join <name>`.
 - **No cross-process lock for out-of-process state writes.** The commands
   module's offline execution context loads and writes `unified_threads.json`
   itself (fail-closed on corrupt state: error, no write, original bytes kept);
