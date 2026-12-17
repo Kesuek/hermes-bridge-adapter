@@ -319,7 +319,8 @@
     return 'user';
   }
   function setTokenColor(token, color) {
-    setTokenColor(token, color);
+    token.style.background = color;
+    token.style.boxShadow = `0 0 0 3px ${color}40, 0 0 18px ${color}b0`;
   }
 
   // ── reusable step builders (all English) ───────────────────────────
