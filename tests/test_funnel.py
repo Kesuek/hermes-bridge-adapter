@@ -535,7 +535,7 @@ def test_no_gateway_handler_at_the_timer_flush_rearms_the_batch(tmp_path):
     a handler — the batch re-arms instead of being consumed, and the content
     survives a restart because the re-arm persisted it."""
     a = _make_adapter(tmp_path)
-    _seed_thread(a, buffer=[_entry("OLD", ts=time.time() - 5.0)])
+    _seed_thread(a, state="digesting", buffer=[_entry("OLD", ts=time.time() - 5.0)])
 
     asyncio.run(a._flush_due_silent_digests())
 
@@ -547,3 +547,44 @@ def test_no_gateway_handler_at_the_timer_flush_rearms_the_batch(tmp_path):
     b._load_unified_threads()
     assert [e["text"] for e in b._unified_threads["team"]["_adaptive"]["buffer"]] \
         == ["OLD"]
+
+
+@pytest.mark.parametrize("reason", ["muted", "unauthorized"])
+@pytest.mark.parametrize("flush", [False, True])
+def test_gateway_drop_settles_without_success_or_replay(tmp_path, reason, flush):
+    a = _make_adapter(tmp_path)
+    if flush:
+        _seed_thread(a, buffer=[_entry("OLD", ts=time.time() - 5.0)])
+        _force_flush_on_entry(a)
+    else:
+        _seed_thread(a, mode="participant")
+
+    async def refuse(event):
+        if not hasattr(event, "gateway_status"):
+            pytest.skip("requires a gateway with DROP support")
+        event._gateway_drop_reason = reason
+
+    a.handle_message = refuse
+    data, row = _row(a, "drop", dedupe_key="dk-drop")
+    receipt = asyncio.run(a._process_incoming("imsg", data, row))
+    assert receipt["delivered_to_agent"] is False
+    assert receipt["drop_reason"] == reason
+    assert not row.exists()
+    assert "dk~dk-drop" in a._dedup_map
+    assert not _jpath(tmp_path).exists()
+    assert not _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]
+
+
+def test_gateway_drop_does_not_rearm_timer_after_unmute(tmp_path):
+    a = _make_adapter(tmp_path)
+    _seed_thread(a, state="digesting", buffer=[_entry("OLD", ts=time.time() - 5.0)])
+
+    async def refuse(event):
+        if not hasattr(event, "gateway_status"):
+            pytest.skip("requires a gateway with DROP support")
+        event._gateway_drop_reason = "muted"
+
+    a.handle_message = refuse
+    asyncio.run(a._flush_due_silent_digests())
+    assert not _jpath(tmp_path).exists()
+    assert not _disk_state(tmp_path)["team"]["_adaptive"]["buffer"]

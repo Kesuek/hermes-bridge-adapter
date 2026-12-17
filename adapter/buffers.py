@@ -721,7 +721,7 @@ class BufferService:
             # Dispatch the digest to the shared session so the agent reads
             # along. Build a MessageEvent from the thread's first member.
             try:
-                delivered = await self._host._dispatch_silent_digest(name, due[0])
+                settled = await self._host._dispatch_silent_digest(name, due[0])
             except asyncio.CancelledError:
                 # Cancellation is BaseException — the generic re-arm below
                 # misses it; without this the shutdown window loses the
@@ -737,13 +737,13 @@ class BufferService:
                 # threads of this pass still dispatch (F18).
                 self._host._silent_rearm(st, name, due[1], p_always, bid)
                 continue
-            if not delivered:
+            if not settled:
                 # No thread/recipient/handler is NOT a positive handoff
                 # (§9.2/§9.4 row 18): the batch re-arms with a warning
                 # instead of being consumed as if it had been delivered.
                 self._host._silent_rearm(st, name, due[1], p_always, bid)
                 continue
-            # confirmed delivery: mark first (the durable point of no
+            # ACK or terminal DROP: mark first (the durable point of no
             # return), then the J8 supersession, then remove the batch.
             if not self._host._journal_mark_delivered_checked(bid):
                 # §9.4 row 5: the handoff happened, the mark did not land.
@@ -792,8 +792,8 @@ class BufferService:
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> bool:
         """Dispatch a silent digest as a MessageEvent on the shared session.
 
-        Returns ``True`` only when the event was actually taken by the
-        gateway (a positive handoff, §9.2). A missing thread or member set
+        Returns True when the gateway settled this digest (ACK or explicit
+        DROP). A missing thread or member set
         is NOT a handoff, and neither is a gateway that returns without
         accepting the event (no installed message handler): the caller
         re-arms the batch instead of consuming it.
@@ -822,6 +822,9 @@ class BufferService:
             raw_message={},
         )
         await self._host.handle_message(event)
+        if getattr(event, "gateway_status", None) == "DROP":
+            _log.info("Gateway dropped silent digest (%s)", event.gateway_drop_reason)
+            return True  # terminal: do not replay muted content after unmute
         return self._host._gateway_accepted(event)
 
     def _retry_pending_dispatch_undos(self) -> None:

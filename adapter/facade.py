@@ -49,6 +49,8 @@ _log = get_logger("facade")
 class BridgeAdapter(BasePlatformAdapter):
     """Gateway platform adapter that polls JSON files from a bridge directory."""
 
+    # A FIFO position alone cannot tell the poller whether to unlink the file.
+    wait_for_gateway_admission = True
     SUPPORTS_MESSAGE_EDITING = False
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True

@@ -293,6 +293,13 @@ class Pipeline:
 
         await self._host.handle_message(event)
 
+        if getattr(event, "gateway_status", None) == "DROP":
+            self._host._txn().gateway_dropped = True
+            return self._host._write_delivery_receipt(
+                bridge, data, filepath, delivered=False,
+                reason=event.gateway_drop_reason or "gateway_refused",
+                dedupe_key=receipt_key,
+            )
         if not self._host._gateway_accepted(event):
             # §9.2/§9.4 row 18: a gateway that returns WITHOUT accepting the
             # event (no installed message handler, early decline) is not a

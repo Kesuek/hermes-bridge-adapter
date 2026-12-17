@@ -181,6 +181,16 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
+- **Gateway admission disposition (`ACK`/`DROP`/`RETRY`).** With a Hermes core
+  that exposes `MessageEvent.gateway_status` and `gateway_drop_reason`, the
+  adapter follows the public disposition: `ACK` settles as delivered, `DROP`
+  writes a negative delivery receipt (`drop_reason`) and retires the row
+  without replay, and `RETRY` retains it for the next poll. Older cores keep
+  the private `_gateway_accepted` fallback. `wait_for_gateway_admission = True`
+  makes the poller wait for a busy FIFO admission behind a pending media
+  capture before retiring the row; silent-digest flushes treat a gateway
+  `DROP` as terminal. The disposition is process-local admission, not a
+  durable acknowledgment or turn outcome.
 - **Standalone (cron) is plain-message ingress only.** Out-of-process ingress
   forwards the message to the commands module; **every** `/unified` command
   (including `/unified create`) is refused with an error dict
