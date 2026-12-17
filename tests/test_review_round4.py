@@ -137,12 +137,12 @@ def test_f10_corrupt_existing_outbox_is_not_success(a, content):
     file.unlink()
     assert _relay(a) is False
     valid, = _outbox(a, "a2a")
-    assert json.loads(valid.read_text(encoding="utf-8"))["text"] == "[U] hi"
+    assert json.loads(valid.read_text(encoding="utf-8"))["text"] == "U wrote: hi"
     sent = []
     drain_outbox_once(
         "a2a", lambda *args: sent.append(args), once=True,
         outbox_dir=valid.parent)
-    assert sent == [("other", "[U] hi", [])]
+    assert sent == [("other", "U wrote: hi", [])]
 
 
 @pytest.mark.parametrize("field,value", [
@@ -181,8 +181,8 @@ def test_f10_distinct_targets_and_keys_do_not_collide(a):
         for p in files)
     assert len(files) == 4, rows
     assert rows == sorted([
-        ("a2a~x", "[U] first"), ("a2a~x|y", "[U] first"),
-        ("a2a~x", "[U] second"), ("a2a~x|y", "[U] second"),
+        ("a2a~x", "U wrote: first"), ("a2a~x|y", "U wrote: first"),
+        ("a2a~x", "U wrote: second"), ("a2a~x|y", "U wrote: second"),
     ])
     ids = [json.loads(p.read_text(encoding="utf-8"))["id"] for p in files]
     assert len(set(ids)) == 4, ids

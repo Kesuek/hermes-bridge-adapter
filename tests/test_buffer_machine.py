@@ -134,7 +134,7 @@ def test_relay_fires_before_buffer_swallows(tmp_path):
         d for d in _all_outbox(a, "talk") if "moin zusammen" in d.get("text", "")
     ]
     assert relay_copies, "relay must fire BEFORE the buffer swallows"
-    assert "[alex]" in relay_copies[0]["text"]  # unified handle display
+    assert relay_copies[0]["text"] == "imsg~u1 wrote: moin zusammen"
 
 
 def test_relay_fires_before_buffer_swallows_adaptive(tmp_path):
