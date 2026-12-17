@@ -271,3 +271,18 @@ def test_cleanup_removes_stale_staged_outbox_files(tmp_path):
 
     assert not old.exists()
     assert fresh.exists()
+
+
+def test_host_lifecycle_hooks_are_optional(tmp_path):
+    """A host base class without _mark_connected/_mark_disconnected still
+    boots: the facade guards its lifecycle hook calls."""
+    a = _make_adapter(tmp_path)
+    called = []
+    a._mark_connected = None
+    a._mark_disconnected = None
+    a._invoke_host_hook("_mark_connected")
+    a._invoke_host_hook("_mark_disconnected")
+
+    a._mark_connected = lambda: called.append("connected")
+    a._invoke_host_hook("_mark_connected")
+    assert called == ["connected"]

@@ -268,7 +268,7 @@ class BridgeAdapter(BasePlatformAdapter):
         # sweeps the silent-mode threads only — the a2a digest runs in
         # the wrapper's own engine).
         self._buffer_flush_task = asyncio.create_task(self._buffer_flush_loop())
-        self._mark_connected()
+        self._invoke_host_hook("_mark_connected")
 
         if not self._bridges:
             _log.warning(
@@ -305,8 +305,21 @@ class BridgeAdapter(BasePlatformAdapter):
         self._status_task = None
         self._registry_task = None
         self._buffer_flush_task = None
-        self._mark_disconnected()
+        self._invoke_host_hook("_mark_disconnected")
         _log.info("Bridge adapter disconnected")
+
+    def _invoke_host_hook(self, name: str) -> None:
+        """Call an optional host-base hook if the base class provides one.
+
+        The gateway's platform base class may define lifecycle hooks such as
+        ``_mark_connected`` / ``_mark_disconnected``. They are not part of
+        this repository; a host without them (or a minimal test stub) must
+        still boot and shut down. Guarding the call keeps the host-hook
+        contract explicit without hard-requiring it.
+        """
+        hook = getattr(self, name, None)
+        if callable(hook):
+            hook()
 
     def _service(self, name, cls):
         """Lazily resolve a composed service (supports partially built adapters)."""

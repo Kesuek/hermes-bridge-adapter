@@ -112,6 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   messages; other commands return an error dict instead of raising
   `AttributeError`.
 - `send.set_reaction_handler` uses imported typing names in its annotation.
+- Host lifecycle hooks (`_mark_connected` / `_mark_disconnected`) are optional
+  and guarded; the boundary test audits that every `self._name(...)` call in
+  `facade.py` resolves to a method defined on the facade.
 
 ### Migration (from 2.0.x)
 

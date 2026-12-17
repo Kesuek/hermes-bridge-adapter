@@ -471,3 +471,32 @@ def test_package_import_surface():
     from adapter import (  # noqa: F401
         BridgeAdapter, BridgeManifest, load_manifest, register,
     )
+
+
+def test_facade_self_calls_resolve_to_defined_methods():
+    """Every private ``self._name(...)`` call in facade.py must resolve to a
+    method defined on BridgeAdapter (or a class attribute assigned there) —
+    guards against calls to hooks that only exist in a host base class."""
+    tree = _trees()["facade"]
+    cls = next(n for n in ast.walk(tree)
+               if isinstance(n, ast.ClassDef) and n.name == "BridgeAdapter")
+    defined = {n.name for n in cls.body
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assigned = set()
+    for n in cls.body:
+        if isinstance(n, ast.Assign):
+            for target in n.targets:
+                if isinstance(target, ast.Name):
+                    assigned.add(target.id)
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+            assigned.add(n.target.id)
+    missing = set()
+    for n in ast.walk(cls):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "self"
+                and n.func.attr.startswith("_")
+                and n.func.attr not in defined
+                and n.func.attr not in assigned):
+            missing.add(n.func.attr)
+    assert not missing, f"facade calls undefined methods: {sorted(missing)}"
