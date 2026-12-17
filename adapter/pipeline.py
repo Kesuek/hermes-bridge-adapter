@@ -12,9 +12,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
-from gateway.session import SessionSource
 from .config import A2A_AGENT_SERVICE, _now_iso, _qualified_user_id, _raw_mid
 from .contracts import Envelope
 from .state import _adaptive_restore, _adaptive_snapshot, _messages_restore, _messages_snapshot
@@ -649,8 +647,7 @@ class Pipeline:
         # not the talk/imsg sender_name.
         from_handle = self._host._resolve_unified_handle(bridge, sender)
         display_handle = from_handle[len("unified~"):] if from_handle.startswith("unified~") else from_handle
-        source = SessionSource(
-            platform=Platform("bridge-adapter"),
+        source = self._host.build_source(
             chat_id=unified_chat_id,
             chat_name=unified_name,
             chat_type="thread",
@@ -1018,8 +1015,7 @@ class Pipeline:
     ) -> tuple:
         """Normal per-bridge session source + routing ctx. Returns both."""
         routable_chat_id = f"{bridge}~{chat_id}"
-        source = SessionSource(
-            platform=Platform("bridge-adapter"),
+        source = self._host.build_source(
             chat_id=routable_chat_id,
             chat_name=chat_name or chat_id,
             chat_type=chat_type,

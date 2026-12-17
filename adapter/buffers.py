@@ -11,9 +11,7 @@ import json
 import math
 import time
 import uuid
-from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
-from gateway.session import SessionSource
 from .config import BridgeConfig, _qualified_user_id
 from .state import _adaptive_restore, _adaptive_snapshot, _merge_by_euid
 from .log import get_logger
@@ -806,8 +804,7 @@ class BufferService:
             return False
         # Use the first member's identity for the session source.
         first = next(iter(members.values()))
-        source = SessionSource(
-            platform=Platform("bridge-adapter"),
+        source = self._host.build_source(
             chat_id=f"unified~{name}",
             chat_name=name,
             chat_type="thread",
