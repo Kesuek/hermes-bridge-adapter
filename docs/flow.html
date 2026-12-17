@@ -181,7 +181,6 @@
         <button data-s="5"><span class="dot b"></span>Unknown sender → red gates → gateway</button>
         <button data-s="6"><span class="dot b"></span>Router drop → quarantine → receipt</button>
         <button data-s="7"><span class="dot l"></span>system~quarantine query (operator)</button>
-        <button data-s="8"><span class="dot l"></span>LLM command → infobox; system~infobox query (operator)</button>
       </div>
     </div>
     <div class="control phase-control" id="phaseControl">
@@ -474,7 +473,7 @@
   // ── other flows ────────────────────────────────────────────────────
   function stepsFor(n) {
     // Scenario buttons are ordered by relevance; map to the internal flow ids.
-    n = ({ 0: 1, 1: 2, 2: 3, 3: 4, 5: 6, 6: 7, 7: 8, 8: 9 })[n] ?? n;
+    n = ({ 0: 1, 1: 2, 2: 3, 3: 4, 5: 6, 6: 7, 7: 8 })[n] ?? n;
     if (n === 1) { // Bridge A → unified~team (fan-out: user copy + LLM copy in parallel)
       return [
         ...inboundSteps(A, 'msg-0142.json'),
@@ -626,7 +625,7 @@
     return [
       { node: 'srcA', module: 'Bridge A · source', layer: 'wrapper · JSON contract',
         docking: 'inbox/imsg/msg-0402.json',
-        text: 'The operator (Alice) asks the quarantine module for an entry: <code>system~quarantine show talk~msg-0401-a1b2c3d4e5f6a1b2c3d4e5f6</code>.',
+        text: 'The operator (Alice) queries a system module: <code>system~quarantine show &lt;qid&gt;</code>. The same operator-gated flow serves every <code>system~&lt;module&gt;</code> — for <code>system~infobox list|show &lt;seq&gt;</code> the operator gate and routing are identical.',
         log: null, kernel: ['contracts'] },
       { node: 'poll', module: 'poll', docking: 'Poller.poll_once() → InboundRow',
         text: 'Poll parses the row into an Envelope; row trace bound.',
@@ -657,42 +656,6 @@
       ...userPath(A, 'outA', 'quarantine answer to alice'),
       ...closeSteps()
     ];
-    if (n === 9) {
-      // LLM command → infobox result; operator queries system~infobox
-      return [
-        { node: 'srcLLM', module: 'LLM reply · source', layer: 'source · agent', docking: 'facade.send("unified~team", "/unified create team")', 
-          text: 'An LLM session sends the command <code>/unified create team</code> to <code>unified~team</code>.',
-          log: null, kernel: ['contracts'] },
-        { node: 'commands', module: 'commands', layer: 'L2 · command execution', docking: 'commands.parse(text) → Command("create") · bridge == "llm" returns reply locally',
-          text: 'The command executes; an LLM-origin command has no bridge reply path, so the reply text is returned locally and the room is created (no <code>_send_reply("llm", …)</code>).',
-          log: { level:'info', msg:'LLM-origin /unified create executed; reply returned locally' }, kernel: ['log','config'] },
-        { node: 'unified', module: 'unified', docking: 'Unified.create_thread("team") → saved state',
-          text: 'Room <code>team</code> is created in <code>unified_threads.json</code>.',
-          log: { level:'info', msg:'thread \'team\' created' }, kernel: ['log','storage'] },
-        { node: 'infobox', module: 'infobox', layer: 'L1 · results (new)', docking: 'Infobox.record(requester="llm", target="unified~team", command="create", ok=True, result=…) → seq 1',
-          text: '<b>Recorded:</b> the command result is appended to the bounded ring <code>infobox.json</code> with monotonic <code>seq</code>; no outbox write.',
-          log: { level:'info', msg:'infobox recorded seq=1 command=create ok=true' }, kernel: ['log','storage'] },
-        { node: 'srcA', module: 'Bridge A · source', layer: 'wrapper · JSON contract', docking: 'inbox/imsg/msg-0501.json',
-          text: 'The operator (Alice) asks the agent-side infobox through the bridge: <code>system~infobox list</code>.',
-          log: null, kernel: ['contracts'] },
-        { node: 'poll', module: 'poll', docking: 'Poller.poll_once() → InboundRow',
-          text: 'Poll parses the row into an Envelope; row trace bound.', log: { level:'info', msg:'row parsed from inbox/imsg/msg-0501.json (sender alice)' }, kernel: ['log','contracts','storage'] },
-        { node: 'auth', module: 'auth', docking: 'Auth.check(envelope) → allowed',
-          text: 'Allowlist predicate: <code>imsg~alice</code> allowed=true.', log: { level:'info', msg:'origin=bridge sender=imsg~alice allowed' }, kernel: ['log','config','contracts'] },
-        { node: 'rules', module: 'rules', docking: 'Rules.apply(row)', text: 'Inbound shaping passes.', log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
-        { node: 'ledger', module: 'ledger', docking: 'Ledger.stamp_pending()', text: 'Dedup: row is new → pending key.', log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
-        { node: 'commands', module: 'commands', layer: 'L2 · command execution', docking: 'commands.parse(text) → None',
-          text: 'Not a <code>/</code> command → continue; <code>system~</code> is handled by the system target gate.', log: { level:'debug', msg:'not a command → continue' }, kernel: ['log','contracts'] },
-        { node: 'router', module: 'router', docking: 'router.resolve("system~infobox") → scope system · decide → kind="system"',
-          text: 'Target check: <code>system~infobox</code> → scope <b>system</b>, kind <b>system</b>.', log: { level:'info', msg:'target resolved system~infobox → SYSTEM' }, kernel: ['log','config','contracts'] },
-        { node: 'operator', module: 'operator', layer: 'L1 · access (new)', docking: 'Operator.require(requester=imsg~alice, on_behalf_of=alice) → allowed',
-          text: '<b>Operator gate:</b> <code>BRIDGE_OPERATORS</code> contains <code>imsg~alice</code> → allowed; non-operators get exactly <i>You are not authorized to use this module.</i>', log: { level:'info', msg:'allowed requester=imsg~alice on_behalf_of=alice' }, kernel: ['log','config'] },
-        { node: 'infobox', module: 'infobox', layer: 'L1 · results (new)', docking: 'Infobox.query("list", requester="imsg~alice", on_behalf_of="alice") → str',
-          text: 'Read-only operator query returns <code>seq: 1 | … command: create …</code>; <code>show &lt;seq&gt;</code> returns the full entry (including the original text).', log: { level:'info', msg:'query list (operator allowed)' }, kernel: ['log','storage'] },
-        ...userPath(A, 'outA', 'infobox answer to alice'),
-        ...closeSteps()
-      ];
-    }
   }
 
   const SCENARIOS = [
@@ -703,8 +666,7 @@
     'Cron team lifecycle',
     'Unknown sender → commands red → router → buffer red → gateway (core decides)',
     'Router drop → quarantine archive → drop receipt (row settles F1)',
-    'Operator queries system~quarantine → full excerpt → reply via send',
-    'LLM command → infobox result → system~infobox operator query'
+    'Operator queries system~quarantine → full excerpt → reply via send'
   ];
 
   const $ = (id) => document.getElementById(id);
