@@ -653,6 +653,9 @@
         docking: 'Quarantine.query("show <qid>", …) → str',
         text: 'Read-only lookup returns the <b>full</b> entry: message-id, message header, reason/detail and the personal log excerpt (<code>list</code>, <code>show &lt;qid&gt;</code>, <code>log &lt;qid&gt;</code>).',
         log: { level:'info', msg:'query show <qid> (operator allowed; QID validated + ensure_within)' }, kernel: ['log','storage'] },
+      routerStep('router.resolve("imsg~alice@example.com") → Target(scope=bridge) · decide → kind="user"',
+        'The answer is not sent directly from quarantine: the requester address is resolved and decided by the <b>router</b> first (<code>resolve(requester)</code>, <code>decide</code> → USER); <code>send</code> receives the resolved target.',
+        'reply target imsg~alice@example.com → USER (router)'),
       ...userPath(A, 'outA', 'quarantine answer to alice'),
       ...closeSteps()
     ];
