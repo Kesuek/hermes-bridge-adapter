@@ -174,3 +174,18 @@ class Media:
                     except OSError:
                         pass
 
+            # Staged entries that never got promoted are invisible to
+            # wrappers and to the *.json sweep; retire them once they are
+            # older than the outbox max age (never promoted = obsolete).
+            staged_suffix = getattr(
+                self._host, "OUTBOX_STAGED_SUFFIX", ".staged")
+            for f in outbox_root.rglob(f"*{staged_suffix}"):
+                age = now - f.stat().st_mtime
+                if age > OUTBOX_CLEANUP_MAX_AGE:
+                    try:
+                        f.unlink()
+                        _log.debug(
+                            "Cleaned up stale staged outbox: %s", f)
+                    except OSError:
+                        pass
+

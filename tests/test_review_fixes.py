@@ -248,3 +248,26 @@ def test_standalone_idempotent_direct_send_with_key(tmp_path):
         asyncio.run(Standalone(bridge_dir).deliver(
             "imsg~alice@example.com", "ping", idempotency_key="ping-1"))
     assert len(_outbox_files(bridge_dir, "imsg")) == 1
+
+
+def test_cleanup_removes_stale_staged_outbox_files(tmp_path):
+    """A .staged entry that never got promoted must expire like outbox JSON."""
+    import os
+    import time
+
+    from adapter.config import OUTBOX_CLEANUP_MAX_AGE
+
+    a = _make_adapter(tmp_path)
+    outbox = a._bridge_dir / "outbox" / "imsg"
+    outbox.mkdir(parents=True, exist_ok=True)
+    old = outbox / "relay-deadbeef.staged"
+    fresh = outbox / "relay-cafebabe.staged"
+    old.write_text("{}", encoding="utf-8")
+    fresh.write_text("{}", encoding="utf-8")
+    old_ts = time.time() - OUTBOX_CLEANUP_MAX_AGE - 60
+    os.utime(old, (old_ts, old_ts))
+
+    a._run_cleanup_sync()
+
+    assert not old.exists()
+    assert fresh.exists()
