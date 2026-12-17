@@ -59,7 +59,9 @@ class Pipeline:
         previous = getattr(self._host, "_active_txn", None)
         self._host._active_txn = txn
         row_data = data.raw if isinstance(data, Envelope) else data
-        bind_trace(self._host.quarantine.qid_for(bridge, row_data))
+        bind_trace(
+            f"{self._host.quarantine.qid_for(bridge, row_data)}"
+            f":{uuid.uuid4().hex[:12]}")
         try:
             if (getattr(self._host, "_unified_state_unreadable", False)
                     or getattr(self._host, "_unified_replay_failed", False)):

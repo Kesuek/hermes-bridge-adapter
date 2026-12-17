@@ -132,20 +132,21 @@ def test_r13_quarantine_write_failure_logs_qualified_and_reports_error(
         a.quarantine._store, "write_atomic", lambda *args, **kwargs: False)
     row = _row(tmp_path, "bad.json")
     data = _data("m14", "system~unknown list")
+    expected_qid = a.quarantine.qid_for("imsg", data)
 
     receipt = _process(a, data, row)
 
     # Inbox row is always dropped; the transaction does not raise.
     assert receipt["drop_reason"] == "invalid_target"
-    assert receipt["quarantine_id"] == "imsg~m14"
+    assert receipt["quarantine_id"] == expected_qid
     assert not row.exists()
-    assert not (bridge_dir / "quarantine" / "imsg~m14.json").exists()
+    assert not (bridge_dir / "quarantine" / f"{expected_qid}.json").exists()
 
     errors = [r for r in capture.records if r[0] == "error"]
     assert errors, "quarantine write failure must emit an error log"
     _, msg, args, kwargs = errors[-1]
     rendered = (msg % args) if args else msg
-    assert "imsg~m14" in rendered
+    assert expected_qid in rendered
     assert "write" in rendered.lower()
     assert "invalid_target" in rendered
 
@@ -153,11 +154,11 @@ def test_r13_quarantine_write_failure_logs_qualified_and_reports_error(
     assert len(rows) == 1
     entry = rows[0]
     assert entry["requester"] == "quarantine"
-    assert entry["target"] == "imsg~m14"
+    assert entry["target"] == expected_qid
     assert entry["command"] == "quarantine_error"
     assert entry["ok"] is False
     assert "write" in entry["result"].lower()
-    assert "imsg~m14" in entry["result"]
+    assert expected_qid in entry["result"]
     assert "invalid_target" in entry["result"]
     assert entry["text"] == "system~unknown list"
 
@@ -202,9 +203,10 @@ def test_r13_infobox_failure_does_not_break_drop(tmp_path, monkeypatch):
         lambda **kwargs: (_ for _ in ()).throw(OSError("disk full")))
     row = _row(tmp_path, "bad.json")
     data = _data("m16", "system~unknown list")
+    expected_qid = a.quarantine.qid_for("imsg", data)
 
     receipt = _process(a, data, row)
 
     assert receipt["drop_reason"] == "invalid_target"
     assert not row.exists()
-    assert (bridge_dir / "quarantine" / "imsg~m16.json").exists()
+    assert (bridge_dir / "quarantine" / f"{expected_qid}.json").exists()

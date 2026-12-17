@@ -69,16 +69,32 @@ class Quarantine:
 
     @classmethod
     def qid_for(cls, bridge: str, data) -> str:
-        """Deterministic safe entry id for one row (also its trace id)."""
+        """Deterministic, collision-resistant entry id for one row.
+
+        The readable stem is kept, but the digest covers the qualified
+        bridge + message id (or the canonical row) so two different ids that
+        sanitize to the same stem (``m@1`` vs ``m#1``) never share a file.
+        """
         row = data if isinstance(data, dict) else {}
         mid = str(row.get("id") or row.get("message_id") or "")
         prefix = str(bridge or "unknown")
         if mid:
-            return cls._sanitize(f"{prefix}~{mid}")
-        digest = hashlib.sha256(json.dumps(
-            [prefix, row], ensure_ascii=False, sort_keys=True, default=str,
-        ).encode("utf-8")).hexdigest()[:16]
-        return cls._sanitize(f"{prefix}~row-{digest}")
+            stem = cls._sanitize(mid)[:48] or "row"
+            material = ["qid1", prefix, mid]
+        else:
+            stem = "row"
+            material = ["qid1", prefix, row]
+        canon = json.dumps(
+            material, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), default=str,
+        )
+        digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:24]
+        base = cls._sanitize(prefix)
+        qid = f"{base}~{stem}-{digest}".replace("..", "_")
+        qid = re.sub(r"^[^A-Za-z0-9]+", "_", qid)
+        if len(qid) > 128:
+            qid = f"{base[:24]}~{stem[:16]}-{digest}"
+        return qid
 
     # ── disposition ───────────────────────────────────────────────────
 
