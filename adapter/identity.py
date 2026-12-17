@@ -13,6 +13,85 @@ from .log import get_logger
 _log = get_logger("identity")
 
 
+def normalize_address(value) -> str | None:
+    """Return the canonical ``<bridge>~<id>`` address, or None when invalid.
+
+    Addresses are trimmed, must contain exactly one ``~`` and have a
+    non-empty bridge and id part on both sides.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.count("~") != 1:
+        return None
+    bridge, _, user = text.partition("~")
+    bridge = bridge.strip()
+    user = user.strip()
+    if not bridge or not user:
+        return None
+    return f"{bridge}~{user}"
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    """Return ``items`` without duplicates, keeping first-seen order."""
+    out: list[str] = []
+    for item in items:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def normalize_entry_v2(person: str, entry: dict) -> dict:
+    """Normalize one identity-map entry to the v2 ``{"addresses": [...]}`` shape.
+
+    Accepts both v2 (``addresses``) and legacy v1 (``aliases``/``wrappers``)
+    dicts. Invalid addresses and bare aliases are skipped with a warning;
+    never raises.
+    """
+    addresses: list[str] = []
+    if "addresses" in entry:
+        raw = entry.get("addresses")
+        if not isinstance(raw, list):
+            _log.warning("identity_map[%r]: invalid addresses field skipped", person)
+            raw = []
+        for item in raw:
+            addr = normalize_address(item)
+            if addr is None:
+                _log.warning("identity_map[%r]: invalid address skipped", person)
+                continue
+            addresses.append(addr)
+        return {"addresses": _dedupe(addresses)}
+    wrappers = entry.get("wrappers", {})
+    if isinstance(wrappers, dict):
+        for bridge, user in wrappers.items():
+            addr = normalize_address(f"{bridge}~{user}")
+            if addr is None:
+                _log.warning("identity_map[%r]: invalid wrapper address skipped", person)
+                continue
+            addresses.append(addr)
+    elif wrappers:
+        _log.warning("identity_map[%r]: invalid wrappers field skipped", person)
+    aliases = entry.get("aliases", [])
+    if isinstance(aliases, list):
+        for item in aliases:
+            if not isinstance(item, str):
+                _log.warning("identity_map[%r]: invalid alias skipped", person)
+                continue
+            if "~" not in item:
+                _log.warning(
+                    "identity_map[%r]: bare alias no longer resolvable, dropped", person
+                )
+                continue
+            addr = normalize_address(item)
+            if addr is None:
+                _log.warning("identity_map[%r]: invalid alias address skipped", person)
+                continue
+            addresses.append(addr)
+    elif aliases:
+        _log.warning("identity_map[%r]: invalid aliases field skipped", person)
+    return {"addresses": _dedupe(addresses)}
+
+
 class Identity:
     """Identity — see module docstring."""
 
@@ -29,12 +108,17 @@ class Identity:
     def _load_identity_map(self) -> None:
         """Load the identity map from ``identity_map.json`` (best-effort).
 
-        Supports two shapes (the wrapper array was added by the merged-wrapper feature):
+        Accepted shapes:
 
-        * legacy: ``{canonical_person: [alias, ...]}``
-        * current: ``{canonical_person: {"aliases": [...], "wrappers": {wrapper: alias}}}``
+        * v2: ``{canonical_person: {"addresses": ["<bridge>~<id>", ...]}}``
+        * v1: ``{canonical_person: {"aliases": [...], "wrappers": {bridge: id}}}``
+          normalized in memory to v2 addresses (bare aliases dropped with a
+          warning — they are no longer resolvable).
+        * legacy: ``{canonical_person: [id, ...]}`` kept as-is (not
+          resolvable, preserved across saves).
 
-        Missing or unreadable files reset ``_identity_map`` to an empty dict.
+        Invalid entries/addresses are skipped with a warning. Missing or
+        unreadable files reset ``_identity_map`` to an empty dict.
         """
         self._host._identity_map = {}
         p = self._host._identity_map_path()
@@ -42,66 +126,79 @@ class Identity:
             return
         try:
             data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._host._identity_map = data
         except (json.JSONDecodeError, OSError) as e:
             _log.warning("Bad identity_map.json: %s", e)
+            return
+        if not isinstance(data, dict):
+            _log.warning("Bad identity_map.json: top-level value is not an object")
+            return
+        normalized: dict = {}
+        for person, entry in data.items():
+            if not isinstance(person, str) or not person:
+                _log.warning("Bad identity_map.json: invalid person key skipped")
+                continue
+            if isinstance(entry, list):
+                _log.warning(
+                    "identity_map[%r]: legacy list entry is not resolvable", person
+                )
+                normalized[person] = list(entry)
+            elif isinstance(entry, dict):
+                normalized[person] = normalize_entry_v2(person, entry)
+            else:
+                _log.warning("identity_map[%r]: invalid entry skipped", person)
+        self._host._identity_map = normalized
 
     def _save_identity_map(self) -> None:
         """Persist the identity map to ``identity_map.json`` (atomic write).
 
-        The identity map was historically hand-edited; the identity-claim
-        confirm path now also updates it programmatically (merging a new
-        alias into a person's entry). The atomic write guards against torn
-        writes from concurrent bridges.
+        Writes v2 entries only (``{"addresses": [...]}``). Non-migratable
+        legacy list entries are preserved verbatim so no data is lost.
         """
         p = self._host._identity_map_path()
         if not p:
             return
-        self._host._atomic_write_json(p, self._host._identity_map)
+        serializable: dict = {}
+        for person, entry in self._host._identity_map.items():
+            if isinstance(entry, list):
+                serializable[person] = list(entry)
+            elif isinstance(entry, dict):
+                serializable[person] = normalize_entry_v2(person, entry)
+            else:
+                _log.warning("identity_map[%r]: invalid entry skipped on save", person)
+        self._host._atomic_write_json(p, serializable)
 
-    def _lookup_identity(self, wrapper_or_user_id: str,
-                         user_id: str | None = None) -> tuple[str, bool]:
-        """Resolve (wrapper, user_id) → (label, known).
+    def _lookup_identity(
+        self, wrapper_or_user_id: str, user_id: str | None = None
+    ) -> tuple[str, bool]:
+        """Resolve an identity by exact address match.
 
-        ``known`` is True iff the identity map produced a hit:
-        current shape: dict entry, wrappers.get(w) == uid, or uid in aliases;
-        legacy shape: uid in entry (alias list). Unknown pairs return
-        ``(uid, False)`` — note ``uid`` is the raw id.
+        With two arguments the address is ``f"{wrapper}~{user}"``; with a
+        single argument the value itself must already be a qualified
+        ``<bridge>~<id>`` address. There is no bare alias or
+        bridge-unqualified fallback. Returns ``(label, known)`` where
+        ``known`` is True only on an exact address hit; an unknown identity
+        returns the raw user value unchanged.
         """
         if user_id is None:
-            w = None
-            uid = wrapper_or_user_id
+            raw = wrapper_or_user_id
+            address = normalize_address(wrapper_or_user_id)
         else:
-            w = wrapper_or_user_id
-            uid = user_id
-        for person, entry in self._host._identity_map.items():
-            if isinstance(entry, dict):
-                wrappers = entry.get("wrappers", {})
-                aliases = entry.get("aliases", [])
-                if w is not None and wrappers.get(w) == uid:
+            raw = user_id
+            address = normalize_address(f"{wrapper_or_user_id}~{user_id}")
+        if address is not None:
+            for person, entry in self._host._identity_map.items():
+                if not isinstance(entry, dict):
+                    continue
+                if address in entry.get("addresses", []):
                     return person, True
-                if uid in aliases:
-                    return person, True
-            else:
-                # legacy: bare list of aliases
-                if uid in entry:
-                    return person, True
-        return uid, False  # unknown → itself, not known
+        return raw, False
+
 
     def _resolve_identity(self, wrapper_or_user_id: str, user_id: str | None = None) -> str:
         """Map a ``(wrapper, user_id)`` pair to a canonical person.
 
-        The identity map maps a person to their aliases AND which wrapper
-        each alias belongs to. A ``(wrapper, user_id)`` pair matches if the
-        wrapper's declared alias equals ``user_id``, OR the ``user_id`` is a
-        bare alias (no wrapper declared). This prevents merging two people
-        who happen to share an alias on different wrappers.
-
-        Backwards compatible: called with a single ``user_id`` argument it
-        falls back to a plain alias match (legacy callers + old map shape).
-        Returns ``user_id`` itself if unknown (unrecognized identities pass
-        through unchanged).
+        Thin wrapper around ``_lookup_identity(...)[0]``: unknown identities
+        pass through unchanged.
         """
         return self._lookup_identity(wrapper_or_user_id, user_id)[0]
 
@@ -174,4 +271,3 @@ class Identity:
         if not p:
             return
         self._host._atomic_write_json(p, self._host._usernames)
-

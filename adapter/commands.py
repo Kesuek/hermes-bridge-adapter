@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .config import _now_iso, _safe_manifest_field
 from .contracts import Command, Envelope
-from .identity import Identity
+from .identity import Identity, normalize_address, normalize_entry_v2
 from .log import get_logger
 from .router import Router
 from .state import StateCorrupt, load_unified_state
@@ -530,12 +530,7 @@ class Commands:
             lines.append("Identities:")
             for person, entry in self._host._identity_map.items():
                 if isinstance(entry, dict):
-                    addrs = list(entry.get("aliases", []))
-                    wrappers = entry.get("wrappers", {})
-                    for w, alias in wrappers.items():
-                        label = f"{w}:{alias}"
-                        if label not in addrs:
-                            addrs.append(label)
+                    addrs = list(entry.get("addresses", []))
                 else:
                     addrs = list(entry)
                 display = self._host._usernames.get(person, person)
@@ -719,8 +714,10 @@ class Commands:
         proving control of both accounts (challenge-response). The pending
         claim is persisted to ``pending_claims.json`` so it survives a restart.
         """
-        if "~" not in target:
+        normalized_target = normalize_address(target)
+        if normalized_target is None:
             return "Usage: /unified identity claim <bridge>~<target>"
+        target = normalized_target
         target_bridge, _, target_id = target.partition("~")
         if target_bridge not in self._host._bridges:
             return (
@@ -735,7 +732,7 @@ class Commands:
                     f"Target '{target}' is not valid: "
                     f"{resolved.detail or resolved.drop_reason}"
                 )
-        source = f"{bridge}:{data.get('sender', '')}"
+        source = f"{bridge}~{data.get('sender', '')}"
         code = f"{secrets.randbelow(1_000_000):06d}"
         claim_id = str(uuid.uuid4())[:8]
         self._host._pending_claims[claim_id] = {
@@ -796,30 +793,30 @@ class Commands:
             target_bridge, _, target_id = claim["target"].partition("~")
             if bridge != target_bridge or data.get("sender", "") != target_id:
                 return "Confirm must come from the claimed target identity."
-            # Merge: add the target alias to the source person.
-            source_bridge, _, source_id = claim["source"].partition(":")
+            # Merge: add the source and target qualified addresses to the
+            # source person's entry (normalizing any existing v1 entry).
+            source_bridge, source_sep, source_id = claim["source"].partition("~")
+            if not source_sep:
+                return "Confirm must come from the claimed target identity."
             person = self._host._resolve_identity(source_bridge, source_id)
             entry = self._host._identity_map.get(person)
-            if isinstance(entry, dict):
-                entry.setdefault("aliases", [])
-                entry.setdefault("wrappers", {})
-                if target_id not in entry["aliases"]:
-                    entry["aliases"].append(target_id)
-                entry["wrappers"][target_bridge] = target_id
-            elif isinstance(entry, list):
-                # legacy bare list → upgrade to current shape
-                if target_id not in entry:
-                    entry.append(target_id)
-                self._host._identity_map[person] = {
-                    "aliases": entry,
-                    "wrappers": {target_bridge: target_id},
-                }
-            else:
-                # no entry yet → create one
-                self._host._identity_map[person] = {
-                    "aliases": [source_id, target_id],
-                    "wrappers": {source_bridge: source_id, target_bridge: target_id},
-                }
+            if isinstance(entry, list):
+                return (
+                    "Legacy identity entry is a bare list and cannot be "
+                    "updated automatically."
+                )
+            addresses = (
+                normalize_entry_v2(person, entry)["addresses"]
+                if isinstance(entry, dict) else []
+            )
+            for address in (
+                f"{source_bridge}~{source_id}",
+                f"{target_bridge}~{target_id}",
+            ):
+                normalized = normalize_address(address)
+                if normalized is not None and normalized not in addresses:
+                    addresses.append(normalized)
+            self._host._identity_map[person] = {"addresses": addresses}
             self._host._save_identity_map()
             del self._host._pending_claims[claim_id]
             self._host._save_pending_claims()
