@@ -26,6 +26,33 @@ except ImportError:  # Hermes releases before hermes_yaml shipped
 
 _log = get_logger("config")
 
+def scoped_env(name: str, default: str = "", *, external_fallback: bool = False) -> str:
+    """Read an env setting in the active Hermes profile scope.
+
+    Keeps per-profile isolation under a multiplexed gateway: a missing value
+    never falls through to another profile's process environment.
+    """
+    try:
+        from gateway.platforms._shared import get_scoped_secret
+        try:
+            value = get_scoped_secret(name, None, external_fallback=external_fallback)
+        except TypeError:  # older core helper without the keyword
+            value = get_scoped_secret(name, None)
+    except Exception:
+        value = os.getenv(name)
+    if value is None:
+        return str(default or "")
+    return str(value).strip()
+
+
+def extra_or_scoped_env(extra: dict | None, key: str, env: str, default: str = "") -> str:
+    """Profile setting: explicit ``config.extra`` first, then profile-scoped env."""
+    value = (extra or {}).get(key)
+    if value is not None and str(value).strip():
+        return str(value).strip()
+    return scoped_env(env, default)
+
+
 DEFAULT_POLL_INTERVAL = 1.0  # seconds
 MAX_MESSAGE_LENGTH = 4000
 MEDIA_CLEANUP_MAX_AGE = 86400  # 24h
@@ -435,7 +462,7 @@ class BridgeConfig:
                 # parsing mis-splits ("['(?i)@hermes'" -> invalid regex).
                 return json.dumps([str(v) for v in candidate])
             return str(candidate)
-        return os.getenv(env, fallback).strip()
+        return scoped_env(env, fallback)
 
     def is_user_allowed(self, user_id: str) -> bool:
         """Check if a user is allowed on this bridge.

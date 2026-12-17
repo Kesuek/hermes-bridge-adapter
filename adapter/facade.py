@@ -9,7 +9,6 @@ suite and legacy callers use. Behavior lives in the domain modules.
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 from typing import Optional
 
@@ -19,6 +18,7 @@ from .config import (
     DEFAULT_POLL_INTERVAL,
     MAX_MESSAGE_LENGTH,
     REGISTRY_DIR_NAME,
+    extra_or_scoped_env,
 )
 from .auth import Auth
 from .buffers import BufferMachine, BufferService
@@ -88,18 +88,14 @@ class BridgeAdapter(BasePlatformAdapter):
         self._extra = extra
 
         # Bridge directory
-        bridge_dir = (
-            extra.get("bridge_dir")
-            or os.getenv("BRIDGE_DIR", "")
-        ).strip()
+        bridge_dir = extra_or_scoped_env(extra, "bridge_dir", "BRIDGE_DIR")
         self._bridge_dir = Path(bridge_dir) if bridge_dir else None
 
         # Polling interval (global default)
         try:
-            self._poll_interval = float(
-                extra.get("poll_interval")
-                or os.getenv("BRIDGE_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL))
-            )
+            self._poll_interval = float(extra_or_scoped_env(
+                extra, "poll_interval", "BRIDGE_POLL_INTERVAL",
+                str(DEFAULT_POLL_INTERVAL)))
         except (ValueError, TypeError):
             self._poll_interval = DEFAULT_POLL_INTERVAL
 
@@ -167,10 +163,8 @@ class BridgeAdapter(BasePlatformAdapter):
         # Defaults to "hermes"; configurable via config.extra["agent_handle"]
         # or BRIDGE_AGENT_HANDLE. Shown in relay messages and the routing
         # context so the agent has one consistent identity across bridges.
-        self._agent_handle = (
-            extra.get("agent_handle")
-            or os.getenv("BRIDGE_AGENT_HANDLE", "hermes")
-        ).strip() or "hermes"
+        self._agent_handle = extra_or_scoped_env(
+            extra, "agent_handle", "BRIDGE_AGENT_HANDLE", "hermes") or "hermes"
 
         # ── Module composition (each service owns its state) ────────
         self.store = JsonStore()

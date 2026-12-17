@@ -6,10 +6,9 @@ out-of-process standalone send path.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-from .config import MAX_MESSAGE_LENGTH
+from .config import MAX_MESSAGE_LENGTH, extra_or_scoped_env, scoped_env
 from .facade import BridgeAdapter
 from .log import get_logger
 
@@ -21,18 +20,18 @@ def _build_adapter(config):
 
 
 def check_requirements() -> bool:
-    return bool(os.getenv("BRIDGE_DIR"))
+    return bool(scoped_env("BRIDGE_DIR", "", external_fallback=True))
 
 
 def validate_config(config) -> bool:
     extra = getattr(config, "extra", {}) or {}
-    return bool(extra.get("bridge_dir") or os.getenv("BRIDGE_DIR"))
+    return bool(extra_or_scoped_env(extra, "bridge_dir", "BRIDGE_DIR"))
 
 
 def _resolve_bridge_dir(pconfig) -> Path | None:
-    """Resolve the bridge directory from a PlatformConfig or env."""
+    """Resolve the bridge directory from PlatformConfig extra or scoped env."""
     extra = getattr(pconfig, "extra", {}) or {}
-    bridge_dir = extra.get("bridge_dir") or os.getenv("BRIDGE_DIR", "").strip()
+    bridge_dir = extra_or_scoped_env(extra, "bridge_dir", "BRIDGE_DIR")
     return Path(bridge_dir) if bridge_dir else None
 
 
@@ -61,15 +60,22 @@ async def _standalone_send(pconfig, chat_id, message, thread_id=None,
 
 
 def env_enablement_fn() -> dict | None:
-    """Seed PlatformConfig.extra from env vars before adapter construction."""
-    bridge_dir = os.getenv("BRIDGE_DIR", "").strip()
-    if not bridge_dir:
-        return None
-    extra = {"bridge_dir": bridge_dir}
-    poll_interval = os.getenv("BRIDGE_POLL_INTERVAL", "").strip()
-    if poll_interval:
-        extra["poll_interval"] = poll_interval
-    return extra
+    """Seed PlatformConfig.extra from profile-scoped env vars."""
+    try:
+        from gateway.platforms._shared import seed_extra_from_env
+        seed = seed_extra_from_env((
+            ("BRIDGE_DIR", "bridge_dir", None),
+            ("BRIDGE_POLL_INTERVAL", "poll_interval", None),
+        ))
+    except Exception:
+        seed = {}
+        bridge_dir = scoped_env("BRIDGE_DIR", "", external_fallback=True)
+        if bridge_dir:
+            seed["bridge_dir"] = bridge_dir
+        poll_interval = scoped_env("BRIDGE_POLL_INTERVAL", "", external_fallback=True)
+        if poll_interval:
+            seed["poll_interval"] = poll_interval
+    return seed or None
 
 
 def register(ctx):
