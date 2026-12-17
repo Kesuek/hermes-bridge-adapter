@@ -1,15 +1,13 @@
-"""Buffer mixin: the generic adaptive buffer machine.
+"""Buffer module — adaptive buffer machine and flush orchestration.
 
-Carries the BuffersMixin methods: adaptive state machine, the ONE
-buffer machine (note/render/flush + profiles) and the idle flush loop.
-Pure mixin — state stays in ``BridgeAdapter.__init__``.
+Docking point: constructor takes the host collaborator; public methods
+are the module API, private names stay for the compatibility facade.
 """
 
+from __future__ import annotations
 
-
-import json
 import asyncio
-import logging
+import json
 import math
 import time
 import uuid
@@ -17,26 +15,14 @@ from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
 from .config import BridgeConfig, _qualified_user_id
-from .funnel import gateway_accepted
 from .state import _adaptive_restore, _adaptive_snapshot, _merge_by_euid
+from .log import get_logger
+
+_log = get_logger("buffer")
 
 
-
-
-# Pinned channel: the split modules share the former flat-module
-# logger name so log records keep the ``adapter`` identity.
-logger = logging.getLogger("adapter")
-
-class BuffersMixin:
-    # ── Adaptive state machine ──────────────────────────────────────────
-
-    # Per-thread state machine: idle → active → digesting. Under high
-    # message frequency (3 messages in 30s, or 5 in 60s) the thread
-    # transitions to ``digesting`` and buffers messages instead of
-    # dispatching them one-by-one. After ``digest_interval`` (60s) the
-    # buffer is flushed as a single bundled turn. State + buffer persist
-    # in ``unified_threads.json`` so a gateway restart doesn't lose the
-    # in-flight digest window.
+class BufferMachine:
+    """BufferMachine — see module docstring."""
 
     ADAPTIVE_WINDOW_30 = 30  # seconds
     ADAPTIVE_WINDOW_60 = 60  # seconds
@@ -45,9 +31,8 @@ class BuffersMixin:
     ADAPTIVE_DIGEST_INTERVAL = 60  # seconds — flush after this
     PARSE_FAILURE_LIMIT = 3  # failed inbox parses before quarantine
     ADAPTIVE_COOLDOWN = 10  # seconds post-flush cooldown
-    # Since 2.5.0 the a2a digest moved into the a2a WRAPPER — the core no
-    # longer coalesces a2a peer traffic and the A2A_DIGEST_BRIDGES env /
-    # A2A_* class constants are gone (opt-in = running the wrapper).
+    def __init__(self, host):
+        self._host = host
 
     def _adaptive_state(self, name: str) -> dict:
         """Return the adaptive state dict for a thread, initialising it.
@@ -55,12 +40,12 @@ class BuffersMixin:
         The state lives under the thread's ``_adaptive`` key so it
         persists with the rest of the thread in ``unified_threads.json``.
         """
-        thread = self._unified_threads.get(name)
+        thread = self._host._unified_threads.get(name)
         if thread is None:
             # Defensive: callers guard with a real thread, but don't crash
             # if a message arrives for a since-deleted thread.
             thread = {}
-            self._unified_threads[name] = thread
+            self._host._unified_threads[name] = thread
         st = thread.setdefault("_adaptive", {
             "state": "idle",
             "buffer": [],
@@ -80,7 +65,7 @@ class BuffersMixin:
         (``dispatched: true``) are messages the agent already received as
         single turns — they never make a retry look already-buffered (L5).
         """
-        return self._mid_evidence(
+        return self._host._mid_evidence(
             st.get("buffer") or [], qualified_mid, name, bridge)
 
     def _mid_evidence(self, entries, qualified_mid: str, name: str = "",
@@ -111,7 +96,7 @@ class BuffersMixin:
             if stored == qualified_mid:
                 return True
             if ("~" not in stored and local and stored == local
-                    and self._legacy_mid_bridge(
+                    and self._host._legacy_mid_bridge(
                         name, entry.get("sender") or "") == bridge):
                 return True
         return False
@@ -137,12 +122,12 @@ class BuffersMixin:
         them here), so a merged second bridge makes the bare id ambiguous
         too — a wrong drop would lose a distinct message.
         """
-        thread = self._unified_threads.get(name) or {}
+        thread = self._host._unified_threads.get(name) or {}
         members = [m for m in (thread.get("members") or {}).values()
                    if isinstance(m, dict)]
         bridges = set()
         for member in members:
-            bridges |= self._member_bridges(member)
+            bridges |= self._host._member_bridges(member)
         if len(bridges) == 1:
             return next(iter(bridges))
         sender_bridges = set()
@@ -150,7 +135,7 @@ class BuffersMixin:
             addresses = [a for a in (member.get("addresses") or [])
                          if isinstance(a, dict)]
             if str(member.get("user_id") or "") == str(sender):
-                sender_bridges |= self._member_bridges(member)
+                sender_bridges |= self._host._member_bridges(member)
                 continue
             for addr in addresses:
                 if str(addr.get("user_id") or "") == str(sender):
@@ -165,7 +150,7 @@ class BuffersMixin:
         (and stays non-evidence). The rewrite is persisted with the next
         state write.
         """
-        for name, thread in self._unified_threads.items():
+        for name, thread in self._host._unified_threads.items():
             buckets = []
             st = thread.get("_adaptive") if isinstance(thread, dict) else None
             if isinstance(st, dict):
@@ -178,48 +163,10 @@ class BuffersMixin:
                     mid = entry.get("mid") if isinstance(entry, dict) else None
                     if not isinstance(mid, str) or not mid or "~" in mid:
                         continue
-                    owner = self._legacy_mid_bridge(
+                    owner = self._host._legacy_mid_bridge(
                         name, entry.get("sender") or "")
                     if owner:
                         entry["mid"] = f"{owner}~{mid}"
-
-    # ── Generic adaptive buffer machine ───────────────────────────────
-    #
-    # ONE machine for the adaptive buffering regimes (unified adaptive,
-    # silent mode) instead of scattered hand-rolled reducers. The a2a
-    # wrapper (SDK engine ``a2a_digest.py``); this machine now serves the
-    # unified-thread regimes. Each call site hands the machine a profile
-    # dict (see ``_buffer_profile_*`` below) and its own state dict; the
-    # machine owns the state transitions, the window/burst/cooldown
-    # decisions and the ONE-turn bundle rendering:
-    #
-    #   trigger:
-    #     "frequency" — ``threshold_30`` messages within ``window_30`` (or
-    #                   ``threshold_60`` within ``window_60``) flip the
-    #                   thread to digesting. The buffer doubles
-    #                   as the recent-message ledger for the counts.
-    #     "always"    — every message is buffered (mute switch).
-    #     "series"    — a message arriving <= ``serie_gap`` after the
-    #                   previous inbound opens the digest window (generic
-    #                   series capability; no in-core caller — legacy mode
-    #                   kept for v2.0.1 parity, pinned by tests via
-    #                   hand-built profiles).
-    #   window:   ``digest_until`` — flush once elapsed; sliding profiles
-    #             re-arm the window on every buffered message,
-    #             fixed for series profiles.
-    #   burst:    flush immediately at ``burst_cap`` messages (0 = off,
-    #             v2.0.1 keeps unified buffers burst-free).
-    #   cooldown: post-flush cooldown defers the NEXT flush only
-    #             — interactive single messages are never gated.
-    #   header/marker: bundle rendering — "[System: …]" for threads,
-    #             the read-only marker for silent flushes. Message text
-    #             is interpolated raw: a sender can forge a "[System: …]"
-    #             line — accepted surface in the local trust domain.
-    #
-    # Flows stay: inbox → auth → adaptive buffer → session. The machine
-    # NEVER persists (caller saves its store) and NEVER authorizes
-    # (callers gate unauthorized senders BEFORE buffering — unauthorized
-    # content is never buffered, v2.0.1 behavior).
 
     def _buffer_param(self, bridge: str, key: str, default: float) -> float:
         """Resolve one adaptive-buffer knob, v2.0.1 pattern.
@@ -236,8 +183,8 @@ class BuffersMixin:
         ``bridge_imsg_buffer_window_60`` in the manifest extra, else env
         ``BRIDGE_BUFFER_WINDOW_60``, else the given default.
         """
-        bc = self._bridge_configs.get(bridge) if bridge else None
-        extra = getattr(self, "_extra", {}) or {}
+        bc = self._host._bridge_configs.get(bridge) if bridge else None
+        extra = getattr(self._host, "_extra", {}) or {}
         if bc is None:
             # Same fallback as _is_user_allowed: honor .env-style setup
             # without a registered manifest.
@@ -249,11 +196,11 @@ class BuffersMixin:
         try:
             v = float(raw)
         except (TypeError, ValueError):
-            logger.warning("Bad buffer param %s=%r for bridge %r — using default %s",
+            _log.warning("Bad buffer param %s=%r for bridge %r — using default %s",
                            key, raw, bridge, default)
             return float(default)
         if not math.isfinite(v):
-            logger.warning("Non-finite buffer param %s=%r for bridge %r — using default %s",
+            _log.warning("Non-finite buffer param %s=%r for bridge %r — using default %s",
                            key, raw, bridge, default)
             return float(default)
         return v
@@ -275,19 +222,19 @@ class BuffersMixin:
         return {
             "trigger": "frequency",
             "ts_key": "last_msg_ts",
-            "window_30": max(1.0, self._buffer_param(
-                bridge, "buffer_window_30", float(self.ADAPTIVE_WINDOW_30))),
-            "window_60": max(1.0, self._buffer_param(
-                bridge, "buffer_window_60", float(self.ADAPTIVE_WINDOW_60))),
-            "threshold_30": max(1, int(self._buffer_param(
-                bridge, "buffer_threshold_30", self.ADAPTIVE_THRESHOLD_30))),
-            "threshold_60": max(1, int(self._buffer_param(
-                bridge, "buffer_threshold_60", self.ADAPTIVE_THRESHOLD_60))),
-            "digest_window": max(1.0, self._buffer_param(
-                bridge, "buffer_digest_window", float(self.ADAPTIVE_DIGEST_INTERVAL))),
-            "burst_cap": max(0, int(self._buffer_param(bridge, "buffer_burst_cap", 0))),
-            "cooldown": max(0.0, self._buffer_param(
-                bridge, "buffer_cooldown", self.ADAPTIVE_COOLDOWN)),
+            "window_30": max(1.0, self._host._buffer_param(
+                bridge, "buffer_window_30", float(self._host.ADAPTIVE_WINDOW_30))),
+            "window_60": max(1.0, self._host._buffer_param(
+                bridge, "buffer_window_60", float(self._host.ADAPTIVE_WINDOW_60))),
+            "threshold_30": max(1, int(self._host._buffer_param(
+                bridge, "buffer_threshold_30", self._host.ADAPTIVE_THRESHOLD_30))),
+            "threshold_60": max(1, int(self._host._buffer_param(
+                bridge, "buffer_threshold_60", self._host.ADAPTIVE_THRESHOLD_60))),
+            "digest_window": max(1.0, self._host._buffer_param(
+                bridge, "buffer_digest_window", float(self._host.ADAPTIVE_DIGEST_INTERVAL))),
+            "burst_cap": max(0, int(self._host._buffer_param(bridge, "buffer_burst_cap", 0))),
+            "cooldown": max(0.0, self._host._buffer_param(
+                bridge, "buffer_cooldown", self._host.ADAPTIVE_COOLDOWN)),
             "sliding": True,
             "serie_gap": 0.0,
             "header": "[System: {n} messages from {users} users]",
@@ -297,7 +244,7 @@ class BuffersMixin:
     def _buffer_profile_always(self, bridge: str) -> dict:
         """Silent-mode profile: buffer everything, flush as ONE
         read-only turn — the marker tells the agent never to reply."""
-        p = self._buffer_profile_frequency(bridge)
+        p = self._host._buffer_profile_frequency(bridge)
         p["trigger"] = "always"
         p["marker"] = "\n\n[Silent digest — read only, do not reply]"
         return p
@@ -378,7 +325,7 @@ class BuffersMixin:
                 pending_open = sum(1 for m in buffer if not m.get("dispatched"))
                 if (burst and pending_open >= burst
                         and now >= float(st.get("cooldown_until", 0.0) or 0.0)):
-                    return "flush", self._buffer_render(st, p, peer=peer)[0]
+                    return "flush", self._host._buffer_render(st, p, peer=peer)[0]
                 return "buffer", "flip"
             st["state"] = "active"
             if p["trigger"] != "series":
@@ -399,7 +346,7 @@ class BuffersMixin:
         pending = sum(1 for m in buffer if not m.get("dispatched"))
         burst_due = bool(burst) and pending >= burst
         if cooldown_ok and (window_due or burst_due):
-            return "flush", self._buffer_render(st, p, peer=peer)[0]
+            return "flush", self._host._buffer_render(st, p, peer=peer)[0]
         if p["sliding"]:
             # Sliding window: every buffered message re-arms the
             # flush deadline; fixed-window profiles (series) keep a hard
@@ -451,9 +398,17 @@ class BuffersMixin:
         if not st.get("buffer"):
             st["state"] = "active"
             return "", []
-        return self._buffer_render(st, p, peer=peer)
+        return self._host._buffer_render(st, p, peer=peer)
 
-    # ── Adaptive buffer flush timer ────────────────────────────────────
+
+
+class BufferService:
+    """BufferService — see module docstring."""
+
+    JOURNAL_WRITE_RETRIES = 3
+    def __init__(self, host):
+        self._host = host
+        host._flush_journal_claims = {}
 
     async def _buffer_flush_loop(self) -> None:
         """Idle flush for the adaptive buffers.
@@ -470,42 +425,29 @@ class BuffersMixin:
         stay entry-triggered (v2.0.1 semantics): their flush rides the
         next inbound message.
         """
-        while self._running:
+        while self._host._running:
             try:
                 await asyncio.sleep(5.0)
-                await self._flush_due_silent_digests()
+                await self._host._flush_due_silent_digests()
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning("Adaptive buffer flush error: %s", e)
-
-    # ── durable flush journal (crash-safe pending batch) ───────────────
-    #
-    # A rendered batch is removed from the buffer state BEFORE the agent
-    # turn completes. In-process failures re-arm (funnel/timer), but a hard
-    # crash during the dispatch leaves neither RAM nor disk. The journal
-    # persists the pending batch the moment the buffer is consumed and is
-    # cleared only after the confirmed delivery (success path) or the
-    # re-arm's own persist (failure path) — the restart replays it.
-    #
-    # The record itself lives in :class:`adapter.journal.FlushJournal`; the
-    # mixin keeps thin delegating accessors so the funnel and the timer
-    # share ONE journal implementation.
+                _log.warning("Adaptive buffer flush error: %s", e)
 
     def _journal(self):
         """The owning adapter's journal object (created on first use)."""
-        journal = self.__dict__.get("_flush_journal_obj")
+        journal = self._host.__dict__.get("_flush_journal_obj")
         if journal is None:
             from .journal import FlushJournal
-            journal = FlushJournal(self)
-            self._flush_journal_obj = journal
+            journal = FlushJournal(self._host)
+            self._host._flush_journal_obj = journal
         return journal
 
     def _flush_journal_path(self):
-        return self._journal().path()
+        return self._host._journal().path()
 
     def _flush_journal(self) -> dict:
-        return self._journal().read()
+        return self._host._journal().read()
 
     def _journal_flush(self, name: str, entries: list, window: float, bridge: str):
         """Durably record ONE rendered batch; returns its id or ``None``
@@ -518,9 +460,9 @@ class BuffersMixin:
         sweep, J8 supersession — off a bid that is still awaiting its
         dispatch.
         """
-        bid = self._journal().add(name, entries, window, bridge)
+        bid = self._host._journal().add(name, entries, window, bridge)
         if bid:
-            self._journal_claim(bid)
+            self._host._journal_claim(bid)
         return bid
 
     def _journal_pop(self, bid: "str | None") -> None:
@@ -529,43 +471,41 @@ class BuffersMixin:
         A successful disposition ends the owner chain here, so the claim is
         released with it.
         """
-        self._journal().pop(bid)
-        self._journal_transfer(bid)
+        self._host._journal().pop(bid)
+        self._host._journal_transfer(bid)
 
     def _journal_mark_delivered(self, bid: "str | None") -> bool:
         """Durably mark a handed-off batch before its record is removed."""
-        return self._journal().mark_delivered(bid)
+        return self._host._journal().mark_delivered(bid)
 
     def _journal_supersede(self, bid: "str | None") -> bool:
         """J8: retire the unowned batches this delivered batch covers."""
         if not bid:
             return False
-        return self._journal().supersede(
-            bid, skip=self._journal_claims_snapshot())
-
-    # ── per-bid ownership (spec §9.1/§11) ─────────────────────────────
+        return self._host._journal().supersede(
+            bid, skip=self._host._journal_claims_snapshot())
 
     def _journal_claims(self) -> dict:
         """The RAM claim registry ``bid → owner token`` (created lazily)."""
-        claims = self.__dict__.get("_flush_journal_claims")
+        claims = self._host.__dict__.get("_flush_journal_claims")
         if claims is None:
             claims = {}
-            self._flush_journal_claims = claims
+            self._host._flush_journal_claims = claims
         return claims
 
     def _journal_claim(self, bid: "str | None") -> None:
         """Claim a freshly journalled batch for this attempt (no await)."""
         if bid:
-            self._journal_claims()[bid] = object()
+            self._host._journal_claims()[bid] = object()
 
     def _journal_transfer(self, bid: "str | None") -> None:
         """Release the claim: the batch becomes resolvable by anyone."""
         if bid:
-            self._journal_claims().pop(bid, None)
+            self._host._journal_claims().pop(bid, None)
 
     def _journal_claims_snapshot(self) -> set:
         """The currently owned bids (a live bid is untouchable)."""
-        return set(self._journal_claims())
+        return set(self._host._journal_claims())
 
     def _resolve_unowned_batches(self, name: "str | None" = None) -> bool:
         """Resolution step/sweep: resolve UNOWNED batches into the state.
@@ -575,9 +515,9 @@ class BuffersMixin:
         the periodic sweep over every thread in the journal, in journal
         order, regardless of the thread's machine state.
         """
-        owned = self._journal_claims_snapshot()
+        owned = self._host._journal_claims_snapshot()
         try:
-            batches = self._journal().batches()
+            batches = self._host._journal().batches()
         except Exception:                       # noqa: BLE001 - best effort read
             batches = []
         scoped = [b for b in batches
@@ -585,18 +525,23 @@ class BuffersMixin:
                   and (name is None or str(b.get("name") or "") == str(name))]
         if not scoped:
             return True
-        logger.warning(
+        _log.warning(
             "resolving %d unowned flush batch(es)%s", len(scoped),
             "" if name is None else f" of thread {name!r}")
-        return self._journal().resolve(name, skip=owned)
+        return self._host._journal().resolve(name, skip=owned)
+
+    def _ensure_pending_undo_loaded(self) -> None:
+        """Initialise the lazy pending-undo list from disk once."""
+        if getattr(self._host, "_pending_dispatch_undos", None) is None:
+            self._host._pending_dispatch_undos = self._host._pending_undo_load()
 
     def _pending_undo_path(self):
-        return (self._bridge_dir / "dispatch_undo_pending.json"
-                if self._bridge_dir else None)
+        return (self._host._bridge_dir / "dispatch_undo_pending.json"
+                if self._host._bridge_dir else None)
 
     def _pending_undo_load(self) -> list:
         """Durable pending-undo entries (thread, euid); tolerant read."""
-        p = self._pending_undo_path()
+        p = self._host._pending_undo_path()
         if not p or not p.exists():
             return []
         try:
@@ -611,53 +556,53 @@ class BuffersMixin:
         return out
 
     def _pending_undo_store(self, items) -> None:
-        p = self._pending_undo_path()
+        p = self._host._pending_undo_path()
         if not p:
             return
         try:
-            self._atomic_write_json(p, [list(x) for x in items])
+            self._host._atomic_write_json(p, [list(x) for x in items])
         except Exception:                       # noqa: BLE001 - best effort
-            logger.warning("could not persist pending dispatch undos")
+            _log.warning("could not persist pending dispatch undos")
 
     def _note_pending_undo(self, name: str, euid: str) -> None:
-        pending = getattr(self, "_pending_dispatch_undos", None)
+        pending = getattr(self._host, "_pending_dispatch_undos", None)
         if pending is None:
-            pending = self._pending_dispatch_undos = []
+            pending = self._host._pending_dispatch_undos = []
         if (name, euid) not in pending:
             pending.append((name, euid))
-            self._pending_undo_store(pending)
+            self._host._pending_undo_store(pending)
 
     def _resolution_sweep(self) -> bool:
         """First duty of the buffer-flush tick (§9.1): converge orphans."""
-        if not self._resolve_unowned_batches(None):
-            self._unified_replay_failed = True
+        if not self._host._resolve_unowned_batches(None):
+            self._host._unified_replay_failed = True
             return False
         # the replay gate opens only when the journal file itself is
         # readable — a corrupt journal reads as empty batches for the
         # sweep, and the sweep alone must never lift the gate
         try:
-            self._journal().load()
+            self._host._journal().load()
         except Exception as e:                  # noqa: BLE001 - fail closed
-            logger.warning(
+            _log.warning(
                 "flush journal still unreadable after resolution sweep — "
                 "ingress and timer stay halted: %s", e)
-            self._unified_replay_failed = True
+            self._host._unified_replay_failed = True
             return False
-        self._unified_replay_failed = False
+        self._host._unified_replay_failed = False
         return True
 
     def _journal_quarantine(self):
         """The JQ sidecar of the legacy-overlap quarantine."""
-        return self._journal().quarantine()
+        return self._host._journal().quarantine()
 
     def _journal_quarantine_decide(self, qid: str, outcome: str,
                                    note: str = "") -> bool:
         """Record one operator decision (applied by the next replay)."""
-        return self._journal_quarantine().decide(qid, outcome, note)
+        return self._host._journal_quarantine().decide(qid, outcome, note)
 
     def _journal_quarantine_records(self) -> list:
         """The quarantine records on disk (diagnostics/tests)."""
-        return self._journal_quarantine().read().get("quarantined") or []
+        return self._host._journal_quarantine().read().get("quarantined") or []
 
     def _quarantine_blocks_flush(self, name: str) -> bool:
         """F08: a decided quarantine record whose apply/retire has not
@@ -665,13 +610,13 @@ class BuffersMixin:
         (the flush that would hand them off) until the decision is fully
         settled. Retries the pending decisions first; while one remains for
         this thread, the flush is skipped for this pass."""
-        journal = self._journal()
+        journal = self._host._journal()
         pending = journal.pending_decided_records(name)
         if pending is None:
             return True             # quarantined store unreadable: fail closed
         if not pending:
             return False
-        store = self._journal_quarantine()
+        store = self._host._journal_quarantine()
         try:
             records = store.load()["quarantined"]
         except Exception:                       # noqa: BLE001 - fail closed
@@ -687,16 +632,15 @@ class BuffersMixin:
         gates closed (``_unified_replay_failed``) until the journal
         converges (a successful replay or resolution sweep clears it).
         """
-        ok = bool(self._journal().replay())
+        ok = bool(self._host._journal().replay())
         if ok:
-            self._unified_replay_failed = False
+            self._host._unified_replay_failed = False
         else:
-            self._unified_replay_failed = True
-            logger.warning(
+            self._host._unified_replay_failed = True
+            _log.warning(
                 "flush-journal replay did not complete — ingress and timer "
                 "stay halted until it converges")
         return ok
-
 
     async def _flush_due_silent_digests(self) -> None:
         """Flush any silent-mode thread whose digest window has elapsed.
@@ -709,19 +653,19 @@ class BuffersMixin:
         due-window work. Owned bids (a live attempt's dispatch await) are
         never touched.
         """
-        self._resolution_sweep()
-        if (getattr(self, "_unified_state_unreadable", False)
-                or getattr(self, "_unified_replay_failed", False)):
+        self._host._resolution_sweep()
+        if (getattr(self._host, "_unified_state_unreadable", False)
+                or getattr(self._host, "_unified_replay_failed", False)):
             # F03: no dispatch work against an unreadable state (the
             # emptied buffer could never be persisted; the row stays)
             return
-        for name, thread in list(self._unified_threads.items()):
+        for name, thread in list(self._host._unified_threads.items()):
             if thread.get("mode") != "silent":
                 continue
             st = thread.get("_adaptive")
             if not st or st.get("state") != "digesting":
                 continue
-            if self._quarantine_blocks_flush(name):
+            if self._host._quarantine_blocks_flush(name):
                 continue
             # Machine timer pass: flush-on-idle with the read-only marker.
             # The profile resolves against the thread's BRIDGE (its first
@@ -729,23 +673,23 @@ class BuffersMixin:
             # govern timer flushes exactly like entry flushes.
             first_member = next(iter(thread.get("members", {}).values()), {}) or {}
             member_bridge = str(first_member.get("bridge") or "")
-            p_always = self._buffer_profile_always(member_bridge)
+            p_always = self._host._buffer_profile_always(member_bridge)
             # Resolution step of THIS attempt, before it journals material
             # (§9.1): the thread's own unowned batches land in S first. A
             # failed resolution aborts this pass; the state reference is
             # re-acquired afterwards (rollbacks restore in place, never a
             # detached dict).
-            if not self._resolve_unowned_batches(name):
-                logger.warning(
+            if not self._host._resolve_unowned_batches(name):
+                _log.warning(
                     "silent digest resolution failed for %r — pass skipped",
                     name)
                 continue
-            st = self._adaptive_state(name)
+            st = self._host._adaptive_state(name)
             # Snapshot the whole machine blob so every abort path restores
             # the exact pre-flush state (ledger copies included — render
             # prunes them with the rest of the buffer).
             pre = _adaptive_snapshot(st)
-            due = self._buffer_flush(st, p_always)
+            due = self._host._buffer_flush(st, p_always)
             if due is None:
                 continue
 
@@ -756,19 +700,19 @@ class BuffersMixin:
             # RAM (disk never changed) and SKIP this pass.
             bid = None
             if due[0]:
-                bid = self._journal_flush(name, due[1], p_always["digest_window"], member_bridge)
+                bid = self._host._journal_flush(name, due[1], p_always["digest_window"], member_bridge)
                 if bid is None:
                     _adaptive_restore(st, pre)
                     continue
-            if not self._save_unified_threads():
+            if not self._host._save_unified_threads():
                 # The emptying persist failed: the disk state was never
                 # modified and remains the authoritative copy with the
                 # entries. Restore RAM to it, drop the now-redundant batch
                 # and retry on a later tick.
                 _adaptive_restore(st, pre)
                 if bid:
-                    self._journal_pop(bid)
-                logger.warning(
+                    self._host._journal_pop(bid)
+                _log.warning(
                     "silent digest persist failed for %r — pass skipped, "
                     "buffer kept on disk", name)
                 continue
@@ -777,12 +721,12 @@ class BuffersMixin:
             # Dispatch the digest to the shared session so the agent reads
             # along. Build a MessageEvent from the thread's first member.
             try:
-                delivered = await self._dispatch_silent_digest(name, due[0])
+                delivered = await self._host._dispatch_silent_digest(name, due[0])
             except asyncio.CancelledError:
                 # Cancellation is BaseException — the generic re-arm below
                 # misses it; without this the shutdown window loses the
                 # batch (round-8 review). Re-arm, persist, THEN propagate.
-                self._silent_rearm(st, name, due[1], p_always, bid)
+                self._host._silent_rearm(st, name, due[1], p_always, bid)
                 raise
             except Exception:
                 # At-least-once: put the bundle entries back into the
@@ -791,43 +735,40 @@ class BuffersMixin:
                 # the bundle to a failed dispatch. One thread's dispatch
                 # failure must not end the sweep: the remaining due
                 # threads of this pass still dispatch (F18).
-                self._silent_rearm(st, name, due[1], p_always, bid)
+                self._host._silent_rearm(st, name, due[1], p_always, bid)
                 continue
             if not delivered:
                 # No thread/recipient/handler is NOT a positive handoff
                 # (§9.2/§9.4 row 18): the batch re-arms with a warning
                 # instead of being consumed as if it had been delivered.
-                self._silent_rearm(st, name, due[1], p_always, bid)
+                self._host._silent_rearm(st, name, due[1], p_always, bid)
                 continue
             # confirmed delivery: mark first (the durable point of no
             # return), then the J8 supersession, then remove the batch.
-            if not self._journal_mark_delivered_checked(bid):
+            if not self._host._journal_mark_delivered_checked(bid):
                 # §9.4 row 5: the handoff happened, the mark did not land.
                 # The batch stays UNMARKED and ownership transfers — the
                 # resolution owner re-merges it by euid into S (a repeated
                 # mark would be delivery evidence without a handoff).
-                self._journal_transfer(bid)
-                logger.warning(
+                self._host._journal_transfer(bid)
+                _log.warning(
                     "silent digest of %r handed off but unmarked — batch "
                     "%s kept for the resolution sweep", name, bid)
                 continue
-            self._journal_supersede(bid)
-            self._journal_pop(bid)
-
-    JOURNAL_WRITE_RETRIES = 3
+            self._host._journal_supersede(bid)
+            self._host._journal_pop(bid)
 
     def _journal_mark_delivered_checked(self, bid: "str | None") -> bool:
         """Bounded inline retries of the TF delivered mark (§9.1 P4)."""
         if not bid:
             return True
-        for attempt in range(1, self.JOURNAL_WRITE_RETRIES + 1):
-            if self._journal_mark_delivered(bid):
+        for attempt in range(1, self._host.JOURNAL_WRITE_RETRIES + 1):
+            if self._host._journal_mark_delivered(bid):
                 return True
-            logger.warning(
+            _log.warning(
                 "delivered mark for batch %s not durable (attempt %d/%d)",
-                bid, attempt, self.JOURNAL_WRITE_RETRIES)
+                bid, attempt, self._host.JOURNAL_WRITE_RETRIES)
         return False
-
 
     def _silent_rearm(self, st: dict, name: str, entries: list, p: dict,
                       bid: str = "") -> None:
@@ -837,16 +778,16 @@ class BuffersMixin:
         ONLY after a confirmed persist — a failed save keeps it for the
         resolution owner (the next tick's sweep; the replay after a
         restart)."""
-        logger.warning(
+        _log.warning(
             "Silent digest dispatch failed for %r — re-arming %d entries",
             name, len(entries), exc_info=True)
         st["buffer"] = _merge_by_euid(st.get("buffer") or [], entries)
         st["state"] = "digesting"
         st["digest_until"] = time.time() + float(p["digest_window"])
-        if self._save_unified_threads():
-            self._journal_pop(bid)
+        if self._host._save_unified_threads():
+            self._host._journal_pop(bid)
         else:
-            self._journal_transfer(bid)
+            self._host._journal_transfer(bid)
 
     async def _dispatch_silent_digest(self, name: str, bundle_text: str) -> bool:
         """Dispatch a silent digest as a MessageEvent on the shared session.
@@ -857,7 +798,7 @@ class BuffersMixin:
         accepting the event (no installed message handler): the caller
         re-arms the batch instead of consuming it.
         """
-        thread = self._unified_threads.get(name)
+        thread = self._host._unified_threads.get(name)
         if not thread:
             return False
         members = thread.get("members", {})
@@ -880,6 +821,36 @@ class BuffersMixin:
             source=source,
             raw_message={},
         )
-        await self.handle_message(event)
-        return gateway_accepted(self, event)
+        await self._host.handle_message(event)
+        return self._host._gateway_accepted(event)
+
+    def _retry_pending_dispatch_undos(self) -> None:
+        """F11: retry undo writes that failed after an aborted turn.
+
+        Without this a retry would append a second ``dispatched: true``
+        ledger copy while the failed turn's copy still sits in the buffer.
+        """
+        pending = getattr(self._host, "_pending_dispatch_undos", None)
+        if not pending:
+            return
+        remaining = []
+        for name, euid in pending:
+            if name not in self._host._unified_threads:
+                continue
+            st = self._host._adaptive_state(name)
+            buf = st.get("buffer") or []
+            keep = [
+                m for m in buf
+                if not (isinstance(m, dict) and m.get("euid") == euid
+                        and m.get("dispatched") is True)
+            ]
+            if len(keep) == len(buf):
+                continue
+            st["buffer"] = keep
+            if self._host._save_unified_threads():
+                continue
+            st["buffer"] = buf
+            remaining.append((name, euid))
+        self._host._pending_dispatch_undos = remaining
+        self._host._pending_undo_store(remaining)
 

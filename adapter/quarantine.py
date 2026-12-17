@@ -1,267 +1,224 @@
-"""Migration quarantine sidecar for the legacy replay overlap (JQ).
+"""Quarantine module — disposition and read-only query for drop classes.
 
-A journal batch whose id-less entries share their exact legacy identity
-with the thread's persisted buffer cannot be resolved from disk: "copy of
-the same occurrence" and "two genuine occurrences" look identical. The
-whole batch is quarantined here instead of being collapsed, and stays —
-neither delivered nor dropped — until an operator records a decision:
+Layer 1 (disposition). A router drop (or a drop-only rules gate) no longer
+discards a message silently: the row is archived as one complete entry
+(message header, ``reason``, ``detail`` and the row's personal log excerpt)
+under ``<bridge_dir>/quarantine/<qid>.json`` and stays analysable.
 
-* ``deliver`` — merge the record's entries as distinct occurrences (their
-  euids were stamped at quarantine time, so the identity predates the
-  decision);
-* ``adopt_as_duplicate`` — retire the record because its content is a
-  copy of identical state-side content (the explicit loss decision).
+Docking points
+--------------
+* ``Quarantine.qid_for(bridge, data) -> str`` — the deterministic, filename
+  safe entry id ``<bridge>~<local mid or row hash>``; also the row trace id.
+* ``Quarantine.store(bridge, data, envelope, reason, detail, trace_id)`` —
+  writes the entry atomically through the storage module and returns the qid.
+* ``Quarantine.query(text, requester, on_behalf_of=None) -> str`` — the
+  operator-gated query: ``list``, ``show <qid>``, ``log <qid>``. A
+  non-operator gets the exact denial text and nothing else.
 
-The store only records and retires; applying is the replay's job (the
-decision lifecycle is restart-idempotent on the persisted euids). Every
-mutation is an atomic checked write, and a corrupt file fails closed: the
-bytes are never overwritten.
+The operator gate runs first in every query, so non-operators never see
+entries or log lines. v1 is read-only analysis. The gate itself is a
+same-layer peer composed by the host (never imported here); a missing gate
+fails closed.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import time
-import uuid
+import re
+from pathlib import Path
 
-logger = logging.getLogger("adapter")
+from .config import _now_iso, _qualified_user_id
+from .contracts import Envelope
+from .log import get_logger, trace_excerpt
+from .storage import JsonStore, mkdir_private
 
-FILENAME = "unified_flush_journal_quarantine.json"
+_log = get_logger("quarantine")
 
-OUTCOMES = ("deliver", "adopt_as_duplicate")
+DENIAL_TEXT = "You are not authorized to use this module."
+USAGE_TEXT = "Usage: list | show <qid> | log <qid>"
+QUARANTINE_DIR_NAME = "quarantine"
+EXCERPT_LIMIT = 40
 
-
-class QuarantineCorrupt(RuntimeError):
-    """The quarantine file violates its schema; the bytes stay untouched."""
-
-
-def identity_key(entry, with_mid: bool = True) -> str:
-    """Canonical text of an entry's exact legacy identity tuple.
-
-    ``(mid, sender, ts)`` when the entry carries a mid (``with_mid``),
-    ``(sender, text, ts)`` otherwise — exact tuple equality, never a
-    heuristic (the operator reads the multiset, the engine never resolves
-    by content).
-    """
-    try:
-        ts = float(entry.get("ts") or 0.0)
-    except (TypeError, ValueError):
-        ts = 0.0
-    mid = entry.get("mid")
-    if with_mid and isinstance(mid, str) and mid:
-        parts = ["mid", mid, str(entry.get("sender") or ""), repr(ts)]
-    else:
-        parts = ["text", str(entry.get("sender") or ""),
-                 str(entry.get("text") or ""), repr(ts)]
-    return json.dumps(parts, ensure_ascii=False)
+_UNSAFE_QID_RE = re.compile(r"[^A-Za-z0-9._~-]")
 
 
-def qid_for(bid: str, name: str, keys) -> str:
-    """Deterministic AND collision-free quarantine id.
+class Quarantine:
+    """Quarantine store and operator-gated query — see module docstring."""
 
-    The unique batch id is part of the hash, so two DIFFERENT batches
-    with identical content derive two different ids (each quarantines as
-    its own record) while a re-run of the SAME batch re-derives its own.
-    """
-    payload = "q|" + str(bid) + "|" + str(name) + "|" + "|".join(sorted(keys))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+    def __init__(self, host, operator=None):
+        self._host = host
+        self._store = JsonStore()
+        # The operator gate is composed by the host (same-layer peer module,
+        # never imported here); a missing gate fails closed.
+        self._operator = (
+            operator if operator is not None
+            else getattr(host, "operator", None)
+        )
 
+    # ── paths and ids ─────────────────────────────────────────────────
 
-class QuarantineStore:
-    """The JQ sidecar: records awaiting a decision and recorded decisions."""
-
-    def __init__(self, owner):
-        self._owner = owner
-
-    def path(self):
-        base = self._owner._unified_path()
-        return base.with_name(FILENAME) if base else None
-
-    # ── reads ─────────────────────────────────────────────────────────
-
-    def load(self) -> dict:
-        """Read and schema-validate the sidecar; missing reads as empty."""
-        p = self.path()
-        if not p or not p.exists():
-            return {"quarantined": []}
-        try:
-            data = json.loads(p.read_text("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
-            raise QuarantineCorrupt(f"unreadable quarantine file: {e}") from e
-        return self._validate(data)
-
-    def read(self) -> dict:
-        """Best-effort read for diagnostics — never raises."""
-        try:
-            return self.load()
-        except QuarantineCorrupt as e:
-            logger.warning("Bad %s: %s", FILENAME, e)
-            return {"quarantined": []}
-
-    @classmethod
-    def _validate(cls, data) -> dict:
-        if not isinstance(data, dict):
-            raise QuarantineCorrupt("quarantine file is not an object")
-        records = data.get("quarantined")
-        if not isinstance(records, list):
-            raise QuarantineCorrupt("quarantine file carries no record list")
-        for record in records:
-            cls._validate_record(record)
-        return data
+    def _quarantine_dir(self) -> Path:
+        return self._host._bridge_dir / QUARANTINE_DIR_NAME
 
     @staticmethod
-    def _validate_record(record) -> None:
-        if not isinstance(record, dict):
-            raise QuarantineCorrupt("quarantine record is not an object")
-        for key in ("qid", "bid", "name"):
-            if not isinstance(record.get(key), str) or not record[key]:
-                raise QuarantineCorrupt(f"quarantine record carries no {key}")
-        entries = record.get("entries")
-        if not isinstance(entries, list) or not entries:
-            raise QuarantineCorrupt("quarantine record carries no entries")
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise QuarantineCorrupt("quarantine entry is not an object")
-            for key in ("sender", "text"):
-                if not isinstance(entry.get(key), str):
-                    raise QuarantineCorrupt(f"quarantine entry carries no {key}")
-            if isinstance(entry.get("ts"), bool) or not isinstance(
-                    entry.get("ts"), (int, float)):
-                raise QuarantineCorrupt("quarantine entry carries no numeric ts")
-            if not isinstance(entry.get("euid"), str) or not entry["euid"]:
-                # Stamped at quarantine time, BEFORE any decision exists.
-                raise QuarantineCorrupt("quarantine entry carries no euid")
-            if "mid" in entry and not isinstance(entry["mid"], str):
-                raise QuarantineCorrupt("quarantine entry mid is not a string")
-            if "dispatched" in entry and entry["dispatched"] is not True:
-                raise QuarantineCorrupt(
-                    "quarantine entry dispatched flag is not true")
-        overlap = record.get("overlap")
-        if not isinstance(overlap, list):
-            raise QuarantineCorrupt("quarantine record carries no overlap list")
-        for item in overlap:
-            if (not isinstance(item, list) or len(item) != 3
-                    or not isinstance(item[0], str)
-                    or isinstance(item[1], bool) or not isinstance(item[1], int)
-                    or isinstance(item[2], bool) or not isinstance(item[2], int)):
-                raise QuarantineCorrupt("quarantine overlap row is invalid")
-        record_ts = record.get("ts")
-        if isinstance(record_ts, bool) or not isinstance(record_ts, (int, float)):
-            raise QuarantineCorrupt("quarantine record carries no numeric ts")
-        decision = record.get("decision")
-        if decision is not None:
-            if not isinstance(decision, dict):
-                raise QuarantineCorrupt("quarantine decision is not an object")
-            if decision.get("outcome") not in OUTCOMES:
-                raise QuarantineCorrupt("quarantine decision outcome is unknown")
-            if not isinstance(decision.get("note"), str):
-                raise QuarantineCorrupt("quarantine decision carries no note")
-            decision_ts = decision.get("ts")
-            if isinstance(decision_ts, bool) or not isinstance(
-                    decision_ts, (int, float)):
-                raise QuarantineCorrupt(
-                    "quarantine decision carries no timestamp")
+    def _sanitize(raw: str) -> str:
+        cleaned = _UNSAFE_QID_RE.sub("_", str(raw or "")).strip(".")
+        return cleaned or "entry"
 
-    # ── mutations ─────────────────────────────────────────────────────
+    @classmethod
+    def qid_for(cls, bridge: str, data) -> str:
+        """Deterministic safe entry id for one row (also its trace id)."""
+        row = data if isinstance(data, dict) else {}
+        mid = str(row.get("id") or row.get("message_id") or "")
+        prefix = str(bridge or "unknown")
+        if mid:
+            return cls._sanitize(f"{prefix}~{mid}")
+        digest = hashlib.sha256(json.dumps(
+            [prefix, row], ensure_ascii=False, sort_keys=True, default=str,
+        ).encode("utf-8")).hexdigest()[:16]
+        return cls._sanitize(f"{prefix}~row-{digest}")
 
-    def _write(self, records) -> bool:
-        p = self.path()
-        if not p:
-            return False
-        return bool(self._owner._atomic_write_json(p, {"quarantined": records}))
+    # ── disposition ───────────────────────────────────────────────────
 
-    def add(self, bid, name, entries, overlap) -> "str | None":
-        """Quarantine ONE batch (idempotent per batch id).
-
-        Returns the record's qid, or ``None`` when the checked write did
-        not land (the caller keeps the batch in the journal and does not
-        touch the thread state). Re-adding the same batch — a re-run after
-        a crash — finds its record and is a no-op.
-        """
-        try:
-            records = self.load()["quarantined"]
-        except QuarantineCorrupt as e:
-            logger.warning("Refusing to quarantine a batch: %s", e)
-            return None
-        keys = [identity_key(entry) for entry in entries]
-        qid = qid_for(bid, name, keys)
-        if any(record.get("qid") == qid for record in records):
-            return qid
-        stamped = []
-        for entry in entries:
-            copy_entry = dict(entry)
-            if not copy_entry.get("euid"):
-                copy_entry["euid"] = uuid.uuid4().hex
-            stamped.append(copy_entry)
-        records.append({
+    def store(self, bridge, data, envelope, reason, detail,
+              trace_id=None) -> str:
+        """Archive one dropped row as a quarantine entry; returns its qid."""
+        row = data if isinstance(data, dict) else {}
+        if envelope is None:
+            envelope = Envelope.from_wrapper(bridge, row)
+        qid = self.qid_for(bridge, row)
+        sender = getattr(envelope, "sender", "") or row.get("sender", "") or ""
+        header = {
+            "bridge": bridge,
+            "sender": _qualified_user_id(bridge, sender),
+            "chat_id": getattr(envelope, "chat_id", "") or "",
+            "chat_type": getattr(envelope, "chat_type", "") or "direct",
+            "thread_id": getattr(envelope, "thread_id", None),
+            "timestamp": (
+                getattr(envelope, "received_at", "")
+                or str(row.get("timestamp") or "")
+            ),
+        }
+        excerpt = trace_excerpt(trace_id, limit=EXCERPT_LIMIT) if trace_id else []
+        entry = {
             "qid": qid,
-            "bid": str(bid),
-            "name": str(name),
-            "entries": stamped,
-            "overlap": [list(item) for item in overlap],
-            "ts": time.time(),
-            "decision": None,
-        })
-        if not self._write(records):
-            return None
+            "message_id": str(row.get("id") or row.get("message_id") or ""),
+            "header": header,
+            "reason": reason or "",
+            "detail": detail or "",
+            "log_excerpt": list(excerpt),
+            "state": "new",
+            "stored_at": _now_iso(),
+        }
+        directory = self._quarantine_dir()
+        path = directory / f"{qid}.json"
+        try:
+            mkdir_private(directory)
+        except OSError as exc:
+            _log.warning("quarantine directory not creatable (%s): %s", directory, exc)
+        if not self._store.write_atomic(path, entry):
+            _log.error("quarantine entry not written: %s", path)
+        _log.info("stored %s (reason=%s)", qid, reason)
         return qid
 
-    def decide(self, qid, outcome, note="") -> bool:
-        """RECORD an operator decision; applying is the replay's job.
+    # ── query ─────────────────────────────────────────────────────────
 
-        A recorded decision changes nothing by itself: the next replay
-        applies it per record (apply-then-retire on the persisted euids).
-        """
-        if outcome not in OUTCOMES:
-            raise ValueError(f"unknown quarantine outcome {outcome!r}")
-        try:
-            records = self.load()["quarantined"]
-        except QuarantineCorrupt as e:
-            logger.warning("Cannot record a quarantine decision: %s", e)
-            return False
-        changed = False
-        conflict = False
-        for record in records:
-            if record.get("qid") != qid:
-                continue
-            existing = record.get("decision")
-            if existing is not None:
-                # a recorded decision is never re-decided: an identical
-                # repeat is an idempotent success, a DIFFERENT outcome is
-                # a conflict (False — the first decision stays untouched)
-                if (isinstance(existing, dict)
-                        and existing.get("outcome") != outcome):
-                    conflict = True
-                continue
-            record["decision"] = {
-                "outcome": outcome, "note": str(note), "ts": time.time(),
-            }
-            changed = True
-        if conflict:
-            return False
-        if not changed:
-            return any(r.get("qid") == qid for r in records)
-        return self._write(records)
-
-    def pop(self, qid) -> bool:
-        """Retire ONE record (checked, atomic); ``True`` when it is gone."""
-        if not qid:
-            return True
-        try:
-            records = self.load()["quarantined"]
-        except QuarantineCorrupt as e:
-            logger.warning("Cannot retire a quarantine record: %s", e)
-            return False
-        remaining = [r for r in records if r.get("qid") != qid]
-        if len(remaining) == len(records):
-            return True
-        if not remaining:
-            p = self.path()
-            if not self._write([]):
-                return False
+    def _entries(self) -> list[dict]:
+        directory = self._quarantine_dir()
+        if not directory.exists():
+            return []
+        entries = []
+        for path in sorted(directory.glob("*.json")):
             try:
-                p.unlink()
-            except OSError as e:
-                logger.warning("%s unlink failed: %s", FILENAME, e)
-            return True
-        return self._write(remaining)
+                value = self._store.read(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(value, dict):
+                entries.append(value)
+        entries.sort(
+            key=lambda e: (str(e.get("stored_at") or ""), str(e.get("qid") or "")),
+            reverse=True,
+        )
+        return entries
+
+    def _load_entry(self, qid: str) -> dict | None:
+        path = self._quarantine_dir() / f"{qid}.json"
+        if not path.exists():
+            return None
+        try:
+            value = self._store.read(path)
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def query(self, text, requester, on_behalf_of=None) -> str:
+        """Operator-gated read-only query over the quarantine store."""
+        gate_owner = self._operator or getattr(self._host, "operator", None)
+        if gate_owner is None:
+            return DENIAL_TEXT
+        gate = gate_owner.require(requester, on_behalf_of=on_behalf_of)
+        if not gate.passed:
+            return DENIAL_TEXT
+        parts = str(text or "").strip().split()
+        if not parts:
+            return USAGE_TEXT
+        sub = parts[0].lower()
+        if sub == "list" and len(parts) == 1:
+            return self._format_list()
+        if sub == "show" and len(parts) == 2:
+            return self._format_show(parts[1])
+        if sub == "log" and len(parts) == 2:
+            return self._format_log(parts[1])
+        return USAGE_TEXT
+
+    def _format_list(self) -> str:
+        entries = self._entries()
+        if not entries:
+            return "No quarantine entries."
+        lines = []
+        for entry in entries:
+            header = entry.get("header") or {}
+            lines.append(
+                f"qid: {entry.get('qid', '')} | "
+                f"message_id: {entry.get('message_id', '')} | "
+                f"sender: {header.get('sender', '')} | "
+                f"reason: {entry.get('reason', '')} | "
+                f"timestamp: {header.get('timestamp', '')}"
+            )
+        return "\n".join(lines)
+
+    def _format_show(self, qid: str) -> str:
+        entry = self._load_entry(qid)
+        if entry is None:
+            return f"No quarantine entry with id '{qid}'."
+        header = entry.get("header") or {}
+        lines = [
+            f"qid: {entry.get('qid', '')}",
+            f"message_id: {entry.get('message_id', '')}",
+            "header:",
+            f"  bridge: {header.get('bridge', '')}",
+            f"  sender: {header.get('sender', '')}",
+            f"  chat_id: {header.get('chat_id', '')}",
+            f"  chat_type: {header.get('chat_type', '')}",
+            f"  thread_id: {header.get('thread_id') or ''}",
+            f"  timestamp: {header.get('timestamp', '')}",
+            f"reason: {entry.get('reason', '')}",
+            f"detail: {entry.get('detail', '')}",
+            "log:",
+        ]
+        excerpt = entry.get("log_excerpt") or []
+        if excerpt:
+            lines.extend(f"  {line}" for line in excerpt)
+        else:
+            lines.append("  (no log excerpt)")
+        return "\n".join(lines)
+
+    def _format_log(self, qid: str) -> str:
+        entry = self._load_entry(qid)
+        if entry is None:
+            return f"No quarantine entry with id '{qid}'."
+        excerpt = entry.get("log_excerpt") or []
+        if not excerpt:
+            return "(no log excerpt)"
+        return "\n".join(str(line) for line in excerpt)

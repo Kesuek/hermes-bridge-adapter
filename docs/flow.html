@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bridge-Adapter · Stage D — message flow through the modules</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2430; --line: #2a3441;
+    --text: #e6edf3; --dim: #98a6b8; --acc: #4da3ff; --acc2: #7ee0b8;
+    --warn: #d29922; --err: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --a: #4da3ff; --b: #ff9f43;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: radial-gradient(1200px 600px at 15% -10%, #162131 0%, var(--bg) 55%) fixed;
+    color: var(--text); font: 14px/1.45 var(--sans); display: flex; flex-direction: column;
+  }
+  header { padding: 14px 18px 10px; border-bottom: 1px solid var(--line); background: linear-gradient(180deg, rgba(22,27,34,.95), rgba(13,17,23,.9)); }
+  .title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+  h1 span { color: var(--acc); font-family: var(--mono); font-size: 14px; }
+  .subtitle { color: var(--dim); font-size: 12px; }
+  .controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; }
+  .control { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .control > label { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--dim); white-space: nowrap; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); flex-wrap: wrap; }
+  .seg button {
+    appearance: none; border: 0; background: transparent; color: var(--dim);
+    padding: 7px 10px; font: 12px var(--mono); cursor: pointer; display: flex; align-items: center; gap: 6px;
+    border-right: 1px solid var(--line);
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button.on { background: rgba(77,163,255,.16); color: var(--text); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot.a { background: var(--a); } .dot.b { background: var(--b); } .dot.l { background: var(--acc2); }
+  .actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  button.primary, button.ghost { font: 600 13px var(--sans); border-radius: 8px; cursor: pointer; padding: 8px 14px; display: inline-flex; align-items: center; gap: 7px; }
+  button.primary { background: var(--acc); color: #04121f; border: 1px solid var(--acc); }
+  button.primary:hover { filter: brightness(1.08); }
+  button.ghost { background: var(--panel); color: var(--text); border: 1px solid var(--line); }
+  button.ghost:hover { border-color: #3d4a5c; }
+  .speed { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--dim); }
+  input[type=range] { width: 90px; accent-color: var(--acc); }
+
+  main { flex: 1; display: flex; min-height: 0; }
+  .stage { flex: 1; min-width: 0; overflow: auto; padding: 16px 18px 22px; position: relative; }
+  .scenario-line { font-size: 12px; color: var(--dim); margin-bottom: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .scenario-line code { font-family: var(--mono); color: var(--text); background: var(--panel); padding: 2px 7px; border-radius: 5px; border: 1px solid var(--line); }
+
+  .diagram-wrap { position: relative; min-width: 900px; }
+  .diagram { display: grid; grid-template-columns: 1.15fr 1fr 0.9fr 1fr 1fr 1fr; gap: 9px; align-items: start; position: relative; z-index: 2; }
+  .col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .col h3 { margin: 0 0 2px; font: 600 10px var(--mono); letter-spacing: .9px; text-transform: uppercase; color: var(--dim); padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .node { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 6px 7px; transition: border-color .2s, box-shadow .25s, transform .25s, background .25s; min-height: 42px; }
+  .node .nm { font: 600 12px var(--mono); display: flex; align-items: center; gap: 5px; word-break: break-word; }
+  .node .ds { font-size: 9.5px; color: var(--dim); line-height: 1.28; margin-top: 2px; }
+  .node .lay { position: absolute; top: 5px; right: 6px; font: 9px var(--mono); color: #5d6b7d; }
+  .node.new { border-style: dashed; border-color: #3f5670; }
+  .node.new .nm::after { content: "new"; font: 8px var(--mono); color: var(--acc); border: 1px solid rgba(77,163,255,.4); border-radius: 3px; padding: 0 3px; margin-left: 2px; }
+  .node.hub { border-color: rgba(126,224,184,.45); background: #14231f; }
+  .node.hub .nm { color: #c8f5e3; }
+  .node.bridge { background: var(--panel2); }
+  .node.bridge.a { border-color: rgba(77,163,255,.45); }
+  .node.bridge.b { border-color: rgba(255,159,67,.45); }
+  .node.llm { background: #14231f; border-color: rgba(126,224,184,.4); }
+  .node.kernel { padding: 6px 8px; min-height: 40px; background: #121821; }
+  .node.kernel .nm { font-size: 11.5px; }
+  .node.kernel .ds { font-size: 9.5px; }
+  .node.active { border-color: var(--acc) !important; background: #18273a; box-shadow: 0 0 0 1px var(--acc), 0 0 22px rgba(77,163,255,.35); transform: translateY(-2px); }
+  .node.active.a { border-color: var(--a) !important; box-shadow: 0 0 0 1px var(--a), 0 0 22px rgba(77,163,255,.35); }
+  .node.active.b { border-color: var(--b) !important; box-shadow: 0 0 0 1px var(--b), 0 0 22px rgba(255,159,67,.35); background: #2a2118; }
+  .node.active.hub, .node.active.llm { border-color: var(--acc2) !important; box-shadow: 0 0 0 1px var(--acc2), 0 0 22px rgba(126,224,184,.3); }
+  .node.active.kernel { box-shadow: 0 0 0 1px var(--acc), 0 0 14px rgba(77,163,255,.3); transform: none; }
+  .node.visited { border-color: #3a4a60; }
+  .node { cursor: pointer; }
+  .node.selected { outline: 2px solid var(--acc); outline-offset: 2px; }
+  .info-block { padding: 11px 14px 12px; border-top: 1px solid var(--line); background: rgba(13,18,26,.6); max-height: 32%; overflow: auto; }
+  .info-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px; font-size: 10.5px; letter-spacing: .8px; text-transform: uppercase; color: var(--dim); }
+  .info-name { font-family: var(--mono); font-size: 13.5px; color: var(--acc); margin: 0 0 3px; }
+  .info-meta { font-size: 11px; color: var(--dim); margin-bottom: 6px; font-family: var(--mono); }
+  .info-text { font-size: 12.5px; color: var(--text); line-height: 1.45; }
+  .info-text code { font-family: var(--mono); font-size: 11.5px; color: #b7c4d4; }
+  .info-empty { color: var(--dim); }
+  .node.pulse { animation: pulse .45s ease; }
+  .node.rejected, .node.hub.rejected, .node.llm.rejected, .node.new.rejected, .node.visited.rejected {
+    border-color: #ff4d4d; border-width: 2px;
+    background: #3a1518;
+    box-shadow: 0 0 0 2px rgba(248,81,73,.8), 0 0 30px rgba(248,81,73,.65);
+    animation: rejectFlash .95s ease;
+    transform: translateY(-2px);
+  }
+  .node.rejected::after { content: "✕"; position: absolute; top: -9px; right: -9px; width: 20px; height: 20px; border-radius: 50%; background: #f85149; color: #fff; font: 700 13px/20px var(--mono); text-align: center; box-shadow: 0 0 14px rgba(248,81,73,.95); z-index: 8; }
+  @keyframes rejectFlash {
+    0% { background: #9c2228; box-shadow: 0 0 0 3px #ff5555, 0 0 55px 12px rgba(255,77,77,.95); transform: scale(1.07) translateY(-2px); }
+    45% { background: #6a1f22; box-shadow: 0 0 0 3px #ff4d4d, 0 0 38px 6px rgba(248,81,73,.85); transform: scale(1.03) translateY(-2px); }
+    100% { background: #3a1518; box-shadow: 0 0 0 2px rgba(248,81,73,.8), 0 0 30px rgba(248,81,73,.65); transform: translateY(-2px); }
+  }
+  .node.warned, .node.hub.warned, .node.llm.warned, .node.new.warned, .node.visited.warned {
+    border-color: #e3b341; border-width: 2px;
+    background: #33290f;
+    box-shadow: 0 0 0 2px rgba(227,179,65,.8), 0 0 30px rgba(227,179,65,.55);
+    animation: warnFlash .95s ease;
+    transform: translateY(-2px);
+  }
+  .node.warned::after { content: "⚠"; position: absolute; top: -9px; right: -9px; width: 20px; height: 20px; border-radius: 50%; background: #d29922; color: #1b1403; font: 700 13px/20px var(--mono); text-align: center; box-shadow: 0 0 14px rgba(227,179,65,.9); z-index: 8; }
+  @keyframes warnFlash {
+    0% { background: #6e5514; box-shadow: 0 0 0 3px #ffd166, 0 0 55px 12px rgba(255,209,102,.9); transform: scale(1.05) translateY(-2px); }
+    45% { background: #55420f; box-shadow: 0 0 0 3px #e3b341, 0 0 36px 6px rgba(227,179,65,.8); transform: scale(1.02) translateY(-2px); }
+    100% { background: #33290f; box-shadow: 0 0 0 2px rgba(227,179,65,.8), 0 0 30px rgba(227,179,65,.55); transform: translateY(-2px); }
+  }
+
+  @keyframes pulse { 0% { box-shadow: 0 0 0 1px var(--acc), 0 0 0 rgba(77,163,255,.6); } 100% { box-shadow: 0 0 0 1px transparent, 0 0 26px rgba(77,163,255,0); } }
+
+  .kernel-bar { margin-top: 14px; border: 1px dashed #2c3847; border-radius: 10px; padding: 8px 10px; display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; background: rgba(13,17,23,.5); }
+  .kernel-bar .bar-label { grid-column: 1 / -1; font: 600 10px var(--mono); letter-spacing: .9px; text-transform: uppercase; color: var(--dim); margin-bottom: 2px; }
+
+  svg#edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; overflow: visible; }
+  #token, .token { position: absolute; z-index: 6; left: 0; top: 0; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; display: none; align-items: center; justify-content: center; font-size: 12px; color: #04121f; background: var(--acc); box-shadow: 0 0 0 3px rgba(77,163,255,.25), 0 0 18px rgba(77,163,255,.7); pointer-events: none; will-change: transform; }
+  aside { width: 370px; min-width: 320px; border-left: 1px solid var(--line); background: rgba(22,27,34,.75); display: flex; flex-direction: column; min-height: 0; }
+  .side-block { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .step-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .step-count { font: 11px var(--mono); color: var(--dim); }
+  .step-module { font: 700 16px var(--mono); margin-top: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .layer-tag { font: 10px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; color: var(--dim); }
+  .phase-tag { font: 10px var(--mono); border: 1px solid rgba(126,224,184,.45); color: #9ce8ca; background: rgba(126,224,184,.08); border-radius: 4px; padding: 1px 6px; }
+  .step-text { color: #c3ceda; font-size: 12.5px; margin-top: 6px; }
+  .dock { margin-top: 8px; font: 11px var(--mono); color: var(--acc); background: rgba(77,163,255,.08); border: 1px solid rgba(77,163,255,.18); border-radius: 6px; padding: 5px 8px; word-break: break-word; }
+  .kernels { display: flex; gap: 5px; margin-top: 8px; flex-wrap: wrap; }
+  .chip { font: 10px var(--mono); color: var(--dim); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+  .chip.hot { color: var(--text); border-color: #3d4a5c; background: #1f2a38; }
+  .chip.rejected { color: #ffc4bf; border-color: #f85149; background: rgba(248,81,73,.14); }
+  .chip.warned { color: #ffe3a3; border-color: #d29922; background: rgba(210,153,34,.14); }
+  .log-block { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px 0 0; }
+  .log-head { padding: 0 14px 6px; display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .7px; }
+  #logstream { flex: 1; overflow: auto; padding: 0 12px 12px; font: 11px/1.5 var(--mono); }
+  .logline { padding: 3px 6px; border-left: 2px solid transparent; margin-bottom: 3px; white-space: pre-wrap; word-break: break-word; border-radius: 0 4px 4px 0; background: rgba(28,36,48,.55); }
+  .logline.debug { border-left-color: #5d6b7d; color: #9fb0c4; }
+  .logline.info { border-left-color: var(--a); color: #d7e7f7; }
+  .logline.warn { border-left-color: var(--warn); color: #f0d9a8; }
+  .logline.error { border-left-color: var(--err); color: #ffc4bf; }
+  .logline .ts { color: #5d6b7d; margin-right: 6px; }
+  .logline .lvl { font-weight: 700; }
+  .logline.phase-sep { border-left-color: var(--acc2); color: #9ce8ca; background: rgba(126,224,184,.07); font-weight: 700; }
+  .empty-hint { color: var(--dim); font-size: 12px; padding: 2px 14px 12px; }
+
+  .phase-control[hidden] { display: none; }
+  .team-state { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--dim); margin: -2px 0 10px; }
+  .team-state[hidden] { display: none; }
+  .team-state .ts-label { font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .8px; color: var(--dim); }
+  .member { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; background: var(--panel); color: var(--text); }
+  .member.a { border-color: rgba(77,163,255,.55); }
+  .member.b { border-color: rgba(255,159,67,.55); }
+  .member.llm-off { border-style: dashed; color: #6d7b8c; }
+  @media (max-width: 1180px) {
+    main { flex-direction: column; }
+    aside { width: auto; border-left: 0; border-top: 1px solid var(--line); max-height: 45vh; }
+    .actions { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="title-row">
+    <h1>Bridge-Adapter <span>// Stage D — universal target check</span></h1>
+    <span class="subtitle">router decides targets · buffer only for LLM · send only for USER · unified only membership / fan-out · every message passes commands.parse first</span>
+  </div>
+  <div class="controls">
+    <div class="control">
+      <label>Scenario</label>
+      <div class="seg" id="segScenario">
+        <button data-s="0" class="on"><span class="dot a"></span>Bridge A → unified~team</button>
+        <button data-s="1"><span class="dot b"></span>Bridge B → LLM</button>
+        <button data-s="2"><span class="dot l"></span>LLM reply → Bridge A</button>
+        <button data-s="3"><span class="dot l"></span>Unified profile → unified~team</button>
+        <button data-s="4"><span class="dot l"></span>Cron team lifecycle</button>
+        <button data-s="5"><span class="dot b"></span>Unknown sender → red gates → gateway</button>
+        <button data-s="6"><span class="dot b"></span>Router drop → quarantine → receipt</button>
+        <button data-s="7"><span class="dot l"></span>system~quarantine query (operator)</button>
+      </div>
+    </div>
+    <div class="control phase-control" id="phaseControl">
+      <label>Phase</label>
+      <div class="seg" id="segPhase">
+        <button data-p="1" class="on">P1 · create team</button>
+        <button data-p="2">P2 · cron → 1 member</button>
+        <button data-p="3">P3 · User 2 joins</button>
+        <button data-p="4">P4 · cron → both</button>
+      </div>
+    </div>
+    <div class="actions">
+      <label class="speed">Speed <input id="speed" type="range" min="0.8" max="4" step="0.1" value="1.4"><span id="speedVal">1.4×</span></label>
+      <button class="ghost" id="resetBtn">↺ Reset</button>
+      <button class="primary" id="runBtn">▶ Start</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="stage">
+    <div class="scenario-line" id="scenarioLine"></div>
+    <div class="team-state" id="teamState" hidden></div>
+
+    <div class="diagram-wrap">
+      <div class="diagram" id="diagram">
+        <div class="col">
+          <h3>Sources</h3>
+          <div class="node bridge a" id="srcA"><span class="lay">wrapper</span><div class="nm"><span class="dot a"></span>Bridge A · imsg</div><div class="ds">inbox/imsg/ · alice</div></div>
+          <div class="node bridge b" id="srcB"><span class="lay">wrapper</span><div class="nm"><span class="dot b"></span>Bridge B · talk</div><div class="ds">inbox/talk/ · bob</div></div>
+          <div class="node llm" id="srcLLM"><span class="lay">agent</span><div class="nm"><span class="dot l"></span>LLM reply</div><div class="ds">send(chat_id, …)</div></div>
+          <div class="node llm" id="srcUnified"><span class="lay">profile</span><div class="nm"><span class="dot l"></span>Unified profile</div><div class="ds">thread session · unified~team</div></div>
+        </div>
+
+        <div class="col">
+          <h3>Ingress · bridge path</h3>
+          <div class="node" id="poll"><span class="lay">L1</span><div class="nm">poll</div><div class="ds">single ingress · parsing · seen</div></div>
+          <div class="node new" id="auth"><span class="lay">L1</span><div class="nm">auth</div><div class="ds">bridge-origin only · allowed?</div></div>
+          <div class="node" id="rules"><span class="lay">L1</span><div class="nm">rules</div><div class="ds">echo · mentions (drop-only)</div></div>
+          <div class="node" id="ledger"><span class="lay">L1</span><div class="nm">ledger</div><div class="ds">dedup · canonical ids</div></div>
+          <div class="node new" id="standalone"><span class="lay">L2</span><div class="nm">standalone</div><div class="ds">cron entry · out-of-process<br>builds envelope → router</div></div>
+        </div>
+
+        <div class="col">
+          <h3>Check</h3>
+          <div class="node hub" id="commands"><span class="lay">L1</span><div class="nm">commands</div><div class="ds">parse(text) — every message<br>command? else continue ↓</div></div>
+          <div class="node new hub" id="router"><span class="lay">L1</span><div class="nm">router</div><div class="ds">resolve(target) + decide(copy)<br>USER · LLM · unified~ID · system</div></div>
+          <div class="node new" id="operator"><span class="lay">L1</span><div class="nm">operator</div><div class="ds">BRIDGE_OPERATORS · fail-closed</div></div>
+          <div class="node new" id="quarantine"><span class="lay">L1</span><div class="nm">quarantine</div><div class="ds">drop → archive + log · OP query</div></div>
+        </div>
+
+        <div class="col">
+          <h3>Fan-out</h3>
+          <div class="node new hub" id="unified"><span class="lay">L1</span><div class="nm">unified</div><div class="ds">membership only · LLM optional<br>copies to all except sender</div></div>
+          <div class="node" id="identity"><span class="lay">L1</span><div class="nm">identity</div><div class="ds">sender / member identity</div></div>
+        </div>
+
+        <div class="col">
+          <h3>Paths</h3>
+          <div class="node hub" id="buffer"><span class="lay">L1</span><div class="nm">buffer</div><div class="ds">LLM path only · adaptive</div></div>
+          <div class="node" id="journal"><span class="lay">L1</span><div class="nm">journal</div><div class="ds">flush journal · replay</div></div>
+          <div class="node" id="send"><span class="lay">L1</span><div class="nm">send</div><div class="ds">USER only · outbox checkout</div></div>
+          <div class="node" id="delivery"><span class="lay">L1</span><div class="nm">delivery</div><div class="ds">receipts · reply map per copy</div></div>
+          <div class="node" id="funnel"><span class="lay">L1</span><div class="nm">funnel</div><div class="ds">inbox transaction · settle</div></div>
+        </div>
+
+        <div class="col">
+          <h3>Delivery</h3>
+          <div class="node llm" id="llmSession"><span class="lay">core</span><div class="nm"><span class="dot l"></span>gateway</div><div class="ds">handle_message(event)</div></div>
+          <div class="node bridge a" id="outA"><span class="lay">wrapper</span><div class="nm"><span class="dot a"></span>Bridge A · out</div><div class="ds">outbox/imsg/ → alice</div></div>
+          <div class="node bridge b" id="outB"><span class="lay">wrapper</span><div class="nm"><span class="dot b"></span>Bridge B · out</div><div class="ds">outbox/talk/ → bob</div></div>
+        </div>
+      </div>
+
+      <svg id="edges" aria-hidden="true"></svg>
+      <div id="token">✉</div>
+    </div>
+
+    <div class="kernel-bar" id="kernelBar">
+      <div class="bar-label">Kernel · layer 0 — dockable from every module</div>
+      <div class="node kernel" id="log"><span class="lay">L0</span><div class="nm">log</div><div class="ds">bridgeadapter://&lt;module&gt;</div></div>
+      <div class="node kernel" id="contracts"><span class="lay">L0</span><div class="nm">contracts</div><div class="ds">Envelope · Target · Ports</div></div>
+      <div class="node kernel" id="storage"><span class="lay">L0</span><div class="nm">storage</div><div class="ds">JsonStore · mkdir_private</div></div>
+      <div class="node kernel" id="config"><span class="lay">L0</span><div class="nm">config</div><div class="ds">manifest · allowlist</div></div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="side-block">
+      <div class="step-head">
+        <span class="step-count" id="stepCount">Step 0 / 0</span>
+        <span class="chip" id="stepState">ready</span>
+        <span class="phase-tag" id="stepPhase" style="display:none"></span>
+      </div>
+      <div class="step-module" id="stepModule">—</div>
+      <div class="step-text" id="stepText">Pick a scenario, then press “Start”.</div>
+      <div class="dock" id="stepDock" style="display:none"></div>
+      <div class="kernels" id="stepKernels"></div>
+    </div>
+    <div class="info-block" id="moduleInfo">
+      <div class="info-head"><span>Module info</span><span style="font-size:10px;text-transform:none;letter-spacing:0">click any module</span></div>
+      <div class="info-name" id="infoName">—</div>
+      <div class="info-meta" id="infoMeta">Click a module box on the diagram to see what it does.</div>
+      <div class="info-text" id="infoText"><span class="info-empty">Every box is a self-contained workflow module with named docking points and private state — no module reaches into another module's state.</span></div>
+    </div>
+    <div class="log-block">
+      <div class="log-head"><span>Log stream · bridgeadapter://&lt;module&gt;</span><span id="logCount">0</span></div>
+      <div id="logstream"><div class="empty-hint">No log lines yet — module 1 (logging) tags every message with its module id.</div></div>
+    </div>
+  </aside>
+</main>
+
+<script>
+
+(() => {
+  const A = { id:'A', label:'Bridge A', service:'imsg', sender:'alice', target:'alice@example.com', addr:'imsg~alice@example.com' };
+  const B = { id:'B', label:'Bridge B', service:'talk', sender:'bob', target:'room-42', addr:'talk~room-42' };
+  const PHASE_INFO = {
+    1: { label: 'Phase 1 — create team (no LLM, 1 member)' },
+    2: { label: 'Phase 2 — cron sends → 1 member' },
+    3: { label: 'Phase 3 — User 2 joins' },
+    4: { label: 'Phase 4 — cron sends → both users' }
+  };
+  const LANE_COLORS = ['#4da3ff', '#ff9f43', '#7ee0b8', '#c084fc'];
+
+  // ── reusable step builders (all English) ───────────────────────────
+  const cmdCheck = () => ({ node: 'commands', module: 'commands', docking: 'commands.parse(text) → None',
+    text: 'Command check (every message): not a command → continue unchanged into the <code>router</code>.',
+    log: { level:'debug', msg:'not a command → pass to router' }, kernel: ['log','contracts'] });
+  const routerStep = (docking, text, msg, phase) => ({ node: 'router', module: 'router', phase, docking, text,
+    log: { level:'info', msg }, kernel: ['log','config','contracts'] });
+  const sendStep = (T, reason, phase) => ({ node: 'send', module: 'send', phase,
+    docking: 'Outbox.send(ResolvedTarget, Envelope)',
+    text: 'Target class USER → <b>send</b> does only the outbox checkout: atomic write, stage, promote, idempotency (' + reason + ').',
+    log: { level:'info', msg:'outbox checkout written (outbox/' + T.service + '/out_…json)' }, kernel: ['log','storage','contracts'] });
+  const wrapperStep = (T, outNode, phase) => ({ node: outNode, module: T.label + ' · wrapper', layer: 'delivery · transport', phase,
+    docking: 'drain: outbox/' + T.service + '/out_….json',
+    text: 'Wrapper ' + T.label + ' drains the outbox and delivers the copy to <code>' + T.target + '</code>.',
+    log: null, kernel: ['contracts'] });
+  const userPath = (T, outNode, reason, phase) => [sendStep(T, reason, phase), wrapperStep(T, outNode, phase)];
+  const llmPath = (thread, phase) => ([
+    { node: 'buffer', module: 'buffer', phase, docking: 'BufferMachine.note(state, copy)',
+      text: 'Messages to the LLM run through the buffer machine (<code>' + thread + '</code>) — adaptive/digest; only the LLM path is buffered.',
+      log: { level:'debug', msg:'LLM copy queued in buffer (thread=' + thread + ')' }, kernel: ['log','storage'] },
+    { node: 'journal', module: 'journal', phase, docking: 'FlushJournal.add(bid, entries, window, bridge)',
+      text: 'Crash protection: the batch is recorded in the durable flush journal before it leaves the state.',
+      log: { level:'info', msg:'batch recorded (thread=' + thread + ')' }, kernel: ['log','storage'] },
+    { node: 'llmSession', module: 'gateway', layer: 'delivery · gateway', phase, docking: 'buffer.flush() → handle_message(event)',
+      text: 'The flush hands the bundle to the gateway (core) as a <code>MessageEvent</code> (<code>SessionSource</code>). This session is the recipient of this copy.',
+      log: { level:'info', msg:'buffer flush → handle_message (session ' + thread + ')' }, kernel: ['log','contracts'] }
+  ]);
+  const closeSteps = () => ([
+    { node: 'delivery', module: 'delivery', docking: 'Receipts.write() · ReplyMap.register()',
+      text: 'Delivery evidence (receipt) and reply correlation are written <b>per copy</b>.',
+      log: { level:'debug', msg:'receipt written · reply map registered' }, kernel: ['log','storage'] },
+    { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1',
+      text: 'The source row closes: promote pending keys, mark the journal, unlink the inbox file last.',
+      log: { level:'info', msg:'settled F1 (copies handed over, inbox unlinked)' }, kernel: ['log','storage'] }
+  ]);
+  function inboundSteps(T, msg, phase) {
+    return [
+      { node: T.id === 'A' ? 'srcA' : 'srcB', module: T.label + ' · source', layer: 'wrapper · JSON contract', phase,
+        docking: 'inbox/' + T.service + '/' + msg,
+        text: 'Wrapper ' + T.label + ' writes the message as JSON into <code>inbox/' + T.service + '/' + msg + '</code> — the single ingress of the adapter.',
+        log: null, kernel: ['contracts'] },
+      { node: 'poll', module: 'poll', phase, docking: 'Poller.poll_once() → InboundRow',
+        text: 'The poll loop reads all registered bridges and returns the row as <code>InboundRow</code> — one logical ingress for all bridge sources.',
+        log: { level:'info', msg:'row parsed from inbox/' + T.service + '/' + msg }, kernel: ['log','contracts','storage'] },
+      { node: 'auth', module: 'auth', phase, docking: 'Auth.check(row) → GateDecision()',
+        text: 'First check “is the message allowed?” — only for bridge-origin messages: allowlist exact match for <code>' + T.addr + '</code> (fail-closed).',
+        log: { level:'info', msg:'origin=bridge sender=' + T.addr + ' allowed (allowlist exact match)' }, kernel: ['log','config','contracts'] },
+      { node: 'rules', module: 'rules', phase, docking: 'Rules.apply(row) → GateDecision()',
+        text: 'Inbound shaping: echo guard and mention gating (drop-only) — text unchanged, pass.',
+        log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
+      { node: 'ledger', module: 'ledger', phase, docking: 'Ledger.stamp_pending()',
+        text: 'Dedup: row is new → pending key; copies later get stable copy keys.',
+        log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
+      cmdCheck()
+    ];
+  }
+
+  // ── the four isolated lifecycle phases ─────────────────────────────
+  function lifecycleSteps(p) {
+    const phase = PHASE_INFO[p].label;
+    if (p === 1) {
+      return [
+        { node: 'standalone', module: 'Cron job · one-time setup', layer: 'workflow · L2', phase,
+          docking: 'standalone.deliver("/unified create team imsg~alice@example.com")',
+          text: '<b>Phase 1 — create team:</b> a cron job is created and runs its one-time setup: it opens the unified team and invites the imsg user (alice). <b>No LLM</b> is added.',
+          log: { level:'info', msg:'one-time setup command (origin=cron): /unified create team' }, kernel: ['log','contracts'] },
+        { node: 'commands', module: 'commands', layer: 'system commands · L1', phase,
+          docking: 'commands.parse(text) → Command("create")',
+          text: 'Command check hits: <code>commands.parse</code> recognizes <code>/unified create</code> (token boundary). Control command — runs once, no router.',
+          log: { level:'info', msg:'command parsed: create team (invitee imsg~alice@example.com, llm optional)' }, kernel: ['log','config'] },
+        routerStep('router.resolve("imsg~alice@example.com") → Target(scope=bridge)',
+          'The invite target is validated like every address: grammar + <code>target_format</code> against the manifest → valid USER target.',
+          'invite valid: imsg~alice@example.com → USER', phase),
+        { node: 'unified', module: 'unified', phase, docking: 'Unified.create_thread("team", members=[imsg~alice@example.com])',
+          text: '<b>Team created</b> with exactly one participant: <code>imsg~alice@example.com</code>. The LLM is not a member (LLM is optional). Bridge B (talk) is not a member yet.',
+          log: { level:'info', msg:'thread "team" created (1 member: imsg~alice@example.com; llm not a member)' }, kernel: ['log','storage'] },
+        { node: 'delivery', module: 'delivery', phase, docking: 'CommandResult stored · receipt',
+          text: 'Command result and evidence are recorded. No message is routed in this setup phase.',
+          log: { level:'debug', msg:'command result stored (thread=team, members=1)' }, kernel: ['log','storage'] }
+      ];
+    }
+    if (p === 2) {
+      return [
+        { node: 'standalone', module: 'standalone', layer: 'workflow · L2', phase,
+          docking: 'standalone.deliver(chat_id="unified~team", text="daily report")',
+          text: '<b>Phase 2 — cron run:</b> the cron job sends its message to <code>unified~team</code>. The team has one participant (alice on imsg), so that is the only recipient.',
+          log: { level:'info', msg:'cron message → unified~team (origin=cron)' }, kernel: ['log','contracts'] },
+        cmdCheck(),
+        routerStep('router.resolve("unified~team") → Target(scope=unified)',
+          'Target check: <code>unified~team</code> → expand form (internal path, no auth).',
+          'target resolved unified~team (expand)', phase),
+        { node: 'unified', module: 'unified', phase, docking: 'Unified.expand("team") → list[Copy]',
+          text: 'Fan-out: members = [<code>imsg~alice@example.com</code>]. Sender <code>cron</code> is not a member → exactly <b>1 copy</b>, addressed to imsg only.',
+          log: { level:'info', msg:'fan-out 1 copy (member: imsg~alice@example.com; sender cron excluded)' }, kernel: ['log','storage'] },
+        routerStep('router.decide(copy 1) → RouteDecision(kind="user", imsg~alice@example.com)',
+          'Copy 1: <code>imsg~alice@example.com</code> → target class USER.',
+          'copy 1 target imsg~alice@example.com → USER', phase),
+        ...userPath(A, 'outA', 'cron copy 1 to alice', phase),
+        { node: 'delivery', module: 'delivery', phase, docking: 'Receipts.write() for copy 1',
+          text: 'Receipt written for the single copy — the cron message reached the one participant (imsg).',
+          log: { level:'debug', msg:'receipt written for 1 copy (talk not a member yet)' }, kernel: ['log','storage'] }
+      ];
+    }
+    if (p === 3) {
+      return [
+        { node: 'srcB', module: 'Bridge B · source', layer: 'wrapper · JSON contract', phase,
+          docking: 'inbox/talk/msg-0201.json',
+          text: '<b>Phase 3 — join:</b> bob on Bridge B (talk) sends the system command <code>/unified join team</code>.',
+          log: null, kernel: ['contracts'] },
+        { node: 'poll', module: 'poll', phase, docking: 'Poller.poll_once() → InboundRow',
+          text: 'Poll reads the talk inbox row.',
+          log: { level:'info', msg:'row parsed from inbox/talk/msg-0201.json' }, kernel: ['log','storage'] },
+        { node: 'auth', module: 'auth', phase, docking: 'Auth.check(row) → GateDecision()',
+          text: 'Bridge-origin first check: allowlist exact match for <code>talk~room-42</code> → allowed.',
+          log: { level:'info', msg:'origin=bridge sender=talk~room-42 allowed (allowlist exact match)' }, kernel: ['log','config','contracts'] },
+        { node: 'rules', module: 'rules', phase, docking: 'Rules.apply(row)',
+          text: 'Shaping pass (no echo, no drop).',
+          log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
+        { node: 'ledger', module: 'ledger', phase, docking: 'Ledger.stamp_pending()',
+          text: 'Dedup: row is new → pending key.',
+          log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
+        { node: 'commands', module: 'commands', layer: 'system commands · L1', phase,
+          docking: 'commands.parse(text) → Command("join", ["team"])',
+          text: 'Command check hits: <code>/unified join team</code> from an authorized bridge sender → <code>commands.handle</code> (no router for the command itself).',
+          log: { level:'info', msg:'command parsed: join team' }, kernel: ['log','config'] },
+        { node: 'unified', module: 'unified', phase, docking: 'Unified.add_member("team", talk~room-42 / identity unified~bob)',
+          text: 'Unified adds the sender (resolved via <code>identity</code>) to the team: members are now [<code>imsg~alice@example.com</code>, <code>talk~room-42</code>].',
+          log: { level:'info', msg:'member talk~room-42 joined thread "team" (2 members)' }, kernel: ['log','storage'] },
+        routerStep('router.resolve("talk~room-42") → Target(scope=bridge)',
+          'The join confirmation is a normal reply to the sender → target check → USER.',
+          'target resolved talk~room-42 → USER', phase),
+        ...userPath(B, 'outB', 'join confirmation to bob', phase),
+        { node: 'delivery', module: 'delivery', phase, docking: 'Receipts.write() for confirmation',
+          text: 'Receipt written for the join confirmation. Team state is persisted with the new member.',
+          log: { level:'debug', msg:'receipt written (join confirmation, thread=team, 2 members)' }, kernel: ['log','storage'] }
+      ];
+    }
+    // Phase 4: cron sends again → two copies, routed to both targets IN PARALLEL
+    return [
+      { node: 'standalone', module: 'standalone', layer: 'workflow · L2', phase,
+        docking: 'standalone.deliver(chat_id="unified~team", text="daily report")',
+        text: '<b>Phase 4 — cron run again:</b> the same cron job sends to <code>unified~team</code> — now the team has two participants (imsg and talk).',
+        log: { level:'info', msg:'cron message → unified~team (origin=cron)' }, kernel: ['log','contracts'] },
+      cmdCheck(),
+      routerStep('router.resolve("unified~team") → Target(scope=unified)',
+        'Target check: <code>unified~team</code> → expand form.',
+        'target resolved unified~team (expand)', phase),
+      { node: 'unified', module: 'unified', phase, docking: 'Unified.expand("team") → list[Copy]',
+        text: 'Fan-out: members = [<code>imsg~alice@example.com</code>, <code>talk~room-42</code>]. Sender <code>cron</code> is not a member → <b>2 copies</b> are emitted at once — each copy is an independent message with its own target.',
+        log: { level:'info', msg:'fan-out 2 copies (members: imsg~alice@example.com, talk~room-42)' }, kernel: ['log','storage'] },
+      { fork: [
+          [ routerStep('router.decide(copy 1) → RouteDecision(kind="user", imsg~alice@example.com)',
+              'Copy 1: <code>imsg~alice@example.com</code> → target class USER.', 'copy 1 target imsg~alice@example.com → USER', phase),
+            ...userPath(A, 'outA', 'cron copy 1 to alice', phase) ],
+          [ routerStep('router.decide(copy 2) → RouteDecision(kind="user", talk~room-42)',
+              'Copy 2: <code>talk~room-42</code> → target class USER.', 'copy 2 target talk~room-42 → USER', phase),
+            ...userPath(B, 'outB', 'cron copy 2 to bob', phase) ]
+        ], from: 'unified', title: 'Fan-out: 2 copies dispatched in parallel (each has its own target path)' },
+      { node: 'delivery', module: 'delivery', phase, docking: 'Receipts.write() for 2 copies',
+        text: 'Receipts written for both copies — the cron message reached both users (imsg and talk).',
+        log: { level:'debug', msg:'receipts written for 2 copies' }, kernel: ['log','storage'] }
+    ];
+  }
+
+  // ── other flows ────────────────────────────────────────────────────
+  function stepsFor(n) {
+    // Scenario buttons are ordered by relevance; map to the internal flow ids.
+    n = ({ 0: 1, 1: 2, 2: 3, 3: 4, 5: 6, 6: 7, 7: 8 })[n] ?? n;
+    if (n === 1) { // Bridge A → unified~team (fan-out: user copy + LLM copy in parallel)
+      return [
+        ...inboundSteps(A, 'msg-0142.json'),
+        routerStep('router.resolve("unified~team") → Target(scope=unified)',
+          'Target check: <code>unified~team</code> — the only place that interprets target addresses.',
+          'target resolved unified~team (expand)'),
+        { node: 'unified', module: 'unified', docking: 'Unified.expand(thread) → list[Copy]',
+          text: 'Membership only: <code>team</code> = [imsg~alice, talk~bob, llm:agent]. Fan-out: <b>2 copies</b> in parallel (talk~bob, llm) — <b>sender unified~alice excluded</b>.',
+          log: { level:'info', msg:'fan-out 2 copies (exclude sender unified~alice)' }, kernel: ['log','storage'] },
+        { node: 'identity', module: 'identity', docking: 'Identity.resolve(bridge, sender) → unified~alice',
+          text: 'The sender is resolved to the canonical identity (<code>imsg~alice</code> → <code>unified~alice</code>) so the exclusion is clean across bridges.',
+          log: { level:'debug', msg:'sender identity resolved: unified~alice' }, kernel: ['log','storage'] },
+        { fork: [
+            [ routerStep('router.decide(copy 1) → RouteDecision(kind="user", talk~room-42)',
+                'Copy 1 — passes the target check again: <code>talk~room-42</code> → target class USER.', 'copy 1 target talk~room-42 → USER'),
+              ...userPath(B, 'outB', 'mirror copy to talk~bob') ],
+            [ routerStep('router.decide(copy 2) → RouteDecision(kind="llm", session=unified~team)',
+                'Copy 2 — target check: member <code>llm:agent</code> → target class LLM → buffer path.', 'copy 2 target llm → LLM'),
+              ...llmPath('unified~team') ]
+          ], from: 'unified', title: 'Fan-out: 2 copies dispatched in parallel (USER path + LLM path)' },
+        ...closeSteps()
+      ];
+    }
+    if (n === 2) { // Bridge B → LLM (DM)
+      return [
+        ...inboundSteps(B, 'msg-0143.json'),
+        routerStep('router.resolve("llm") → Target(scope=llm)',
+          'Target check: no unified target, address grammar yields <code>llm</code> → target class LLM.',
+          'target resolved llm → LLM'),
+        ...llmPath('talk~room-42'),
+        ...closeSteps()
+      ];
+    }
+    if (n === 3) { // LLM → Bridge A
+      return [
+        { node: 'srcLLM', module: 'LLM reply · source', layer: 'source · agent', docking: 'adapter.send(chat_id="imsg~alice@example.com")',
+          text: 'The agent replies — the message comes from the LLM (internal), skips <code>auth</code> and goes <b>straight into check</b>.',
+          log: null, kernel: ['contracts'] },
+        cmdCheck(),
+        routerStep('router.resolve("imsg~alice@example.com") → Target(scope=bridge)',
+          'Target check: <code>imsg~alice@example.com</code> → target class USER; <code>target_format</code> is validated against the manifest.',
+          'target resolved imsg~alice@example.com → USER'),
+        ...userPath(A, 'outA', 'agent reply to alice'),
+        ...closeSteps()
+      ];
+    }
+    if (n === 4) { // Unified profile → unified~team
+      return [
+        { node: 'srcUnified', module: 'Unified profile · source', layer: 'source · thread session', docking: 'unified~team send("…")',
+          text: 'The message comes from the unified profile (thread session <code>unified~team</code>, internal) — no <code>auth</code>, straight into check.',
+          log: null, kernel: ['contracts'] },
+        cmdCheck(),
+        routerStep('router.resolve("unified~team") → Target(scope=unified)',
+          'Target check: <code>unified~team</code> → expand form; members are resolved next.',
+          'target resolved unified~team (expand)'),
+        { node: 'unified', module: 'unified', docking: 'Unified.expand(team) → list[Copy]',
+          text: 'Fan-out to all participants <b>except the sender</b> (agent/LLM): 2 copies in parallel → <code>imsg~alice@example.com</code>, <code>talk~room-42</code>.',
+          log: { level:'info', msg:'fan-out 2 copies (exclude sender agent)' }, kernel: ['log','storage'] },
+        { node: 'identity', module: 'identity', docking: 'Identity.resolve_handle("unified", "agent")',
+          text: 'The sender identity (<code>agent</code>) is resolved and removed from the recipient set.',
+          log: { level:'debug', msg:'sender identity resolved: agent (excluded)' }, kernel: ['log','storage'] },
+        { fork: [
+            [ routerStep('router.decide(copy 1) → RouteDecision(kind="user", imsg~alice@example.com)',
+                'Copy 1: <code>imsg~alice@example.com</code> → target class USER.', 'copy 1 target imsg~alice@example.com → USER'),
+              ...userPath(A, 'outA', 'copy 1 to alice') ],
+            [ routerStep('router.decide(copy 2) → RouteDecision(kind="user", talk~room-42)',
+                'Copy 2: <code>talk~room-42</code> → target class USER.', 'copy 2 target talk~room-42 → USER'),
+              ...userPath(B, 'outB', 'copy 2 to bob') ]
+          ], from: 'unified', title: 'Fan-out: 2 copies dispatched in parallel' },
+        ...closeSteps()
+      ];
+    }
+    if (n === 6) {
+      // Unknown sender: both gates refuse (red), then router → gateway
+      return [
+      { node: 'srcA', module: 'Bridge A · source', layer: 'wrapper · JSON contract',
+        docking: 'inbox/imsg/msg-0302.json',
+        text: 'The <b>unknown sender</b> (stranger) sends a system command: <code>/unified identity claim imsg~victim</code> — a command with outbound side effects.',
+        log: null, kernel: ['contracts'] },
+      { node: 'poll', module: 'poll', docking: 'Poller.poll_once() → InboundRow',
+        text: 'Poll parses the row into an Envelope.',
+        log: { level:'info', msg:'row parsed from inbox/imsg/msg-0302.json (sender stranger)' }, kernel: ['log','contracts','storage'] },
+      { node: 'auth', module: 'auth', docking: 'Auth.check(envelope) → not allowed (allowed=false)',
+        text: 'Authorization predicate: <code>imsg~stranger</code> is not on the allowlist (fail-closed). <b>Warning only</b> — allowed=false, no drop: the signal warns the downstream gates, the message itself keeps flowing.',
+        warn: true,
+        log: { level:'info', msg:'origin=bridge sender=imsg~stranger unauthorized — side effects gated' }, kernel: ['log','config','contracts'] },
+      { node: 'rules', module: 'rules', docking: 'Rules.apply(row)',
+        text: 'Inbound shaping passes.',
+        log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
+      { node: 'ledger', module: 'ledger', docking: 'Ledger.stamp_pending()',
+        text: 'Dedup: row is new → pending key.',
+        log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
+      { node: 'commands', module: 'commands', layer: 'system commands · L1',
+        docking: 'commands.parse(text) → Command("identity", …) → gate: auth.is_allowed("imsg","stranger") → false → REJECTED',
+        text: '<b>Rejected at this step:</b> <code>commands.parse</code> hits, then the gate checks <code>auth.is_allowed</code> → false. The command is <b>not executed</b> (no claim code to victim, no thread change, no protocol write), no reply, pending dedupe key abandoned (no key poisoning). Red only means this step refuses — the row is <b>not swallowed</b>: the text continues as a normal message.',
+        reject: true,
+        log: { level:'error', msg:'Rejected /unified command from unauthorized sender stranger (bridge=imsg) — passing text through as a normal message' }, kernel: ['log','config'] },
+      { node: 'router', module: 'router', docking: 'router.resolve("") → Target(scope="llm") · decide → kind="llm"',
+        text: 'Even after a refused command the message passes the normal target check: default target → class <b>LLM</b>. The router stays authorization-blind.',
+        log: { level:'info', msg:'target resolved llm → LLM (auth not consulted)' }, kernel: ['log','config','contracts'] },
+      { node: 'buffer', module: 'buffer', docking: 'buffer gate: auth.is_allowed("imsg", "stranger") → false → declines',
+        text: '<b>Refused again (red):</b> the buffer gate uses the same authorization predicate — an unauthorized sender is <b>never buffered</b>; the gate declines and passes the message straight through.',
+        reject: true,
+        log: { level:'debug', msg:'unauthorized sender imsg~stranger — buffer declines, passing message straight through to the gateway' }, kernel: ['log','storage'] },
+      { node: 'llmSession', module: 'gateway', layer: 'delivery · core gate', docking: 'handle_message(event) → core authz gate',
+        text: 'Passed straight through: the event reaches the <b>core gateway</b> like any normal message. The <b>gateway gate</b> decides: pairing / decline / no turn — the adapter never pre-empts it (2.0.1 review contract).',
+        log: { level:'info', msg:'event handed to gateway (core gate decides: pairing/decline)' }, kernel: ['log','contracts'] },
+      { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1',
+        text: 'Row closes normally after the handoff: pending key promoted, inbox file unlinked — command not executed, no reply, no outbox file, no adapter drop receipt.',
+        log: { level:'info', msg:'settled F1 (row handed to gateway, inbox unlinked; refused command not executed)' }, kernel: ['log','storage'] }
+      ];
+    }
+    if (n === 7) {
+      // Router drop → quarantine archive → receipt
+      return [
+        { node: 'srcB', module: 'Bridge B · source', layer: 'wrapper · JSON contract',
+          docking: 'inbox/talk/msg-0401.json',
+          text: 'Bridge B delivers a message whose text targets an unknown system module: <code>system~unknown ping</code> — the address cannot be resolved.',
+          log: null, kernel: ['contracts'] },
+        { node: 'poll', module: 'poll', docking: 'Poller.poll_once() → InboundRow',
+          text: 'Poll parses the row into an Envelope and opens the transaction; the row trace is bound for the personal log.',
+          log: { level:'info', msg:'row parsed from inbox/talk/msg-0401.json (sender bob)' }, kernel: ['log','contracts','storage'] },
+        { node: 'auth', module: 'auth', docking: 'Auth.check(envelope) → allowed',
+          text: 'Allowlist predicate: <code>talk~bob</code> is on the allowlist → allowed=true (signal passes to the gates).',
+          log: { level:'info', msg:'origin=bridge sender=talk~bob allowed' }, kernel: ['log','config','contracts'] },
+        { node: 'rules', module: 'rules', docking: 'Rules.apply(row)',
+          text: 'Inbound shaping passes.',
+          log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
+        { node: 'ledger', module: 'ledger', docking: 'Ledger.stamp_pending()',
+          text: 'Dedup: row is new → pending key.',
+          log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
+        { node: 'commands', module: 'commands', docking: 'commands.parse(text) → None',
+          text: 'Command check: plain text (no leading <code>/</code>) → not a command, continue.',
+          log: { level:'debug', msg:'not a command → continue' }, kernel: ['log','contracts'] },
+        { node: 'router', module: 'router', docking: 'router.resolve("system~unknown") → scope drop · decide → kind="drop"',
+          text: '<b>No routable target:</b> unknown system module → disposition <code>drop</code> (<code>invalid_target</code>). The disposition is no longer a silent discard — it becomes <b>quarantine</b>.',
+          reject: true,
+          log: { level:'warn', msg:'invalid target \'system~unknown\': no system handler — disposition quarantine' }, kernel: ['log','config','contracts'] },
+        { node: 'quarantine', module: 'quarantine', layer: 'L1 · disposition (new)',
+          docking: 'Quarantine.store(bridge, data, envelope, reason, detail, trace) → qid',
+          text: '<b>Archived:</b> writes <code>quarantine/q~talk~msg-0401.json</code> — message header (bridge, qualified sender, chat, thread, timestamp), <code>reason</code>, <code>detail</code>, <b>personal log excerpt</b> (up to 40 lines from the row trace) and <code>state: new</code>.',
+          log: { level:'info', msg:'stored q~talk~msg-0401 (reason=invalid_target)' }, kernel: ['log','storage'] },
+        { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1',
+          text: 'Drop receipt is written with <code>delivered=false</code>, <code>reason=invalid_target</code> and the <code>quarantine_id</code>; pending key promoted, inbox file unlinked. No retry, no outbox.',
+          log: { level:'info', msg:'settled F1 (quarantined q~talk~msg-0401, inbox unlinked)' }, kernel: ['log','storage'] }
+      ];
+    }
+    // Operator query: system~quarantine show <qid> → full excerpt → reply via send
+    return [
+      { node: 'srcA', module: 'Bridge A · source', layer: 'wrapper · JSON contract',
+        docking: 'inbox/imsg/msg-0402.json',
+        text: 'The operator (Alice) asks the quarantine module for an entry: <code>system~quarantine show q~talk~msg-0401</code>.',
+        log: null, kernel: ['contracts'] },
+      { node: 'poll', module: 'poll', docking: 'Poller.poll_once() → InboundRow',
+        text: 'Poll parses the row into an Envelope; row trace bound.',
+        log: { level:'info', msg:'row parsed from inbox/imsg/msg-0402.json (sender alice)' }, kernel: ['log','contracts','storage'] },
+      { node: 'auth', module: 'auth', docking: 'Auth.check(envelope) → allowed',
+        text: 'Allowlist predicate: <code>imsg~alice</code> allowed=true.',
+        log: { level:'info', msg:'origin=bridge sender=imsg~alice allowed' }, kernel: ['log','config','contracts'] },
+      { node: 'rules', module: 'rules', docking: 'Rules.apply(row)',
+        text: 'Inbound shaping passes.',
+        log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
+      { node: 'ledger', module: 'ledger', docking: 'Ledger.stamp_pending()',
+        text: 'Dedup: row is new → pending key.',
+        log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
+      { node: 'commands', module: 'commands', docking: 'commands.parse(text) → None',
+        text: 'Command check: not a <code>/</code> command → continue; the <code>system~</code> address is handled by the system target gate.',
+        log: { level:'debug', msg:'not a command → continue' }, kernel: ['log','contracts'] },
+      { node: 'router', module: 'router', docking: 'router.resolve("system~quarantine") → scope system · decide → kind="system"',
+        text: 'Target check: <code>system~quarantine</code> → scope <b>system</b>, kind <b>system</b> (new scope in Stage E).',
+        log: { level:'info', msg:'target resolved system~quarantine → SYSTEM' }, kernel: ['log','config','contracts'] },
+      { node: 'operator', module: 'operator', layer: 'L1 · access (new)',
+        docking: 'Operator.require(requester=imsg~alice, on_behalf_of=alice) → allowed',
+        text: '<b>Operator gate:</b> <code>BRIDGE_OPERATORS</code> (env, fail-closed) contains <code>imsg~alice</code> → allowed. A non-operator would be answered exactly: <i>You are not authorized to use this module.</i> (LLM queries check <code>on_behalf_of</code>.)',
+        log: { level:'info', msg:'allowed requester=imsg~alice on_behalf_of=alice' }, kernel: ['log','config'] },
+      { node: 'quarantine', module: 'quarantine', layer: 'L1 · disposition (new)',
+        docking: 'Quarantine.query("show q~talk~msg-0401", …) → str',
+        text: 'Read-only lookup returns the <b>full</b> entry: message-id, message header, reason/detail and the personal log excerpt (<code>list</code>, <code>show &lt;qid&gt;</code>, <code>log &lt;qid&gt;</code>).',
+        log: { level:'info', msg:'query show q~talk~msg-0401 (operator allowed)' }, kernel: ['log','storage'] },
+      ...userPath(A, 'outA', 'quarantine answer to alice'),
+      ...closeSteps()
+    ];
+  }
+
+  const SCENARIOS = [
+    'Bridge A → unified~team (fan-out)',
+    'Bridge B → LLM (direct to the agent, through buffer)',
+    'LLM reply → Bridge A (USER delivery via send)',
+    'Unified profile → unified~team (fan-out without sender)',
+    'Cron team lifecycle',
+    'Unknown sender → commands red → router → buffer red → gateway (core decides)',
+    'Router drop → quarantine archive → drop receipt (row settles F1)',
+    'Operator queries system~quarantine → full excerpt → reply via send'
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const state = { scenario:0, phase:1, running:false, paused:false, runId:0, speed:1.4 };
+  const els = {
+    wrap: document.querySelector('.diagram-wrap'), edges: $('edges'), token: $('token'),
+    stepCount: $('stepCount'), stepModule: $('stepModule'), stepText: $('stepText'),
+    stepDock: $('stepDock'), stepKernels: $('stepKernels'), logstream: $('logstream'),
+    logCount: $('logCount'), runBtn: $('runBtn'), resetBtn: $('resetBtn'), speed: $('speed'),
+    speedVal: $('speedVal'), scenarioLine: $('scenarioLine'), stepState: $('stepState'), stepPhase: $('stepPhase'),
+    teamState: $('teamState'), phaseControl: $('phaseControl'), segPhase: $('segPhase')
+  };
+  const nodeEl = (id) => document.getElementById(id);
+  function centerOf(el) {
+    const wrap = els.wrap.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return { x: r.left - wrap.left + r.width / 2, y: r.top - wrap.top + r.height / 2 };
+  }
+  function clearMarks() {
+    document.querySelectorAll('.node.active,.node.visited,.node.pulse,.node.rejected,.node.warned').forEach(n => n.classList.remove('active','visited','pulse','rejected','warned'));
+    document.querySelectorAll('.token.extra').forEach(t => t.remove());
+    els.edges.innerHTML = '';
+    els.token.style.display = 'none';
+  }
+  function pulse(id) {
+    const el = nodeEl(id); if (!el) return;
+    el.classList.remove('pulse'); void el.offsetWidth; el.classList.add('pulse');
+    setTimeout(() => el.classList.remove('pulse'), 500);
+  }
+  function drawTrail(a, b, color, opacity) {
+    const p0 = centerOf(a), p1 = centerOf(b);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y;
+    const dist = Math.hypot(dx, dy);
+    const cx = (p0.x + p1.x) / 2;
+    const cy = Math.min(p0.y, p1.y) - Math.min(90, Math.max(18, dist * 0.18));
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', `M ${p0.x} ${p0.y} Q ${cx} ${cy} ${p1.x} ${p1.y}`);
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', color);
+    path.setAttribute('stroke-width', '1.8');
+    path.setAttribute('stroke-opacity', opacity || '0.35');
+    path.setAttribute('stroke-dasharray', '4 4');
+    els.edges.appendChild(path);
+  }
+  function bezier(p0, c, p1, t) {
+    const mt = 1 - t;
+    return { x: mt*mt*p0.x + 2*mt*t*c.x + t*t*p1.x, y: mt*mt*p0.y + 2*mt*t*c.y + t*t*p1.y };
+  }
+  const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+  async function sleepPausable(ms, runId) {
+    let left = ms;
+    while (left > 0) {
+      if (state.runId !== runId) return false;
+      while (state.paused) { if (state.runId !== runId) return false; await sleep(60); }
+      const slice = Math.min(60, left);
+      await sleep(slice); left -= slice;
+      if (state.runId !== runId) return false;
+    }
+    return true;
+  }
+  function makeToken() {
+    const t = document.createElement('div');
+    t.className = 'token extra';
+    t.textContent = '✉';
+    els.wrap.appendChild(t);
+    return t;
+  }
+  function hideToken(t) {
+    if (t === els.token) t.style.display = 'none';
+    else t.remove();
+  }
+  async function animateToken(token, prevEl, curEl, runId) {
+    if (!prevEl) { hideToken(token); return true; }
+    const p0 = centerOf(prevEl), p1 = centerOf(curEl);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y;
+    const dist = Math.hypot(dx, dy);
+    const c = { x: (p0.x + p1.x) / 2, y: Math.min(p0.y, p1.y) - Math.min(90, Math.max(18, dist * 0.18)) };
+    token.style.display = 'flex';
+    const dur = Math.max(380, dist * 1.4) / state.speed;
+    return await new Promise(resolve => {
+      let t0base = null, pausedElapsed = 0;
+      function frame(now) {
+        if (state.runId !== runId) { resolve(false); return; }
+        if (state.paused) { t0base = null; requestAnimationFrame(frame); return; }
+        if (t0base === null) t0base = now - pausedElapsed;
+        pausedElapsed = now - t0base;
+        const t = Math.min(1, pausedElapsed / dur);
+        const eased = t < .5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2) / 2;
+        const pt = bezier(p0, c, p1, eased);
+        token.style.transform = `translate(${pt.x}px, ${pt.y}px)`;
+        if (t >= 1) { resolve(true); return; }
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    });
+  }
+  function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function renderStepDetails(step, idx, total, prefix) {
+    els.stepCount.textContent = `Step ${idx + 1} / ${total}`;
+    els.stepModule.innerHTML = `${prefix ? escapeHtml(prefix) + ' · ' : ''}${escapeHtml(step.module)} <span class="layer-tag">${escapeHtml(step.layer || '')}</span>`;
+    els.stepText.innerHTML = step.text;
+    if (step.phase) { els.stepPhase.style.display = 'inline-block'; els.stepPhase.textContent = step.phase; }
+    else els.stepPhase.style.display = 'none';
+    if (step.docking) { els.stepDock.style.display = 'block'; els.stepDock.textContent = step.docking; }
+    else els.stepDock.style.display = 'none';
+    els.stepKernels.innerHTML = (step.kernel || []).map(k => `<span class="chip hot">${escapeHtml(k)}</span>`).join('');
+    els.stepState.classList.remove('hot', 'rejected', 'warned');
+    if (step.reject) {
+      els.stepState.textContent = 'rejected';
+      els.stepState.classList.add('rejected');
+    } else if (step.warn) {
+      els.stepState.textContent = 'warning';
+      els.stepState.classList.add('warned');
+    } else {
+      els.stepState.textContent = 'running';
+      els.stepState.classList.add('hot');
+    }
+  }
+  function sepLog(text) {
+    const sep = document.createElement('div');
+    sep.className = 'logline phase-sep';
+    sep.textContent = '— ' + text + ' —';
+    els.logstream.appendChild(sep);
+    els.logstream.scrollTop = els.logstream.scrollHeight;
+  }
+  let lastPhase = null;
+  function appendLog(step, prefix) {
+    if (step.phase && step.phase !== lastPhase) { lastPhase = step.phase; sepLog(step.phase); }
+    if (!step.log) { els.logstream.scrollTop = els.logstream.scrollHeight; return; }
+    const ts = new Date().toTimeString().slice(0, 8);
+    const lvl = step.log.level;
+    const modId = (step.module && /^[a-z]+$/.test(step.module)) ? step.module : step.node;
+    const line = document.createElement('div');
+    line.className = 'logline ' + lvl;
+    line.innerHTML = `<span class="ts">${ts}</span><span class="lvl">${lvl.charAt(0).toUpperCase()+lvl.slice(1)}</span>${prefix ? ' [' + escapeHtml(prefix) + ']' : ''} bridgeadapter://${modId}: ${escapeHtml(step.log.msg)}`;
+    els.logstream.appendChild(line);
+    els.logstream.scrollTop = els.logstream.scrollHeight;
+    els.logCount.textContent = els.logstream.querySelectorAll('.logline:not(.phase-sep)').length;
+    pulse('log');
+  }
+
+  async function runBranch(branch, lane, lanes, startEl, runId, stepBase, total) {
+    const color = LANE_COLORS[lane % LANE_COLORS.length];
+    const token = lane === 0 ? els.token : makeToken();
+    token.style.background = color;
+    token.style.boxShadow = `0 0 0 3px ${color}40, 0 0 18px ${color}b0`;
+    const prefix = 'copy ' + (lane + 1) + '/' + lanes;
+    let prev = startEl;
+    let i = 0;
+    for (const st of branch) {
+      if (state.runId !== runId) return false;
+      const cur = nodeEl(st.node);
+      if (cur) { cur.classList.add('active'); }
+      if (prev && cur) drawTrail(prev, cur, color, '0.5');
+      if (!(await animateToken(token, prev, cur, runId))) return false;
+      pulse(st.node);
+      renderStepDetails(st, stepBase + i, total, prefix);
+      appendLog(st, prefix);
+      for (const k of (st.kernel || [])) pulse(k);
+      prev = cur; i++;
+      if (!(await sleepPausable((lane === 0 ? 800 : 700) / state.speed, runId))) return false;
+    }
+    hideToken(token);
+    return true;
+  }
+
+  async function run() {
+    if (state.running && !state.paused) {
+      state.paused = true; els.runBtn.textContent = '▶ Resume'; els.stepState.textContent = 'paused'; return;
+    }
+    if (state.running && state.paused) {
+      state.paused = false; els.runBtn.textContent = '⏸ Pause'; els.stepState.textContent = 'running'; return;
+    }
+    reset(false);
+    const runId = ++state.runId;
+    state.running = true; state.paused = false; lastPhase = null;
+    els.runBtn.textContent = '⏸ Pause';
+    els.logstream.innerHTML = ''; els.logCount.textContent = '0';
+    const steps = state.scenario === 4 ? lifecycleSteps(state.phase) : stepsFor(state.scenario);
+    let prevEl = null;
+    let stepCount = 0;
+    for (let i = 0; i < steps.length; i++) {
+      if (state.runId !== runId) return;
+      const step = steps[i];
+      if (step.fork) {
+        sepLog(step.title || 'parallel fan-out');
+        const startEl = prevEl || nodeEl(step.from);
+        els.token.style.display = 'none';
+        pulse(step.from || 'unified');
+        const ok = await Promise.all(step.fork.map((branch, lane) =>
+          runBranch(branch, lane, step.fork.length, startEl, runId, stepCount, totalStepsFor(steps))));
+        if (!ok.every(Boolean)) return;
+        stepCount += Math.max(...step.fork.map(b => b.length));
+        while (i + 1 < steps.length && steps[i + 1].fork) i++;
+        prevEl = null;
+        continue;
+      }
+      const curEl = nodeEl(step.node);
+      document.querySelectorAll('.node.active').forEach(n => { n.classList.remove('active'); n.classList.add('visited'); });
+      if (curEl) curEl.classList.add(step.reject ? 'rejected' : (step.warn ? 'warned' : 'active'));
+      if (prevEl && curEl) {
+        drawTrail(prevEl, curEl, '#4da3ff', '0.35');
+        if (!(await animateToken(els.token, prevEl, curEl, runId))) return;
+      }
+      if (step.reject && curEl) { curEl.classList.remove('rejected'); void curEl.offsetWidth; curEl.classList.add('rejected'); }
+      else if (step.warn && curEl) { curEl.classList.remove('warned'); void curEl.offsetWidth; curEl.classList.add('warned'); }
+      else pulse(step.node);
+      renderStepDetails(step, stepCount, totalStepsFor(steps), null);
+      appendLog(step, null);
+      for (const k of (step.kernel || [])) pulse(k);
+      prevEl = curEl; stepCount++;
+      const wait = (i === steps.length - 1 ? 900 : 950) / state.speed;
+      if (!(await sleepPausable(wait, runId))) return;
+    }
+    state.running = false;
+    els.token.style.display = 'none';
+    document.querySelectorAll('.token.extra').forEach(t => t.remove());
+    els.runBtn.textContent = '↺ Again';
+    els.stepState.textContent = 'done'; els.stepState.classList.remove('hot');
+  }
+  function totalStepsFor(steps) {
+    let n = 0;
+    for (const st of steps) n += st.fork ? Math.max(...st.fork.map(b => b.length)) : 1;
+    return n;
+  }
+
+  function reset(clearPanel = true) {
+    state.runId++;
+    state.running = false; state.paused = false; lastPhase = null;
+    els.runBtn.textContent = '▶ Start';
+    hideToken(els.token);
+    clearMarks();
+    if (clearPanel) {
+      els.stepCount.textContent = 'Step 0 / 0';
+      els.stepModule.textContent = '—';
+      els.stepText.innerHTML = 'Pick a scenario, then press “Start”.';
+      els.stepDock.style.display = 'none';
+      els.stepKernels.innerHTML = '';
+      els.stepPhase.style.display = 'none';
+      els.stepState.textContent = 'ready';
+      els.logstream.innerHTML = '<div class="empty-hint">No log lines yet — module 1 (logging) tags every message with its module id.</div>';
+      els.logCount.textContent = '0';
+    }
+  }
+
+  function renderTeamState() {
+    if (state.scenario !== 4) { els.teamState.hidden = true; return; }
+    els.teamState.hidden = false;
+    const members = state.phase >= 3 ? ['a', 'b'] : ['a'];
+    const chips = [];
+    if (members.includes('a')) chips.push('<span class="member a">imsg~alice@example.com</span>');
+    if (members.includes('b')) chips.push('<span class="member b">talk~room-42</span>');
+    chips.push('<span class="member llm-off">llm: not a member (optional)</span>');
+    els.teamState.innerHTML = `<span class="ts-label">Unified team “team”</span> ${chips.join('')} <span class="ts-label">· ${members.length} member${members.length > 1 ? 's' : ''}</span>`;
+    els.phaseControl.hidden = false;
+  }
+
+  function updateScenarioLine() {
+    if (state.scenario === 4) {
+      const steps = lifecycleSteps(state.phase);
+      els.scenarioLine.innerHTML = `<code>${escapeHtml(PHASE_INFO[state.phase].label)}</code> · <span>${totalStepsFor(steps)} steps</span> · <span>isolated phase flow: cron starts at standalone → commands.parse → router</span>`;
+      renderTeamState();
+      return;
+    }
+    els.phaseControl.hidden = true;
+    els.teamState.hidden = true;
+    const steps = stepsFor(state.scenario);
+    els.scenarioLine.innerHTML = `Scenario: <code>${escapeHtml(SCENARIOS[state.scenario])}</code> · <span>${totalStepsFor(steps)} steps</span> · <span>every message → commands.parse → router · auth only for bridge-origin</span>`;
+  }
+
+  $('segScenario').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-s]'); if (!btn) return;
+    state.scenario = parseInt(btn.dataset.s, 10);
+    [...e.currentTarget.children].forEach(b => b.classList.toggle('on', b === btn));
+    reset(); updateScenarioLine();
+  });
+  $('segPhase').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-p]'); if (!btn) return;
+    state.phase = parseInt(btn.dataset.p, 10);
+    [...e.currentTarget.children].forEach(b => b.classList.toggle('on', b === btn));
+    reset(); updateScenarioLine();
+  });
+  els.runBtn.addEventListener('click', run);
+  els.resetBtn.addEventListener('click', () => reset());
+  els.speed.addEventListener('input', () => {
+    state.speed = parseFloat(els.speed.value);
+    els.speedVal.textContent = state.speed.toFixed(1) + '×';
+  });
+
+  const MODULE_INFO = {"srcA": ["Bridge A · imsg — wrapper", "source wrapper (out-of-process) · imsg", "Bridge wrapper half for iMessage. Watches the shared-inbox contract: writes each inbound message as a JSON row into <code>inbox/imsg/msg-*.json</code> and polls <code>outbox/imsg/</code> for outgoing JSON rows to send. Contains no routing, auth or storage logic — that all lives in the adapter modules.", "Docking: inbox/outbox JSON contract, receipt files."], "srcB": ["Bridge B · talk — wrapper", "source wrapper (out-of-process) · talk", "Bridge wrapper half for Nextcloud Talk. Same JSON contract as Bridge A, different channel. A bridge only sees inbox/outbox; it never calls adapter code directly.", "Docking: inbox/outbox JSON contract."], "srcLLM": ["LLM reply — agent", "agent side · source", "An LLM session (the Hermes agent) writing an outbound message into the adapter. Origin=<code>llm</code>: internal, so no bridge allowlist check. The message enters through the same parse → router path as everything else; target <code>imsg~alice</code> → USER path → send module.", "Docking: adapter.deliver() / message API."], "srcUnified": ["Unified profile — profile", "profile source · thread session", "A unified thread (group) session — the agent working inside a unified team thread. Messages from here are internal (origin=unified); they still pass <code>commands.parse</code> and the router like every message.", "Docking: unified thread context, origin=unified."], "poll": ["poll — ingress", "L1 · ingress · bridge path", "Watches every bridge <code>inbox/</code>, parses JSON rows into an immutable <code>Envelope</code>, and opens the per-row transaction (dedupe/ledger staging). Single ingress for all bridge-origin messages.", "Docking: <code>Poller.poll_once() → InboundRow</code>; kernel: log, contracts, storage."], "auth": ["auth — bridge-origin authorization predicate", "L1 · authorization (new)", "Exact-qualified allowlist predicate for bridge-origin senders (<code>&lt;bridge&gt;~&lt;sender&gt;</code>, fail-closed). It is a <b>signal only</b>: <code>Auth.check(envelope) → allowed/not allowed</code>. Unauthorized messages are not dropped here; the signal warns the side-effect gates (commands, relay, protokoll, buffer). Core gateway remains the authority for the normal path (pairing/decline).", "Docking: <code>Auth.check(envelope) → GateDecision</code>, <code>Auth.is_allowed(bridge, sender) → bool</code>."], "rules": ["rules — inbound shaping", "L1 · shaping", "Applies configured inbound shaping rules (mention stripping, prefix/suffix normalization, drop-only rules) to the row text before command parsing and routing. Pure transform, no state of its own beyond config.", "Docking: <code>Rules.apply(row)</code>; kernel: log, config."], "ledger": ["ledger — dedupe & canonical ids", "L1 · dedupe", "Deduplication and identity bookkeeping: stamps a pending key for a new row, recognises duplicate rows/ids, keeps the dedupe map and the durable dispatched ids in storage. Prevents the same row being processed twice.", "Docking: <code>Ledger.stamp_pending()</code>, dedupe lookup/confirm; kernel: log, storage."], "standalone": ["standalone — cron / out-of-process ingress", "L2 · system ingress (new)", "Out-of-process entry for cron jobs and system scripts: composes config + storage + router + send itself (no adapter process) to build an <code>Envelope</code> with origin <code>cron</code>/<code>system</code>, parse commands, resolve the target and deliver. Internal origin → no allowlist check.", "Docking: <code>Standalone.deliver(chat_id, message, thread_id=None)</code>; replaces the old duplicate outbox write in the plugin."], "commands": ["commands — system commands", "L1 · control plane (new)", "Detects and executes adapter control commands (<code>/unified</code> / <code>/u</code>: create, ?, invite, join, leave, identity, mode, status, stats …). Detection is token-bounded: <code>commands.parse(text)</code> matches <code>^/(unified|u)(\\s|$)</code> — <code>/unifiedfoo</code> is not a command. Runs before the router for every message. Authorized senders: executed, row handled, never reaches the gateway. Unauthorized: command is <b>not executed</b> (no reply, no side effects, dedupe key abandoned) and the text falls through as a normal message.", "Docking: <code>parse(text) → Command | None</code>, <code>handle(command, ctx)</code>."], "router": ["router — target grammar & validation", "L1 · target check (new)", "The only place that interprets target addresses: bridge target (<code>&lt;bridge&gt;~&lt;id&gt;</code>, bridge known + <code>target_format</code>), <code>unified~&lt;name&gt;</code>, <code>llm</code>/empty, else drop with <code>invalid_target</code>. Two docking points: <code>resolve(target) → Target</code> and <code>decide(copy) → RouteDecision(kind: user | llm | unified | drop)</code>. Authorization-blind: it never checks who is allowed.", "Docking: <code>resolve(target)</code>, <code>decide(copy)</code>."], "unified": ["unified — membership & fan-out", "L1 · groups (new scope)", "Membership management for unified threads (users + optional LLM) and fan-out: <code>expand(thread, sender)</code> creates one copy per member <b>except the sender</b>; copies are delivered in parallel (<code>asyncio.gather</code>). LLM is optional and never added automatically. Holds thread state; no target grammar, no sending itself.", "Docking: <code>expand(thread, sender)</code>, membership API; state: unified_threads.json."], "identity": ["identity — sender / member identity", "L1 · identity", "Resolves and formats sender identities and member keys across bridges (<code>&lt;bridge&gt;~&lt;id&gt;</code> qualified form vs. member keys), used by unified membership, claims and routing.", "Docking: identity helpers, claim state."], "buffer": ["buffer — LLM-path bundling", "L1 · LLM path only", "Only for the LLM target path: bundles rapid inbound messages per thread (modes silent / participant / adaptive, digest windows, burst caps) into one journal batch before flushing to the gateway. <b>Never buffers an unauthorized sender</b>: the buffer gate checks <code>auth.is_allowed</code> and declines — the message passes straight through to the gateway.", "Docking: buffer gate, <code>journal flush</code>; state: adaptive state in unified_threads.json."], "journal": ["journal — flush journal & replay", "L1 · durability", "Durable batch journal for buffered LLM messages: records each batch so a crash or restart can replay it; tracks dispatch/replay state per thread and hands batches to the gateway on flush.", "Docking: <code>journal flush → handle_message</code>; state: journal files."], "send": ["send — USER outbound checkout", "L1 · outbound (USER only)", "The outbox checkout for USER targets: writes the message into the bridge <code>outbox/&lt;bridge&gt;</code> via write → stage → promote → wrapper handoff. No target parsing, no unified multicast, no target_format checks — it receives an already-resolved target.", "Docking: <code>send(ResolvedTarget, payload)</code>; writes outbox JSON."], "delivery": ["delivery — receipts & reply map", "L1 · settlement", "Writes per-copy delivery receipts (delivered / reason) and maintains the reply map (bridge message id ↔ agent session reply) so outbound answers find their origin.", "Docking: receipt writer, reply map; kernel: log, storage."], "funnel": ["funnel — inbox transaction / settle", "L1 · transaction", "Owns the per-row inbox transaction (F1–F6): stages dedupe/ledger pending keys, settles on a positive handoff (promote keys, unlink inbox row), aborts on failure so the row is retried. Decides whether a row counts as handed off (incl. the gateway acceptance flag).", "Docking: <code>InboxTransaction.settle()</code>; kernel: log, storage."], "llmSession": ["gateway (core) — message handoff", "L1 · delivery → core gateway", "The core Hermes gateway: receives the final <code>MessageEvent</code> via <code>handle_message(event)</code>. Its own authz gate decides what happens next (turn, pairing, decline) — the adapter never pre-empts that decision. Bridge-origin messages that are unauthorized arrive here like any other message.", "Docking: <code>handle_message(event)</code> → core gateway gate."], "outA": ["Bridge A · out — wrapper", "sink wrapper (out-of-process) · imsg", "The iMessage wrapper half that picks up <code>outbox/imsg/*.json</code> rows written by the send module, delivers them to the channel and writes the receipt back.", "Docking: outbox JSON + receipt files."], "outB": ["Bridge B · out — wrapper", "sink wrapper (out-of-process) · talk", "The Talk wrapper half that picks up <code>outbox/talk/*.json</code> rows from the send module and delivers them to the channel.", "Docking: outbox JSON + receipt files."], "log": ["log — module 1: logging", "L0 · kernel · dockable everywhere", "Logging module: every module logs through <code>get_logger('&lt;module&gt;')</code>. Labels carry the module URI, e.g. <code>Error bridgeadapter://send: failed, wrapper timeout</code>. Sinks: file sink, journal sink (JSONL), stdlib sink (caplog-compatible); sinks are fail-soft (a broken sink never breaks the flow).", "Docking: <code>get_logger(module_id)</code>, sinks (FileSink, JournalSink, StdlibSink)."], "contracts": ["contracts — data contracts", "L0 · kernel", "Shared data types and ports: immutable <code>Envelope</code> (with opaque <code>raw</code> JSON), <code>Target</code>, <code>Copy</code>, <code>RouteDecision</code>, <code>GateDecision</code>, docking protocols. Read-only value objects — no module owns state here.", "Docking: <code>Envelope</code>, <code>Target</code>, <code>Copy</code>, <code>RouteDecision</code>, <code>GateDecision</code>."], "storage": ["storage — state file store", "L0 · kernel", "Filesystem storage seam: atomic JSON writes (temp + rename), directory creation with private modes, state file loading. All persistent module state (threads, dedupe map, pending claims, journal) is written through this module.", "Docking: <code>JsonStore</code> atomic read/write; owns file permissions."], "operator": ["operator — operator gate", "L1 · access (new)", "Privileged-read gate for system modules: reads <code>BRIDGE_OPERATORS</code> from the environment (comma-separated exact-qualified ids <code>&lt;bridge&gt;~&lt;id&gt;</code>) at call time; fail-closed (unset/empty/whitespace → nobody, malformed entries grant nothing, never raises). Effective requester by origin: bridge → the requester itself; LLM → <code>on_behalf_of</code> (denied when absent); cron/system → internal allowed. Logs every decision as <code>bridgeadapter://operator: allowed|denied requester=… on_behalf_of=…</code>.", "Docking: <code>is_operator(qualified_id) → bool</code>, <code>require(requester, on_behalf_of=None) → GateDecision</code>."],
+  "quarantine": ["quarantine — drop disposition & query", "L1 · disposition (new)", "Replaces the silent drop: <code>store(...)</code> archives the complete row under <code>quarantine/&lt;qid&gt;.json</code> — message header (bridge, qualified sender, chat, thread, timestamp), message-id, <code>reason</code>, <code>detail</code>, the row's <b>personal log excerpt</b> (up to 40 lines from the log trace) and <code>state: new</code>; the drop receipt carries the <code>quarantine_id</code>; the row still settles F1. <code>query(text, requester, on_behalf_of)</code> is operator-gated: non-operators get exactly <i>You are not authorized to use this module.</i>; operators get <code>list</code>, <code>show &lt;qid&gt;</code> (full header + log) and <code>log &lt;qid&gt;</code>. Reachable via target <code>system~quarantine</code> (bridge reply via USER/send) or the LLM hook <code>system_query(text, on_behalf_of)</code>.", "Docking: <code>store(...) → qid</code>, <code>query(text, requester, on_behalf_of=None) → str</code>, <code>qid_for(bridge, data)</code>."],
+  "config": ["config — manifest & allowlist", "L0 · kernel", "Configuration seam: bridge manifests (<code>target_format</code>, capabilities), per-bridge extras, and the allowlist check predicate <code>is_user_allowed(bridge, qualified_id)</code> (including fail-closed semantics used by auth).", "Docking: <code>BridgeConfig</code>, <code>is_user_allowed()</code>, manifest loader."]};
+  function selectModule(id) {
+    const infoMod = MODULE_INFO[id];
+    document.querySelectorAll('.node.selected').forEach(n => n.classList.remove('selected'));
+    const node = document.getElementById(id);
+    if (node) node.classList.add('selected');
+    const nameEl = document.getElementById('infoName');
+    const metaEl = document.getElementById('infoMeta');
+    const textEl = document.getElementById('infoText');
+    if (!infoMod) {
+      nameEl.textContent = id;
+      metaEl.textContent = '';
+      textEl.innerHTML = '<span class="info-empty">No description available for this box.</span>';
+      return;
+    }
+    nameEl.textContent = infoMod[0];
+    metaEl.innerHTML = infoMod[1] + ' · ' + infoMod[3];
+    textEl.innerHTML = infoMod[2];
+  }
+  document.querySelectorAll('.node').forEach(n => {
+    n.addEventListener('click', () => selectModule(n.id));
+  });
+
+  els.speedVal.textContent = state.speed.toFixed(1) + '×';
+  updateScenarioLine();
+})();
+
+</script>
+</body>
+</html>

@@ -1,45 +1,49 @@
-"""Unified threads mixin.
+"""Unified module — unified thread store, membership management and fan-out.
 
-Carries the UnifiedMixin methods: thread/identity/active/paused/claims
-state files, member + relay infra, ``/unified`` command handlers and
-the protokoll lifecycle. Pure mixin — state stays in
-``BridgeAdapter.__init__`` (processing.py).
+Docking point: constructor takes the host collaborator; public methods
+are the module API, private names stay for the compatibility facade.
+
+Fan-out expands a thread into one ``Copy`` per member except the sender;
+copy-key durability helpers (introduced with the former relay module)
+live here because they protect the copy keys.
 """
 
-
+from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
-import logging
 import os
-import secrets
 import time
 import uuid
 from pathlib import Path
-from .config import _mkdir_private, _now_iso
+from .config import _now_iso
+from .contracts import Copy, Envelope, Target
 from .state import (
-    StateCorrupt,
-    _migrate_unified_state,
-    _migrated_copy,
-    load_unified_state,
+    StateCorrupt, _adaptive_restore, _adaptive_snapshot,
+    _migrate_unified_state, _migrated_copy, load_unified_state,
 )
+from .log import get_logger
+
+_log = get_logger("unified")
 
 
-
-
-# Pinned channel: the split modules share the former flat-module
-# logger name so log records keep the ``adapter`` identity.
-logger = logging.getLogger("adapter")
-
-class UnifiedMixin:
-    # ── Unified threads ────────────────────────────────────────
+class UnifiedStore:
+    """UnifiedStore — see module docstring."""
 
     UNIFIED_MODES = ("participant", "reactive", "off", "silent", "protokoll")
 
+    def __init__(self, host):
+        self._host = host
+        host._unified_threads = {}
+        host._unified_state_unreadable = False
+        host._active_threads = {}
+        host._paused_threads = {}
+
     def _unified_path(self) -> Path:
         """Path to the unified_threads.json persistence file."""
-        return self._bridge_dir / "unified_threads.json" if self._bridge_dir else Path()
+        return self._host._bridge_dir / "unified_threads.json" if self._host._bridge_dir else Path()
 
     def _load_unified_threads(self) -> None:
         """Load unified threads from ``unified_threads.json`` (W3, fail closed).
@@ -58,17 +62,16 @@ class UnifiedMixin:
         converge even when the state file itself was never written (the
         journal is then the sole durable copy).
         """
-        self._unified_threads = {}
-        self._unified_state_unreadable = False
-        self._migration_stamped_euids = set()
-        if getattr(self, "_pending_dispatch_undos", None) is None:
-            self._pending_dispatch_undos = self._pending_undo_load()
-        p = self._unified_path() if self._bridge_dir else None
+        self._host._unified_threads = {}
+        self._host._unified_state_unreadable = False
+        self._host._migration_stamped_euids = set()
+        self._host._ensure_pending_undo_loaded()
+        p = self._host._unified_path() if self._host._bridge_dir else None
         try:
-            self._unified_threads = load_unified_state(p)
+            self._host._unified_threads = load_unified_state(p)
         except StateCorrupt as e:
-            self._unified_state_unreadable = True
-            logger.error(
+            self._host._unified_state_unreadable = True
+            _log.error(
                 "unified_threads.json is unreadable or corrupt — bytes kept "
                 "untouched, state writes refused, journal replay skipped: %s",
                 e)
@@ -81,29 +84,29 @@ class UnifiedMixin:
         # valid document must fail BEFORE any state or journal mutation
         # (W3 / N7): validate the full migration on a copy first.
         try:
-            _migrated_copy(self._unified_threads)
+            _migrated_copy(self._host._unified_threads)
         except StateCorrupt as e:
-            self._unified_state_unreadable = True
-            logger.error(
+            self._host._unified_state_unreadable = True
+            _log.error(
                 "unified_threads.json cannot be migrated to the current "
                 "schema — state writes refused: %s", e)
             return
-        self._migrate_legacy_mids()
+        self._host._migrate_legacy_mids()
         # The replay's own state write is the file's first persist in this
         # path: it must already store the migrated target schema (N7).
-        self._unified_migrate_on_save = True
+        self._host._unified_migrate_on_save = True
         try:
-            self._replay_flush_journal()  # restart replay (crash-safe pending batch)
+            self._host._replay_flush_journal()  # restart replay (crash-safe pending batch)
         finally:
-            self._unified_migrate_on_save = False
-        self._migration_stamped_euids = set()
+            self._host._unified_migrate_on_save = False
+        self._host._migration_stamped_euids = set()
         try:
             _migrate_unified_state(
-                self._unified_threads,
-                new_euids=self._migration_stamped_euids)
+                self._host._unified_threads,
+                new_euids=self._host._migration_stamped_euids)
         except StateCorrupt as e:
-            self._unified_state_unreadable = True
-            logger.error(
+            self._host._unified_state_unreadable = True
+            _log.error(
                 "unified_threads.json cannot be migrated to the current "
                 "schema — state writes refused: %s", e)
 
@@ -116,11 +119,11 @@ class UnifiedMixin:
         covered. A missing file reads as empty state; unreadable bytes are
         reported and refuse the resolution (the batch then stays).
         """
-        p = self._unified_path() if self._bridge_dir else None
+        p = self._host._unified_path() if self._host._bridge_dir else None
         try:
             return load_unified_state(p)
         except StateCorrupt as e:
-            logger.warning(
+            _log.warning(
                 "cannot prove durable coverage — the state file is "
                 "unreadable, the journal batch stays: %s", e)
             return None
@@ -138,115 +141,26 @@ class UnifiedMixin:
         it — acking a buffered message whose state was not persisted would
         consume the row while only the in-memory copy exists. A state file
         that failed its schema-strict read is never overwritten (W3)."""
-        if self._unified_state_unreadable:
-            logger.error(
+        if self._host._unified_state_unreadable:
+            _log.error(
                 "refusing to write unified_threads.json — the existing file "
                 "is unreadable or corrupt; repair or remove it first")
             return False
-        if getattr(self, "_unified_migrate_on_save", False):
+        if getattr(self._host, "_unified_migrate_on_save", False):
             # Replay path (N7): the first persist stores the migrated
             # target schema while the journal's classification still
             # works on the pre-revision entries.
             try:
-                _migrate_unified_state(self._unified_threads)
+                _migrate_unified_state(self._host._unified_threads)
             except StateCorrupt as e:
-                logger.error(
+                _log.error(
                     "refusing to write unified_threads.json — the migration "
                     "to the current schema failed: %s", e)
                 return False
-        p = self._unified_path()
+        p = self._host._unified_path()
         if not p:
             return False
-        return bool(self._atomic_write_json(p, self._unified_threads))
-
-    # ── Identity map ─────────────────────────────────────────────
-
-    def _identity_map_path(self) -> Path:
-        """Path to the ``identity_map.json`` persistence file."""
-        return self._bridge_dir / "identity_map.json" if self._bridge_dir else Path()
-
-    def _load_identity_map(self) -> None:
-        """Load the identity map from ``identity_map.json`` (best-effort).
-
-        Supports two shapes (the wrapper array was added by the merged-wrapper feature):
-
-        * legacy: ``{canonical_person: [alias, ...]}``
-        * current: ``{canonical_person: {"aliases": [...], "wrappers": {wrapper: alias}}}``
-
-        Missing or unreadable files reset ``_identity_map`` to an empty dict.
-        """
-        self._identity_map = {}
-        p = self._identity_map_path()
-        if not p or not p.exists():
-            return
-        try:
-            data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._identity_map = data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad identity_map.json: %s", e)
-
-    def _save_identity_map(self) -> None:
-        """Persist the identity map to ``identity_map.json`` (atomic write).
-
-        The identity map was historically hand-edited; the programmatic write path now also
-        it programmatically (identity-claim confirm merges a new alias into
-        a person's entry). The atomic write guards against torn writes from
-        concurrent bridges.
-        """
-        p = self._identity_map_path()
-        if not p:
-            return
-        self._atomic_write_json(p, self._identity_map)
-
-    def _resolve_identity(self, wrapper_or_user_id: str, user_id: str | None = None) -> str:
-        """Map a ``(wrapper, user_id)`` pair to a canonical person.
-
-        The identity map maps a person to their aliases AND which wrapper
-        each alias belongs to. A ``(wrapper, user_id)`` pair matches if the
-        wrapper's declared alias equals ``user_id``, OR the ``user_id`` is a
-        bare alias (no wrapper declared). This prevents merging two people
-        who happen to share an alias on different wrappers.
-
-        Backwards compatible: called with a single ``user_id`` argument it
-        falls back to a plain alias match (legacy callers + old map shape).
-        Returns ``user_id`` itself if unknown (unrecognized identities pass
-        through unchanged).
-        """
-        # Backwards-compat: 1-arg form → plain alias match against any map shape.
-        if user_id is None:
-            w = None
-            uid = wrapper_or_user_id
-        else:
-            w = wrapper_or_user_id
-            uid = user_id
-        for person, entry in self._identity_map.items():
-            if isinstance(entry, dict):
-                wrappers = entry.get("wrappers", {})
-                aliases = entry.get("aliases", [])
-                if w is not None and wrappers.get(w) == uid:
-                    return person
-                if uid in aliases:
-                    return person
-            else:
-                # legacy: bare list of aliases
-                if uid in entry:
-                    return person
-        return uid  # unknown → itself
-
-    def _resolve_unified_handle(self, bridge: str, user_id: str) -> str:
-        """Resolve a user's unified-thread handle.
-
-        Returns ``unified~<username>`` when a display name is set,
-        else falls back to the raw identity ``unified~<user_id>``. This is the
-        handle shown in relay messages and the routing context — the thread is
-        decoupled from raw bridge identities.
-        """
-        person = self._resolve_identity(bridge, user_id)
-        name = self._usernames.get(person)
-        if name:
-            return f"unified~{name}"
-        return f"unified~{user_id}"
+        return bool(self._host._atomic_write_json(p, self._host._unified_threads))
 
     def _find_unified_for_member(self, bridge: str, chat_id: str) -> str | None:
         """Return the unified thread name ``{bridge}:{chat_id}`` belongs to.
@@ -259,7 +173,9 @@ class UnifiedMixin:
         ``None`` if not a member of any thread).
         """
         key = f"{bridge}:{chat_id}"
-        for name, thread in self._unified_threads.items():
+        for name, thread in self._host._unified_threads.items():
+            if thread.get("_llm_direct"):
+                continue
             members = thread.get("members", {})
             if key in members:
                 return name
@@ -272,11 +188,9 @@ class UnifiedMixin:
                         return name
         return None
 
-    # ── Active thread ──────────────────────────────────────────────
-
     def _active_threads_path(self) -> Path:
         """Path to the ``active_threads.json`` persistence file."""
-        return self._bridge_dir / "active_threads.json" if self._bridge_dir else Path()
+        return self._host._bridge_dir / "active_threads.json" if self._host._bridge_dir else Path()
 
     def _load_active_threads(self) -> None:
         """Load the active_thread map from ``active_threads.json`` (best-effort).
@@ -284,113 +198,51 @@ class UnifiedMixin:
         Missing or unreadable files reset ``_active_threads`` to an empty
         dict so the adapter keeps running instead of crashing on a bad file.
         """
-        self._active_threads = {}
-        p = self._active_threads_path()
+        self._host._active_threads = {}
+        p = self._host._active_threads_path()
         if not p or not p.exists():
             return
         try:
             data = json.loads(p.read_text("utf-8"))
             if isinstance(data, dict):
-                self._active_threads = data
+                self._host._active_threads = data
         except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad active_threads.json: %s", e)
+            _log.warning("Bad active_threads.json: %s", e)
 
     def _save_active_threads(self) -> None:
         """Persist the active_thread map to ``active_threads.json`` (atomic write)."""
-        p = self._active_threads_path()
+        p = self._host._active_threads_path()
         if not p:
             return
-        self._atomic_write_json(p, self._active_threads)
-
-    # ── Paused threads ─────────────────────────────────────────────
+        self._host._atomic_write_json(p, self._host._active_threads)
 
     def _paused_threads_path(self) -> Path:
         """Path to the ``paused_threads.json`` persistence file."""
-        return self._bridge_dir / "paused_threads.json" if self._bridge_dir else Path()
+        return self._host._bridge_dir / "paused_threads.json" if self._host._bridge_dir else Path()
 
     def _load_paused_threads(self) -> None:
         """Load paused threads from ``paused_threads.json`` (best-effort)."""
-        self._paused_threads = {}
-        p = self._paused_threads_path()
+        self._host._paused_threads = {}
+        p = self._host._paused_threads_path()
         if not p or not p.exists():
             return
         try:
             data = json.loads(p.read_text("utf-8"))
             if isinstance(data, dict):
-                self._paused_threads = {
+                self._host._paused_threads = {
                     k: set(v) if isinstance(v, list) else set()
                     for k, v in data.items()
                 }
         except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad paused_threads.json: %s", e)
+            _log.warning("Bad paused_threads.json: %s", e)
 
     def _save_paused_threads(self) -> None:
         """Persist paused threads to ``paused_threads.json`` (atomic write)."""
-        p = self._paused_threads_path()
+        p = self._host._paused_threads_path()
         if not p:
             return
-        serializable = {k: sorted(v) for k, v in self._paused_threads.items()}
-        self._atomic_write_json(p, serializable)
-
-    # ── Pending claims ──────────────────────────────────────────────
-
-    def _pending_claims_path(self) -> Path:
-        """Path to the ``pending_claims.json`` persistence file."""
-        return self._bridge_dir / "pending_claims.json" if self._bridge_dir else Path()
-
-    def _load_pending_claims(self) -> None:
-        """Load pending identity claims from ``pending_claims.json`` (best-effort).
-
-        Missing or unreadable files reset ``_pending_claims`` to an empty dict
-        so the adapter keeps running instead of crashing on a bad file.
-        """
-        self._pending_claims = {}
-        p = self._pending_claims_path()
-        if not p or not p.exists():
-            return
-        try:
-            data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._pending_claims = data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad pending_claims.json: %s", e)
-
-    def _save_pending_claims(self) -> None:
-        """Persist pending identity claims to ``pending_claims.json`` (atomic write)."""
-        p = self._pending_claims_path()
-        if not p:
-            return
-        self._atomic_write_json(p, self._pending_claims)
-
-    # ── Usernames ──────────────────────────────────────────────────
-
-    def _usernames_path(self) -> Path:
-        """Path to the ``usernames.json`` persistence file."""
-        return self._bridge_dir / "usernames.json" if self._bridge_dir else Path()
-
-    def _load_usernames(self) -> None:
-        """Load display names from ``usernames.json`` (best-effort).
-
-        Missing or unreadable files reset ``_usernames`` to an empty dict
-        so the adapter keeps running instead of crashing on a bad file.
-        """
-        self._usernames = {}
-        p = self._usernames_path()
-        if not p or not p.exists():
-            return
-        try:
-            data = json.loads(p.read_text("utf-8"))
-            if isinstance(data, dict):
-                self._usernames = data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Bad usernames.json: %s", e)
-
-    def _save_usernames(self) -> None:
-        """Persist display names to ``usernames.json`` (atomic write)."""
-        p = self._usernames_path()
-        if not p:
-            return
-        self._atomic_write_json(p, self._usernames)
+        serializable = {k: sorted(v) for k, v in self._host._paused_threads.items()}
+        self._host._atomic_write_json(p, serializable)
 
     @staticmethod
     def _unified_member_key(bridge: str, data: dict) -> str:
@@ -414,71 +266,430 @@ class UnifiedMixin:
             "chat_id": chat_id,
             "user_id": user_id,
             "user_name": data.get("sender_name") or user_id,
-            "person": self._resolve_identity(bridge, user_id),
+            "person": self._host._resolve_identity(bridge, user_id),
             "joined_at": _now_iso(),
             "addresses": [{"bridge": bridge, "chat_id": chat_id, "user_id": user_id}],
         }
 
+    def threads(self):
+        return self._host._unified_threads
+
+    # ── Stage D: member management and fan-out ─────────────────────────
+
+    def list_threads(self):
+        """List the managed thread names (direct-message buffer state excluded)."""
+        return [name for name, thread in self._host._unified_threads.items()
+                if not (isinstance(thread, dict) and thread.get("_llm_direct"))]
+
+    def members(self, name):
+        """Return the member map of one thread (empty for unknown)."""
+        thread = self._host._unified_threads.get(name) or {}
+        return dict(thread.get("members", {}))
+
+    def identities(self, name):
+        """Return the address identities of all members of one thread."""
+        out = []
+        for member in self.members(name).values():
+            if not isinstance(member, dict):
+                continue
+            pairs = [(member.get("bridge"), member.get("chat_id"))]
+            for addr in member.get("addresses") or []:
+                if isinstance(addr, dict):
+                    pairs.append((addr.get("bridge"), addr.get("chat_id")))
+            for mb, mc in pairs:
+                if mb and mc:
+                    label = "llm" if mb == "llm" or mc == "llm" else f"{mb}~{mc}"
+                    if label not in out:
+                        out.append(label)
+        return out
+
+    def add_member(self, name, bridge, chat_id, user_id="", user_name=""):
+        """Add one address member to a thread (idempotent)."""
+        thread = self._host._unified_threads.get(name)
+        if thread is None:
+            return False
+        key = f"{bridge}:{chat_id}"
+        members = thread.setdefault("members", {})
+        if key in members:
+            return True
+        person = self._host._resolve_identity(bridge, user_id or chat_id)
+        members[key] = {
+            "bridge": bridge,
+            "chat_id": chat_id,
+            "user_id": user_id or chat_id,
+            "user_name": user_name or user_id or chat_id,
+            "person": person,
+            "joined_at": _now_iso(),
+            "addresses": [{
+                "bridge": bridge, "chat_id": chat_id,
+                "user_id": user_id or chat_id,
+            }],
+        }
+        self._host._save_unified_threads()
+        return True
+
+    def remove_member(self, name, bridge, chat_id):
+        """Remove one address member from a thread."""
+        thread = self._host._unified_threads.get(name)
+        if thread is None:
+            return False
+        key = f"{bridge}:{chat_id}"
+        if key not in thread.get("members", {}):
+            return False
+        del thread["members"][key]
+        self._host._save_unified_threads()
+        return True
+
+    @staticmethod
+    def _copy_key(thread_name, occurrence_key, sender_key, mb, mc):
+        canon = json.dumps(
+            ["copy", thread_name, occurrence_key or sender_key, mb, mc],
+            ensure_ascii=False, separators=(",", ":"))
+        return "copy-" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _addr_tokens(bridge: str, value: str) -> set[str]:
+        """Qualified address forms for one (bridge, value) pair.
+
+        Only qualified forms enter the sender comparison — bare user names,
+        chat ids or bridge names never do (two people on different bridges
+        can share a local handle and must not be treated as one sender).
+        """
+        b = str(bridge or "")
+        v = str(value or "")
+        if not b or not v:
+            return set()
+        return {f"{b}~{v}", f"{b}:{v}"}
+
+    @staticmethod
+    def _split_sender(value: str) -> tuple[str, str]:
+        """Split a possibly qualified identity string into (bridge, user)."""
+        text = str(value or "").strip()
+        if "~" in text:
+            bridge, _, user = text.partition("~")
+            return bridge, user
+        if ":" in text:
+            bridge, _, user = text.partition(":")
+            return bridge, user
+        return "", text
+
+    def _sender_tokens(self, sender) -> set[str]:
+        if sender is None:
+            return set()
+        tokens: set[str] = set()
+        if isinstance(sender, Envelope):
+            origin = getattr(sender, "origin", "bridge")
+            bridge = str(getattr(sender, "bridge", "") or "")
+            raw_sender = str(getattr(sender, "sender", "") or "")
+            sb, su = self._split_sender(raw_sender)
+            if sb:
+                tokens |= self._addr_tokens(sb, su)
+            else:
+                tokens |= self._addr_tokens(bridge, su)
+            tokens |= self._addr_tokens(
+                bridge, str(getattr(sender, "chat_id", "") or ""))
+            if origin == "llm":
+                tokens.add("llm")
+            return tokens
+        if isinstance(sender, dict):
+            bridge = str(sender.get("bridge") or "")
+            user = str(sender.get("sender") or sender.get("user_id") or "")
+            chat = str(sender.get("chat_id") or "")
+            tokens |= self._addr_tokens(bridge, user)
+            tokens |= self._addr_tokens(bridge, chat)
+            return tokens
+        text = str(sender).strip()
+        if not text:
+            return set()
+        bridge, user = self._split_sender(text)
+        if bridge:
+            tokens |= self._addr_tokens(bridge, user)
+        else:
+            tokens.add(text)  # system keyword such as llm / cron
+        return tokens
+
+    def _sender_person(self, sender) -> str:
+        """Canonical person label for a mapped identity (empty when unmapped).
+
+        An unknown identity resolves to its raw user id; that bare value is
+        never a comparison token (it would collide with same-named users on
+        other bridges). Only a real identity-map label qualifies.
+        """
+        resolve = getattr(self._host, "_resolve_identity", None)
+        if not callable(resolve):
+            return ""
+        bridge = user = ""
+        if isinstance(sender, Envelope):
+            if getattr(sender, "origin", "bridge") == "llm":
+                return ""
+            bridge = str(getattr(sender, "bridge", "") or "")
+            raw = str(getattr(sender, "sender", "") or "")
+            sb, su = self._split_sender(raw)
+            bridge, user = (sb or bridge), su
+        elif isinstance(sender, dict):
+            bridge = str(sender.get("bridge") or "")
+            raw = str(sender.get("sender") or sender.get("user_id") or "")
+            sb, su = self._split_sender(raw)
+            bridge, user = (sb or bridge), su
+        else:
+            text = str(sender).strip()
+            bridge, user = self._split_sender(text)
+        if not bridge or not user:
+            return ""
+        try:
+            person = str(resolve(bridge, user) or "")
+        except Exception:  # identity trouble never breaks fan-out
+            return ""
+        if not person or person == user:
+            return ""
+        return person
+
+    def _member_tokens(self, member) -> set[str]:
+        tokens: set[str] = set()
+        pairs = [(member.get("bridge"), member.get("chat_id"),
+                  member.get("user_id"))]
+        for addr in member.get("addresses") or []:
+            if isinstance(addr, dict):
+                pairs.append((addr.get("bridge"), addr.get("chat_id"),
+                              addr.get("user_id")))
+        for mb, mc, mu in pairs:
+            tokens |= self._addr_tokens(mb, mu)
+            tokens |= self._addr_tokens(mb, mc)
+        person = str(member.get("person") or "")
+        raw_values = {str(member.get("user_id") or ""),
+                      str(member.get("chat_id") or "")}
+        if person and person not in raw_values:
+            tokens.add(person)
+        if (str(member.get("bridge") or "") == "llm"
+                or str(member.get("chat_id") or "") == "llm"):
+            tokens.add("llm")
+        return tokens
+
+    @staticmethod
+    def _copy_envelope(envelope, sender, text):
+        if isinstance(envelope, Envelope):
+            if text:
+                return dataclasses.replace(envelope, text=text)
+            return envelope
+        return Envelope(
+            origin="unified",
+            sender="" if isinstance(sender, (dict, Envelope)) else str(sender),
+            text=text or "",
+        )
+
+    def expand(self, thread, sender="", *, occurrence_key="", text="",
+               envelope=None):
+        """Expand one thread into one fan-out copy per member except sender.
+
+        The sender comparison runs over identity labels (``bridge~sender``,
+        ``bridge:chat``, canonical person, unified handle and ``llm``), so
+        the sending member is skipped on every merged address. A member
+        address without a bridge yields a copy with a drop target instead
+        of aborting the other copies.
+        """
+        if isinstance(thread, str):
+            thread_name = thread
+            thread_obj = self._host._unified_threads.get(thread)
+        elif isinstance(thread, dict):
+            thread_obj = thread
+            thread_name = str(thread.get("name") or "")
+        else:
+            return []
+        if not isinstance(thread_obj, dict):
+            return []
+        sender_tokens = self._sender_tokens(sender)
+        person = self._sender_person(sender)
+        if person:
+            sender_tokens.add(person)
+        sender_key = "|".join(sorted(sender_tokens))
+        # Callers that only know the source bridge (no sender identity) pass
+        # the bare bridge name: skip all members on that bridge, matching the
+        # legacy source-bridge rule without comparing bare names.
+        bridge_only = ""
+        if isinstance(sender, str):
+            candidate = sender.strip()
+            if (candidate and "~" not in candidate and ":" not in candidate
+                    and candidate not in ("llm", "cron")):
+                bridge_only = candidate
+        copies = []
+        seen = set()
+        for member in (thread_obj.get("members") or {}).values():
+            if not isinstance(member, dict):
+                continue
+            if (bridge_only
+                    and str(member.get("bridge") or "") == bridge_only):
+                continue
+            if sender_tokens & self._member_tokens(member):
+                continue
+            pairs = [(member.get("bridge"), member.get("chat_id"))]
+            for addr in member.get("addresses") or []:
+                if isinstance(addr, dict):
+                    pairs.append((addr.get("bridge"), addr.get("chat_id")))
+            for mb, mc in pairs:
+                mb = str(mb or "")
+                mc = str(mc or "")
+                if not mb or not mc:
+                    copies.append(Copy(
+                        copy_key=self._copy_key(
+                            thread_name, occurrence_key, sender_key, mb, mc),
+                        target=Target(
+                            scope="drop", drop_reason="invalid_target",
+                            detail="fan-out member address has no bridge or target"),
+                        envelope=self._copy_envelope(envelope, sender, text),
+                    ))
+                    continue
+                if (mb, mc) in seen:
+                    continue
+                seen.add((mb, mc))
+                if mb == "llm" or mc == "llm":
+                    target = Target(scope="llm", session="llm")
+                else:
+                    target = Target(
+                        scope="bridge", bridge=mb, recipient=mc,
+                        session=f"{mb}~{mc}")
+                copies.append(Copy(
+                    copy_key=self._copy_key(
+                        thread_name, occurrence_key, sender_key, mb, mc),
+                    target=target,
+                    envelope=self._copy_envelope(envelope, sender, text),
+                ))
+        return copies
+
+
+
+def expand_thread(host, thread, sender="", **kwargs):
+    """Module-level fan-out entry point (no store instance required)."""
+    store = object.__new__(UnifiedStore)
+    store._host = host
+    return store.expand(thread, sender, **kwargs)
+
+
+class UnifiedService:
+    """UnifiedService — see module docstring."""
+
+    def __init__(self, host, *, store, identity, relay, commands, protokoll):
+        self._host = host
+        self.store = store
+        self.identity = identity
+        self.relay = relay
+        self.commands = commands
+        self.protokoll = protokoll
+
+    def find_for_member(self, bridge, chat_id):
+        return self.store._find_unified_for_member(bridge, chat_id)
+
+    def expand(self, thread, sender="", **kwargs):
+        return self.store.expand(thread, sender, **kwargs)
+
+    def list_threads(self):
+        return self.store.list_threads()
+
+    def members(self, name):
+        return self.store.members(name)
+
+    def identities(self, name):
+        return self.store.identities(name)
+
+
+# ── Copy-key durability helpers (former relay module) ─────────────────
+
+
+class Relay:
+    """Durable copy-key markers, progress notes and garbage collection."""
+
+    RELAY_PROGRESS_FILE = "relay_progress.json"
+    RELAY_HANDOFF_DIR = "relay_handoff"
+    RELAY_HANDOFF_MAX = 500
+    RELAY_ROWLESS_RETENTION = 7 * 24 * 3600
+
+    def __init__(self, host):
+        self._host = host
+
     async def _relay_to_other_members(
         self, unified_name: str, source_bridge: str, sender_name: str, text: str,
         dedupe_key: str = "", progress_key: str = "",
-        row_path: str | None = None,
+        row_path: str | None = None, sender_identity: str | None = None,
     ) -> bool:
-        """Mirror an inbound unified-thread message to the OTHER member bridges.
+        """Fan an inbound unified-thread message out to all other members.
 
-        Every member bridge except the source gets a copy prefixed with the
-        sender name (``[Name] text``), so all participants see the full
-        conversation across messenger boundaries. The original message is
-        still dispatched to the agent (it stays in context); this relay is
-        for the humans.
-
-        Loop-safe: the relay copy goes only to the outbox (the wrapper sends
-        it over the platform API); it never re-enters the inbox, so it can't
-        be re-dispatched as an inbound message. Targets are deduped by
-        ``(bridge, chat_id)`` — the same address is never written twice.
-
-        Each copy carries ``metadata.dedupe_key``: the LOGICAL
-        message identity, stable across hops. When the copy loops back into
-        an inbox through a wrapper chain, ``_process_incoming`` drops it
-        against the persisted ``dk~`` ledger.
+        Expansion goes through ``UnifiedStore.expand``; every copy is
+        decided by the router and delivered in parallel under its own copy
+        key. Per-copy failures are isolated and reported as a single
+        failed flag so the row retry only re-sends copy keys that did not
+        land.
         """
-        thread = self._unified_threads.get(unified_name)
+        thread = self._host._unified_threads.get(unified_name)
         if not thread:
             return False
-        members = thread.get("members", {})
-        # Collect the target addresses: every member bridge except the
-        # source. Each member contributes its primary (bridge, chat_id) plus
-        # any additional addresses it merged in.
-        targets: set[tuple[str, str]] = set()
-        for m in members.values():
-            addrs = [(m.get("bridge"), m.get("chat_id"))]
-            for addr in m.get("addresses", []):
-                addrs.append((addr.get("bridge"), addr.get("chat_id")))
-            for mb, mc in addrs:
-                if mb and mc and mb != source_bridge:
-                    targets.add((mb, mc))
-        if not targets:
-            return False
+        sender_key = sender_identity or source_bridge
         relay_text = f"[{sender_name}] {text}"
+        envelope = Envelope(
+            origin="bridge", bridge=source_bridge, sender=sender_key,
+            text=relay_text, metadata={"dedupe_key": dedupe_key} if dedupe_key else {},
+        )
+        copies = self._host.unified_store.expand(
+            unified_name, sender_key,
+            occurrence_key=progress_key or dedupe_key,
+            text=relay_text, envelope=envelope,
+        )
+        if not copies:
+            return False
         meta = {"dedupe_key": dedupe_key} if dedupe_key else None
-        # F10 fix 3: the outbox key is derived from the stable per-row
-        # occurrence identity (progress_key). The hand-off state store is a
-        # set of write-once marker files (no shared-map RMW), and the visible
-        # outbox entry is only materialized AFTER the durable created marker
-        # landed (staged file -> created -> atomic rename). The per-identity
-        # asyncio lock serializes overlapping coroutines of this adapter.
         pkey = str(progress_key or dedupe_key)
-        identity = pkey or self._relay_content_identity(sender_name, text)
+        base_identity = pkey or self._host._relay_content_identity(sender_name, text)
         if not pkey:
-            pkey = identity
+            pkey = base_identity
+
+        async def _deliver_one(copy):
+            decision = self._host.router.decide(copy)
+            if decision.kind == "drop":
+                _log.warning(
+                    "fan-out copy dropped: %s",
+                    decision.detail or decision.drop_reason)
+                return False
+            if decision.kind == "llm":
+                return await self._relay_llm_copy(
+                    unified_name, sender_name, relay_text, copy)
+            if decision.kind != "user" or not decision.bridge or not decision.target:
+                return False
+            copy_identity = base_identity
+            async with self._host._relay_key_lock(copy_identity):
+                return await self._host._relay_one_target(
+                    decision.bridge, decision.target, sender_name, text,
+                    relay_text, meta, dedupe_key, progress_key, pkey,
+                    copy_identity, row_path)
+
+        results = await asyncio.gather(
+            *(_deliver_one(c) for c in copies), return_exceptions=True)
         failed = False
-        async with self._relay_key_lock(identity):
-            for mb, mc in targets:
-                if await self._relay_one_target(
-                        mb, mc, sender_name, text, relay_text, meta,
-                        dedupe_key, progress_key, pkey, identity, row_path):
-                    failed = True
+        for result in results:
+            if isinstance(result, Exception):
+                _log.warning("fan-out copy raised: %s", result)
+                failed = True
+            elif result:
+                failed = True
         return failed
+
+    async def _relay_llm_copy(self, unified_name: str, sender_name: str,
+                              text: str, copy) -> bool:
+        """Persist one LLM-target fan-out copy into the LLM buffer state."""
+        if "_adaptive_state" not in dir(self._host):
+            return False
+        st = self._host._adaptive_state(unified_name)
+        pre = _adaptive_snapshot(st)
+        profile = self._host._buffer_profile_frequency("")
+        act, _detail = self._host._buffer_note(
+            st, sender_name, text, profile, peer=unified_name)
+        if act == "flush":
+            # the caller is the fan-out path, not a session dispatch: keep
+            # the entries durable instead of dropping a rendered bundle
+            _adaptive_restore(st, pre)
+        if not self._host._save_unified_threads():
+            _adaptive_restore(st, pre)
+            _log.warning(
+                "llm fan-out copy for %r could not be persisted", unified_name)
+            return True
+        return False
 
     async def _relay_one_target(
         self, mb: str, mc: str, sender_name: str, text: str,
@@ -491,79 +702,73 @@ class UnifiedMixin:
         idempotency_key = json.dumps(
             ["relay", mb, mc, identity],
             ensure_ascii=False, separators=(",", ":"))
-        visible = self._outbox_idempotency_path(mb, idempotency_key)
-        staged = self._outbox_staged_path(mb, idempotency_key)
-        expected, _ = self._build_outbox_entry(
+        visible = self._host._outbox_idempotency_path(mb, idempotency_key)
+        staged = self._host._outbox_staged_path(mb, idempotency_key)
+        expected, _ = self._host._build_outbox_entry(
             mb, target, text=relay_text, metadata=meta,
             idempotency_key=idempotency_key)
-        # 25e2e7a legacy key format: relay|<target>|<dedupe_key or
-        # progress_key or content identity> (adoption only; see design D2).
-        legacy_idem = self._legacy_relay_key(
+        legacy_idem = self._host._legacy_relay_key(
             target, dedupe_key, progress_key, sender_name, text)
-        legacy_path = self._outbox_idempotency_path(mb, legacy_idem)
-        legacy_expected, _ = self._build_outbox_entry(
+        legacy_path = self._host._outbox_idempotency_path(mb, legacy_idem)
+        legacy_expected, _ = self._host._build_outbox_entry(
             mb, target, text=relay_text, metadata=meta,
             idempotency_key=legacy_idem)
-        state = self._relay_progress_state(pkey, target)
+        state = self._host._relay_progress_state(pkey, target)
 
         # 1. A visible entry already exists: validate / adopt it.
         if visible.exists():
-            if not self._outbox_entry_matches(visible, expected):
-                logger.warning(
+            if not self._host._outbox_entry_matches(visible, expected):
+                _log.warning(
                     "relay mirror to %s: existing outbox entry is damaged "
                     "or mismatches — fail closed", target)
                 return True
             if legacy_path.exists():
-                # both formats present (upgrade reconciliation): keep the
-                # new one, drop the verified legacy duplicate so the wrapper
-                # cannot send twice
-                if not self._outbox_entry_matches(legacy_path, legacy_expected):
-                    logger.warning(
+                if not self._host._outbox_entry_matches(legacy_path, legacy_expected):
+                    _log.warning(
                         "relay mirror to %s: legacy outbox entry mismatches "
                         "— fail closed", target)
                     return True
                 try:
                     legacy_path.unlink()
-                    logger.warning(
+                    _log.warning(
                         "relay mirror to %s: reconciled duplicate legacy "
                         "outbox entry %s", target, legacy_path.name)
                 except OSError as e:
-                    logger.warning(
+                    _log.warning(
                         "relay mirror to %s: legacy duplicate unlink failed: "
                         "%s", target, e)
                     return True
-            if state != "created" and not self._relay_progress_set(
+            if state != "created" and not self._host._relay_progress_set(
                     pkey, target, "created", row=row_path,
                     bridge=mb, chat=mc):
-                logger.warning(
+                _log.warning(
                     "relay hand-off state for %s/%s not durable — row "
                     "retry kept", pkey, target)
                 return True
-            if not self._relay_progress_note(pkey, target):
-                logger.warning(
+            if not self._host._relay_progress_note(pkey, target):
+                _log.warning(
                     "relay progress note for %s/%s not durable — "
                     "hand-off state stays authoritative", pkey, target)
                 return True
             return False
 
-        # 2. Legacy-format entry without a visible entry: adopt it by moving
-        #    it out of the wrapper-visible glob into our staged path.
+        # 2. Legacy-format entry without a visible entry: adopt it.
         if legacy_path.exists():
-            if not self._outbox_entry_matches(legacy_path, legacy_expected):
-                logger.warning(
+            if not self._host._outbox_entry_matches(legacy_path, legacy_expected):
+                _log.warning(
                     "relay mirror to %s: legacy outbox entry mismatches — "
                     "fail closed", target)
                 return True
             if staged.exists():
-                if not self._outbox_entry_matches(staged, expected):
-                    logger.warning(
+                if not self._host._outbox_entry_matches(staged, expected):
+                    _log.warning(
                         "relay mirror to %s: staged entry mismatches — "
                         "fail closed", target)
                     return True
                 try:
                     legacy_path.unlink()
                 except OSError as e:
-                    logger.warning(
+                    _log.warning(
                         "relay mirror to %s: legacy duplicate unlink failed: "
                         "%s", target, e)
                     return True
@@ -571,104 +776,92 @@ class UnifiedMixin:
                 try:
                     os.replace(legacy_path, staged)
                 except OSError as e:
-                    logger.warning(
+                    _log.warning(
                         "relay mirror to %s: legacy entry adoption failed: %s",
                         target, e)
                     return True
 
-        # 2b. A staged entry may still carry the legacy payload (renamed old
-        #     entry, or crash between adoption and normalization): normalize
-        #     it to the new-format expected payload while it is invisible.
-        if staged.exists() and not self._outbox_entry_matches(staged, expected):
-            if self._outbox_entry_matches(staged, legacy_expected):
-                if not self._atomic_write_json(staged, expected):
-                    logger.warning(
+        # 2b. Normalize a staged legacy payload while invisible.
+        if staged.exists() and not self._host._outbox_entry_matches(staged, expected):
+            if self._host._outbox_entry_matches(staged, legacy_expected):
+                if not self._host._atomic_write_json(staged, expected):
+                    _log.warning(
                         "relay mirror to %s: staged normalization failed",
                         target)
                     return True
             else:
-                logger.warning(
+                _log.warning(
                     "relay mirror to %s: staged entry mismatches — fail closed",
                     target)
                 return True
 
-        # 3. Durable created marker with no visible entry: either the wrapper
-        #    already drained it (staged absent -> hand-off done, skip) or a
-        #    crash hit between created and promote (staged present -> finish).
+        # 3. Durable created marker with no visible entry.
         if state == "created":
             if staged.exists():
-                if not self._promote_staged_outbox(
+                if not self._host._promote_staged_outbox(
                         mb, target, relay_text, meta, idempotency_key):
-                    logger.warning(
+                    _log.warning(
                         "relay mirror to %s: staged promote failed after "
                         "created marker — retry kept", target)
                     return True
-                if not self._relay_progress_note(pkey, target):
-                    logger.warning(
+                if not self._host._relay_progress_note(pkey, target):
+                    _log.warning(
                         "relay progress note for %s/%s not durable — "
                         "hand-off state stays authoritative", pkey, target)
                     return True
             return False
 
-        # 4. Fresh/intent delivery: durable intent before any staging exists.
+        # 4. Fresh/intent delivery: durable intent before any staging.
         if state != "intent":
-            if not self._relay_progress_set(
+            if not self._host._relay_progress_set(
                     pkey, target, "intent", row=row_path,
                     bridge=mb, chat=mc):
-                logger.warning(
+                _log.warning(
                     "relay hand-off intent for %s/%s not durable — "
                     "no outbox entry created", pkey, target)
                 return True
         # 5. Ensure the staged (invisible) entry exists.
         if not staged.exists():
-            result = await self._write_outbox(
+            result = await self._host._write_outbox(
                 mb, target, text=relay_text, metadata=meta,
                 idempotency_key=idempotency_key, staged=True,
             )
             ok = getattr(result, "success", result)
             if ok is not True:
-                logger.warning(
+                _log.warning(
                     "relay mirror to %s: staged outbox write failed — target "
                     "stays unserved for the retry", target)
                 return True
         # 6. Durable created marker BEFORE the entry becomes visible.
-        if not self._relay_progress_set(
+        if not self._host._relay_progress_set(
                 pkey, target, "created", row=row_path, bridge=mb, chat=mc):
-            logger.warning(
+            _log.warning(
                 "relay hand-off state for %s/%s not durable — staged entry "
                 "kept invisible for the retry", pkey, target)
             return True
-        # 7. Atomic promotion staged -> visible (wrapper-visible *.json).
-        if not self._promote_staged_outbox(
+        # 7. Atomic promotion staged -> visible.
+        if not self._host._promote_staged_outbox(
                 mb, target, relay_text, meta, idempotency_key):
-            logger.warning(
+            _log.warning(
                 "relay mirror to %s: staged promote failed — retry kept",
                 target)
             return True
-        if not self._relay_progress_note(pkey, target):
-            # a failed progress note is NOT success: the row retries,
-            # but the durable created record (and the visible entry)
-            # means the retry will not mirror a second visible copy
-            logger.warning(
+        if not self._host._relay_progress_note(pkey, target):
+            _log.warning(
                 "relay progress note for %s/%s not durable — "
                 "hand-off state stays authoritative", pkey, target)
             return True
         return False
 
-    RELAY_PROGRESS_FILE = "relay_progress.json"
-    RELAY_HANDOFF_DIR = "relay_handoff"
-    RELAY_HANDOFF_MAX = 500
-    RELAY_ROWLESS_RETENTION = 7 * 24 * 3600
-
     def _relay_key_lock(self, identity: str) -> asyncio.Lock:
         """Per-identity lock scoped to the current event loop."""
         loop = asyncio.get_running_loop()
-        if getattr(self, "_relay_lock_loop", None) is not loop:
-            self._relay_lock_loop = loop
-            self._relay_locks = {}
-        lock = self._relay_locks.get(identity)
+        if getattr(self._host, "_relay_lock_loop", None) is not loop:
+            self._host._relay_lock_loop = loop
+            self._host._relay_locks = {}
+        lock = self._host._relay_locks.get(identity)
         if lock is None:
-            lock = self._relay_locks[identity] = asyncio.Lock()
+            lock = self._host._relay_locks[identity] = asyncio.Lock()
         return lock
 
     @staticmethod
@@ -682,16 +875,16 @@ class UnifiedMixin:
         """25e2e7a outbox idempotency key: relay|<target>|<identity>."""
         legacy_identity = (
             dedupe_key or progress_key
-            or UnifiedMixin._relay_content_identity(sender_name, text))
+            or Relay._relay_content_identity(sender_name, text))
         return f"relay|{target}|{legacy_identity}"
 
     def _relay_progress_path(self):
-        return (self._bridge_dir / self.RELAY_PROGRESS_FILE
-                if self._bridge_dir else None)
+        return (self._host._bridge_dir / self._host.RELAY_PROGRESS_FILE
+                if self._host._bridge_dir else None)
 
     def _relay_handoff_dir(self):
-        return (self._bridge_dir / self.RELAY_HANDOFF_DIR
-                if self._bridge_dir else None)
+        return (self._host._bridge_dir / self._host.RELAY_HANDOFF_DIR
+                if self._host._bridge_dir else None)
 
     @staticmethod
     def _relay_state_digest(key: str, target: str) -> str:
@@ -701,10 +894,10 @@ class UnifiedMixin:
         return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
     def _relay_marker_paths(self, key: str, target: str):
-        d = self._relay_handoff_dir()
+        d = self._host._relay_handoff_dir()
         if not d:
             return None, None
-        digest = self._relay_state_digest(key, target)
+        digest = self._host._relay_state_digest(key, target)
         return (d / f"{digest}.intent.json",
                 d / f"{digest}.created.json")
 
@@ -715,7 +908,7 @@ class UnifiedMixin:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            logger.warning("Cannot create relay handoff dir: %s", e)
+            _log.warning("Cannot create relay handoff dir: %s", e)
             return False
         tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -726,11 +919,11 @@ class UnifiedMixin:
             except FileExistsError:
                 pass
             except OSError as e:
-                logger.warning("Cannot write relay marker %s: %s", path, e)
+                _log.warning("Cannot write relay marker %s: %s", path, e)
                 return False
             return True
         except OSError as e:
-            logger.warning("Cannot write relay marker %s: %s", path, e)
+            _log.warning("Cannot write relay marker %s: %s", path, e)
             return False
         finally:
             try:
@@ -740,7 +933,7 @@ class UnifiedMixin:
 
     def _relay_handoff_records(self) -> dict:
         """Read all v2 marker files -> {digest: record}."""
-        d = self._relay_handoff_dir()
+        d = self._host._relay_handoff_dir()
         if not d or not d.exists():
             return {}
         records = {}
@@ -756,7 +949,7 @@ class UnifiedMixin:
             try:
                 data = json.loads(path.read_text("utf-8"))
             except (OSError, ValueError):
-                logger.warning("Unreadable relay handoff marker: %s", path)
+                _log.warning("Unreadable relay handoff marker: %s", path)
                 continue
             if not isinstance(data, dict):
                 continue
@@ -786,17 +979,17 @@ class UnifiedMixin:
 
     def _relay_handoff_gc(self) -> None:
         """Eligibility-gated retention: never evict active evidence."""
-        d = self._relay_handoff_dir()
+        d = self._host._relay_handoff_dir()
         if not d or not d.exists():
             return
-        records = self._relay_handoff_records()
+        records = self._host._relay_handoff_records()
         count = len(records)
-        if count <= self.RELAY_HANDOFF_MAX:
+        if count <= self._host.RELAY_HANDOFF_MAX:
             return
         now = time.time()
         for base, rec in sorted(records.items(),
                                 key=lambda kv: kv[1].get("ts", 0.0)):
-            if count <= self.RELAY_HANDOFF_MAX:
+            if count <= self._host.RELAY_HANDOFF_MAX:
                 break
             key, target = rec["key"], rec["target"]
             bridge, chat = rec.get("bridge", ""), rec.get("chat", "")
@@ -806,8 +999,8 @@ class UnifiedMixin:
                 ["relay", bridge, chat, key],
                 ensure_ascii=False, separators=(",", ":"))
             try:
-                if (self._outbox_idempotency_path(bridge, idem).exists()
-                        or self._outbox_staged_path(bridge, idem).exists()):
+                if (self._host._outbox_idempotency_path(bridge, idem).exists()
+                        or self._host._outbox_staged_path(bridge, idem).exists()):
                     continue
             except OSError:
                 continue
@@ -818,7 +1011,7 @@ class UnifiedMixin:
                         continue
                 except OSError:
                     continue
-            elif now - rec.get("ts", 0.0) < self.RELAY_ROWLESS_RETENTION:
+            elif now - rec.get("ts", 0.0) < self._host.RELAY_ROWLESS_RETENTION:
                 continue
             for suffix in (".created.json", ".intent.json"):
                 try:
@@ -826,25 +1019,20 @@ class UnifiedMixin:
                 except OSError:
                     pass
             count -= 1
-        if count > self.RELAY_HANDOFF_MAX:
-            logger.warning(
+        if count > self._host.RELAY_HANDOFF_MAX:
+            _log.warning(
                 "relay handoff store above cap (%d > %d): active evidence "
-                "retained", count, self.RELAY_HANDOFF_MAX)
+                "retained", count, self._host.RELAY_HANDOFF_MAX)
 
     def _relay_progress_load(self) -> dict:
-        """Durable per-(key, target) hand-off state.
-
-        Mapping ``key -> target -> {"state": "intent" | "created", ...}``.
-        v2 marker files are merged with the legacy ``relay_progress.json``
-        (read-only; list values and dict records read back, ``created`` wins).
-        """
+        """Durable per-(key, target) hand-off state."""
         data = {}
-        for rec in self._relay_handoff_records().values():
+        for rec in self._host._relay_handoff_records().values():
             entry = {"state": rec["state"], "ts": rec.get("ts", 0.0)}
             if rec.get("row"):
                 entry["row"] = rec["row"]
             data.setdefault(rec["key"], {})[rec["target"]] = entry
-        p = self._relay_progress_path()
+        p = self._host._relay_progress_path()
         if not p or not p.exists():
             return data
         try:
@@ -871,23 +1059,17 @@ class UnifiedMixin:
 
     def _relay_progress_state(self, key: str, target: str) -> str:
         """Current durable hand-off state for one (key, target), or ''."""
-        rec = self._relay_progress_load().get(key, {}).get(target)
+        rec = self._host._relay_progress_load().get(key, {}).get(target)
         return str(rec.get("state", "")) if isinstance(rec, dict) else ""
 
     def _relay_progress_set(
         self, key: str, target: str, state: str,
         *, row: str | None = None, bridge: str = "", chat: str = "",
     ) -> bool:
-        """Durably record one hand-off state transition (create-once marker).
-
-        Monotone: ``created`` is terminal, ``intent`` never overwrites it.
-        No shared-map read-modify-write, so concurrent writers cannot lose
-        each other's transitions. Returns False only when the marker could
-        not be made durable.
-        """
+        """Durably record one hand-off state transition (create-once marker)."""
         if state not in ("intent", "created"):
             return False
-        intent_path, created_path = self._relay_marker_paths(key, target)
+        intent_path, created_path = self._host._relay_marker_paths(key, target)
         if not intent_path:
             return True
         if created_path.exists():
@@ -907,22 +1089,22 @@ class UnifiedMixin:
             "chat": chat,
             "ts": time.time(),
         }
-        if not self._relay_marker_write(path, record):
+        if not self._host._relay_marker_write(path, record):
             return False
         if state == "created":
-            self._relay_handoff_gc()
+            self._host._relay_handoff_gc()
         return True
 
     def _relay_progress_reset(self) -> None:
         """Clear all relay hand-off evidence (legacy file + v2 markers)."""
-        d = self._relay_handoff_dir()
+        d = self._host._relay_handoff_dir()
         if d and d.exists():
             for f in d.glob("*.json"):
                 try:
                     f.unlink(missing_ok=True)
                 except OSError:
                     pass
-        p = self._relay_progress_path()
+        p = self._host._relay_progress_path()
         if p:
             try:
                 p.unlink(missing_ok=True)
@@ -931,783 +1113,4 @@ class UnifiedMixin:
 
     def _relay_progress_note(self, dedupe_key: str, target: str) -> bool:
         """Legacy note hook: the durable created record is the evidence."""
-        return self._relay_progress_state(dedupe_key, target) == "created"
-
-    async def _send_reply(self, bridge: str, data: dict, message: str) -> None:
-        """Write an outbox reply to the sender of a ``/unified`` command.
-
-        Uses the ``~``-addressed routable form so the wrapper on the other
-        end can route it back to the originating chat.
-        """
-        chat_id = (data.get("chat", {}) or {}).get("id", "") or data.get("sender", "")
-        target = f"{bridge}~{chat_id}"
-        result = await self._write_outbox(bridge, target, text=message)
-        if getattr(result, "success", result) is False:
-            raise RuntimeError(
-                f"/unified command reply to {target} not accepted — the "
-                "command is not confirmed, row stays for the retry")
-
-    # ── /unified command handlers ────────────────────────────────────
-
-    async def _handle_unified_command(
-        self, bridge: str, data: dict, filepath: Path
-    ) -> None:
-        """Parse and dispatch a ``/unified`` command from an inbox message."""
-        parts = (data.get("text", "") or "").split()
-        # parts[0] == "/unified"
-        sub = parts[1] if len(parts) > 1 else "help"
-        args = parts[2:]
-
-        # the dispatch dict is the single dispatch mechanism — every
-        # subcommand maps to a ``_run_*`` wrapper with the uniform
-        # (bridge, data, args) -> str signature, so argument parsing and the
-        # exact usage strings live in one place per subcommand and can no
-        # longer drift between two dispatch sites.
-        dispatch = {
-            "help": self._run_help,
-            "create": self._run_create,
-            "status": self._run_status,
-            "join": self._run_join,
-            "leave": self._run_leave,
-            "exit": self._run_exit,
-            "members": self._run_members,
-            "mode": self._run_mode,
-            "switch": self._run_switch,
-            "send": self._run_send,
-            "identity": self._run_identity,
-            "set": self._run_set,
-            "protokoll": self._run_protokoll,
-        }
-        handler = dispatch.get(sub)
-        if handler is None:
-            await self._send_reply(
-                bridge, data,
-                f"Unknown /unified command '{sub}'. Try /unified help.",
-            )
-        else:
-            await self._send_reply(bridge, data, await handler(bridge, data, args))
-
-        # The funnel's settle path unlinks the command row after the
-        # durable confirmation landed (F02) — the handler never unlinks.
-
-    # ── /unified subcommand wrappers ─────────────────────────
-    #
-    # One wrapper per subcommand with the uniform signature
-    # (bridge, data, args) -> str. Each owns its argument parsing and the
-    # exact usage strings; sync _cmd_* results are returned directly (an
-    # async wrapper returning a str is awaited to a str by the caller).
-
-    async def _run_help(self, bridge: str, data: dict, args: list) -> str:
-        return self._unified_help_text()
-
-    async def _run_create(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        if not name:
-            return "Usage: /unified create <name>"
-        return self._cmd_unified_create(bridge, data, name)
-
-    async def _run_status(self, bridge: str, data: dict, args: list) -> str:
-        return self._cmd_unified_status(bridge, data)
-
-    async def _run_join(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        if not name:
-            return "Usage: /unified join <name>"
-        return self._cmd_unified_join(bridge, data, name)
-
-    async def _run_leave(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        if not name:
-            return "Usage: /unified leave <name>"
-        return self._cmd_unified_leave(bridge, data, name)
-
-    async def _run_exit(self, bridge: str, data: dict, args: list) -> str:
-        return self._cmd_unified_exit(bridge, data)
-
-    async def _run_members(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        if not name:
-            return "Usage: /unified members <name>"
-        return self._cmd_unified_members(bridge, data, name)
-
-    async def _run_mode(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        mode = args[1] if len(args) > 1 else ""
-        if not name or not mode:
-            return "Usage: /unified mode <name> <participant|reactive|off|silent|protokoll>"
-        return self._cmd_unified_mode(bridge, data, name, mode)
-
-    async def _run_switch(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        if not name:
-            return "Usage: /unified switch <name>"
-        return self._cmd_unified_switch(bridge, data, name)
-
-    async def _run_send(self, bridge: str, data: dict, args: list) -> str:
-        name = args[0] if args else ""
-        message = " ".join(args[1:]) if len(args) > 1 else ""
-        if not name or not message:
-            return "Usage: /unified send <name> <message>"
-        return await self._cmd_unified_send(bridge, data, name, message)
-
-    async def _run_identity(self, bridge: str, data: dict, args: list) -> str:
-        # /unified identity claim <bridge>~<target>
-        # /unified identity confirm <code>
-        action = args[0] if args else ""
-        if action == "claim":
-            target = args[1] if len(args) > 1 else ""
-            if not target:
-                return "Usage: /unified identity claim <bridge>~<target>"
-            return await self._cmd_unified_identity_claim(bridge, data, target)
-        if action == "confirm":
-            code = args[1] if len(args) > 1 else ""
-            if not code:
-                return "Usage: /unified identity confirm <code>"
-            return self._cmd_unified_identity_confirm(bridge, data, code)
-        return "Usage: /unified identity <claim|confirm> ..."
-
-    async def _run_set(self, bridge: str, data: dict, args: list) -> str:
-        # /unified set username <name>
-        field = args[0] if args else ""
-        if field == "username":
-            name = " ".join(args[1:]) if len(args) > 1 else ""
-            if not name:
-                return "Usage: /unified set username <name>"
-            return self._cmd_unified_set_username(bridge, data, name)
-        return "Usage: /unified set username <name>"
-
-    async def _run_protokoll(self, bridge: str, data: dict, args: list) -> str:
-        # /unified protokoll open <thread> [sitzung]
-        # /unified protokoll close <thread>
-        action = args[0] if args else ""
-        name = args[1] if len(args) > 1 else ""
-        if action == "open":
-            sitzung = args[2] if len(args) > 2 else ""
-            if not name:
-                return "Usage: /unified protokoll open <name> [sitzung]"
-            return self._cmd_unified_protokoll_open(bridge, data, name, sitzung)
-        if action == "close":
-            if not name:
-                return "Usage: /unified protokoll close <name>"
-            return self._cmd_unified_protokoll_close(bridge, data, name)
-        return "Usage: /unified protokoll <open|close> <name> [sitzung]"
-
-    @staticmethod
-    def _unified_help_text() -> str:
-        return (
-            "Unified Threads — commands (alias /u, e.g. /u c = /unified create):\n"
-            "  /u c <name>                  create <name> — new thread\n"
-            "  /u j <name>                  join <name> — join a thread\n"
-            "  /u l <name>                  leave <name> — remove membership\n"
-            "  /u s <name>                  switch <name> — set active thread\n"
-            "  /u x                         exit — leave session, back to normal chat\n"
-            "  /u d <name> <msg>            send <name> <msg> — one-shot multicast\n"
-            "  /u me <name>                 members <name> — list members\n"
-            "  /u st                        status — list your threads\n"
-            "  /u m <name> <mode>           mode — participant | reactive | off | silent | protokoll\n"
-            "  set username <name>          set your display name\n"
-            "  identity claim <bridge>~<target>   claim you are also that identity\n"
-            "  identity confirm <code>      confirm a claim with the code\n"
-            "  protokoll open <name> [sitzung]    open a protokoll session (leader-only)\n"
-            "  protokoll close <name>       close + write the protokoll artifact (leader-only)\n"
-            "  /u h | /u ? | help           this help\n\n"
-            "Members share one agent session across bridges. Reply to a "
-            "thread with the address unified~<name> (multicast to all members)."
-        )
-
-    def _cmd_unified_create(self, bridge: str, data: dict, name: str) -> str:
-        """Create a unified thread with the sender as first member."""
-        if not name:
-            return "Usage: /unified create <name>"
-        existing = self._unified_threads.get(name)
-        if existing is not None:
-            if existing.get("members"):
-                return f"Unified thread '{name}' already exists."
-            # F19: an orphan placeholder left by the journal replay has
-            # recovered content but no member metadata (no routing). The
-            # create adopts the thread: the recovered content stays in its
-            # buffer and the creator's membership makes it reachable again.
-            member = self._unified_member_record(bridge, data)
-            # F19: keep the pre-adoption shape so a failed persist rolls the
-            # in-RAM membership back (the disk truth stays adopted=False)
-            previous = {k: (k in existing, existing.get(k))
-                        for k in ("name", "created_at", "created_by",
-                                  "members", "aliases", "mode")}
-            existing.setdefault("name", name)
-            existing.setdefault("created_at", _now_iso())
-            existing.setdefault("created_by", data.get("sender", ""))
-            existing["members"] = {
-                self._unified_member_key(bridge, data): member}
-            existing.setdefault("aliases", [])
-            existing.setdefault("mode", "participant")
-            if not self._save_unified_threads():
-                for key, (was_there, old_value) in previous.items():
-                    if was_there:
-                        existing[key] = old_value
-                    else:
-                        existing.pop(key, None)
-                return f"Failed to persist adopted unified thread '{name}'."
-            return (
-                f"Adopted recovered unified thread '{name}' — you are the "
-                f"first member. Reply to unified~{name}."
-            )
-        member = self._unified_member_record(bridge, data)
-        self._unified_threads[name] = {
-            "name": name,
-            "created_at": _now_iso(),
-            "created_by": data.get("sender", ""),
-            "members": {self._unified_member_key(bridge, data): member},
-            "aliases": [],
-            "mode": "participant",
-        }
-        self._save_unified_threads()
-        return f"Created unified thread '{name}'. You are the first member. Reply to unified~{name}."
-
-    def _cmd_unified_status(self, bridge: str, data: dict) -> str:
-        """List all unified threads, the merged identities, and usernames.
-
-        The thread listing is unchanged; the trailing "Identities" section
-        groups each canonical person's addresses (from the identity map) and
-        shows the display name set via ``/unified set username``.
-        """
-        if not self._unified_threads and not self._identity_map:
-            return "No unified threads yet. Create one with /unified create <name>."
-        lines = ["Unified threads:"]
-        for name, thread in self._unified_threads.items():
-            n = len(thread.get("members", {}))
-            lines.append(f"  • {name} — {n} member(s), mode={thread.get('mode', 'participant')}")
-        # Identities section: show merged addresses per person + username.
-        if self._identity_map:
-            lines.append("")
-            lines.append("Identities:")
-            for person, entry in self._identity_map.items():
-                if isinstance(entry, dict):
-                    addrs = list(entry.get("aliases", []))
-                    wrappers = entry.get("wrappers", {})
-                    for w, alias in wrappers.items():
-                        label = f"{w}:{alias}"
-                        if label not in addrs:
-                            addrs.append(label)
-                else:
-                    addrs = list(entry)
-                display = self._usernames.get(person, person)
-                lines.append(f"  • {display} ({person}) — {', '.join(addrs) or '(no aliases)'}")
-        return "\n".join(lines)
-
-    def _cmd_unified_members(self, bridge: str, data: dict, name: str) -> str:
-        """List the members of a unified thread."""
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        members = thread.get("members", {})
-        if not members:
-            return f"Unified thread '{name}' has no members."
-        lines = [f"Members of '{name}':"]
-        for m in members.values():
-            lines.append(f"  • {m['user_name']} ({m['user_id']}) — {m['bridge']}~{m['chat_id']}")
-        return "\n".join(lines)
-
-    def _cmd_unified_join(self, bridge: str, data: dict, name: str) -> str:
-        """Add the sender as a member of a unified thread.
-
-    # if the sender's canonical identity (per the identity map)
-        is already a member, merge the new ``{bridge}:{chat_id}`` address
-        into the existing member's ``addresses`` array instead of creating
-        a duplicate entry. The primary member key stays the first address
-        the person joined from; ``_find_unified_for_member`` also scans
-        ``addresses`` so inbound messages from any merged bridge still
-        route to the thread.
-        """
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        key = self._unified_member_key(bridge, data)
-        members = thread["members"]
-        if key in members:
-            return f"You are already a member of '{name}'."
-        # dedup: same person from a second bridge → merge.
-        person = self._resolve_identity(bridge, data.get("sender", ""))
-        for m in members.values():
-            if m.get("person") == person:
-                addr = {
-                    "bridge": bridge,
-                    "chat_id": data.get("chat", {}).get("id", "") or data.get("sender", ""),
-                    "user_id": data.get("sender", ""),
-                }
-                if addr not in m.setdefault("addresses", []):
-                    m["addresses"].append(addr)
-                self._save_unified_threads()
-                self._paused_threads.get(person, set()).discard(name)
-                self._save_paused_threads()
-                return f"Joined unified thread '{name}'. Reply to unified~{name}."
-        thread["members"][key] = self._unified_member_record(bridge, data)
-        self._save_unified_threads()
-        self._paused_threads.get(person, set()).discard(name)
-        self._save_paused_threads()
-        return f"Joined unified thread '{name}'. Reply to unified~{name}."
-
-    def _cmd_unified_leave(self, bridge: str, data: dict, name: str) -> str:
-        """Remove the sender from a unified thread."""
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        key = self._unified_member_key(bridge, data)
-        if key not in thread.get("members", {}):
-            return f"You are not a member of '{name}'."
-        del thread["members"][key]
-        self._save_unified_threads()
-        return f"Left unified thread '{name}'."
-
-    def _cmd_unified_exit(self, bridge: str, data: dict, name: str = "") -> str:
-        """Leave the unified session and return to normal chat.
-
-        Pauses the sender's routing out of the given thread (or all their
-        threads if no name given): their messages from a member chat go back
-        to the normal per-bridge chat (own agent session), even though they
-        stay a member. Does NOT remove membership (that's `leave`). Re-enter
-        with /unified switch <name> or /unified join <name>.
-        """
-        person = self._resolve_identity(bridge, data.get("sender", ""))
-        paused = self._paused_threads.setdefault(person, set())
-        if name:
-            if name not in self._unified_threads:
-                return f"Unified thread '{name}' not found."
-            paused.add(name)
-        else:
-            # Exit all threads this person is a member of.
-            for tname, thread in self._unified_threads.items():
-                if self._person_in_thread(thread, person):
-                    paused.add(tname)
-        self._save_paused_threads()
-        if name:
-            return f"Exited unified thread '{name}'. Messages from its chats now go to the normal chat."
-        return "Exited the unified session. Your messages now go to the normal chat."
-
-    def _person_in_thread(self, thread: dict, person: str) -> bool:
-        """Return True if ``person`` is a member of ``thread`` (by key or address)."""
-        for key, m in thread.get("members", {}).items():
-            if m.get("person") == person or m.get("user_id") == person:
-                return True
-            for addr in m.get("addresses", []):
-                if addr.get("user_id") == person:
-                    return True
-        return False
-
-    def _cmd_unified_mode(self, bridge: str, data: dict, name: str, mode: str) -> str:
-        """Set the mode of a unified thread (implements the logic)."""
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        if mode not in self.UNIFIED_MODES:
-            return f"Invalid mode '{mode}'. Valid: {', '.join(self.UNIFIED_MODES)}."
-        thread["mode"] = mode
-        self._save_unified_threads()
-        return f"Mode of '{name}' set to '{mode}'."
-
-    def _cmd_unified_switch(self, bridge: str, data: dict, name: str) -> str:
-        """Set the user's active thread.
-
-        Only allowed on threads the user is already a member of — switch is
-        "pick which of my threads is active", not "join a new one". If the
-        user isn't a member, reject with a clear message so they join first.
-        The active thread is stored per canonical person (identity map),
-        so the same person on two bridges switches once.
-        """
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        person = self._resolve_identity(bridge, data.get("sender", ""))
-        # Membership check: the person must be a member (via their canonical
-        # identity) OR via any of their bridge addresses matching the sender.
-        is_member = False
-        for m in thread.get("members", {}).values():
-            if m.get("person") == person:
-                is_member = True
-                break
-            for addr in m.get("addresses", []):
-                if addr.get("user_id") == data.get("sender", ""):
-                    is_member = True
-                    break
-        if not is_member:
-            return (
-                f"You are not a member of '{name}'. "
-                f"Join it first with /unified join {name}."
-            )
-        self._active_threads[person] = name
-        # switching back into a thread unpauses it.
-        self._paused_threads.get(person, set()).discard(name)
-        self._save_active_threads()
-        self._save_paused_threads()
-        return f"Switched to unified thread '{name}'. Your messages now go there."
-
-    async def _cmd_unified_send(
-        self, bridge: str, data: dict, name: str, message: str
-    ) -> str:
-        """Send a one-shot message to a unified thread (multicast), without
-        switching the active thread .
-
-        Uses the existing ``send("unified~<name>", ...)`` multicast path —
-        every member's routable address gets one outbox file. No membership
-        check on the sender: the framework's auth already gates who may
-        address the bridge, and ``send`` itself rejects unknown threads.
-        """
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        if not message:
-            return "Usage: /unified send <name> <message>"
-        result = await self.send(f"unified~{name}", message)
-        if result.success:
-            return f"Sent to unified thread '{name}'."
-        return f"Send failed: {result.error}"
-
-    # ── Identity claim ─────────────────────────────────────────────
-
-    async def _cmd_unified_identity_claim(
-        self, bridge: str, data: dict, target: str
-    ) -> str:
-        """Claim that the sender is also the target identity.
-
-        Sends a 6-digit code to the target bridge. The claim is only activated
-        when the target confirms the code (``/unified identity confirm <code>``),
-        proving control of both accounts (challenge-response). The pending
-        claim is persisted to ``pending_claims.json`` so it survives a restart.
-        """
-        if "~" not in target:
-            return "Usage: /unified identity claim <bridge>~<target>"
-        target_bridge, _, target_id = target.partition("~")
-        if target_bridge not in self._bridges:
-            return (
-                f"Unknown bridge '{target_bridge}'. "
-                f"Registered: {', '.join(self._bridges) or '(none)'}"
-            )
-        source = f"{bridge}:{data.get('sender', '')}"
-        code = f"{secrets.randbelow(1_000_000):06d}"
-        claim_id = str(uuid.uuid4())[:8]
-        self._pending_claims[claim_id] = {
-            "code": code,
-            "source": source,
-            "target": target,
-            "expires": time.time() + 300,  # 5 min
-            "attempts": 0,
-        }
-        self._save_pending_claims()
-        # Send the code to the target bridge so only someone who reads that
-        # bridge can confirm (challenge-response).
-        await self._write_outbox(target_bridge, target, text=f"Identity claim code: {code}")
-        # the code is the challenge secret and proves control of the
-        # *target* account. It must NOT be echoed back to the claimer — otherwise
-        # anyone who can issue a claim can confirm it themselves without ever
-        # reading the target bridge. The claimer only needs to know that a code
-        # was sent and how the target confirms it.
-        return (
-            f"Claim sent. A 6-digit code was sent to {target}. "
-            f"Have them confirm it with /unified identity confirm from {target_bridge}."
-        )
-
-    def _cmd_unified_identity_confirm(
-        self, bridge: str, data: dict, code: str
-    ) -> str:
-        """Confirm an identity claim with the code.
-
-        The confirm must come from the claimed target bridge/identity — only
-        someone who reads the target bridge received the code, so matching it
-        proves control of both accounts (challenge-response). On success the
-        target alias is merged into the source person's identity-map entry and
-        the pending claim is cleared.
-
-        Two-pass flow: a wrong code is a FULL miss only when it
-        matches none of the candidate claims — then every candidate gets an
-        attempt and expired-counted ones are dropped (brute-force guard).
-        A matching code confirms exactly that one claim and must not burn
-        attempts on unrelated claims of the same bridge (review finding
-        2026-09-13: same-bridge griefing; the 2026-08-11 fix only covered
-        the cross-bridge case).
-        """
-        now = time.time()
-        # Candidates: open, unexpired claims whose TARGET bridge matches the
-        # sender's bridge (as before).
-        candidates = [
-            (claim_id, claim)
-            for claim_id, claim in list(self._pending_claims.items())
-            if claim["target"].partition("~")[0] == bridge
-            and now <= claim["expires"]
-        ]
-        # Pass 1 (match): confirm the one claim whose code matches — no
-        # attempt is counted anywhere on a hit.
-        for claim_id, claim in candidates:
-            if claim["code"] != code:
-                continue
-            # The confirm must come from the target bridge/identity.
-            target_bridge, _, target_id = claim["target"].partition("~")
-            if bridge != target_bridge or data.get("sender", "") != target_id:
-                return "Confirm must come from the claimed target identity."
-            # Merge: add the target alias to the source person.
-            source_bridge, _, source_id = claim["source"].partition(":")
-            person = self._resolve_identity(source_bridge, source_id)
-            entry = self._identity_map.get(person)
-            if isinstance(entry, dict):
-                entry.setdefault("aliases", [])
-                entry.setdefault("wrappers", {})
-                if target_id not in entry["aliases"]:
-                    entry["aliases"].append(target_id)
-                entry["wrappers"][target_bridge] = target_id
-            elif isinstance(entry, list):
-                # legacy bare list → upgrade to current shape
-                if target_id not in entry:
-                    entry.append(target_id)
-                self._identity_map[person] = {
-                    "aliases": entry,
-                    "wrappers": {target_bridge: target_id},
-                }
-            else:
-                # no entry yet → create one
-                self._identity_map[person] = {
-                    "aliases": [source_id, target_id],
-                    "wrappers": {source_bridge: source_id, target_bridge: target_id},
-                }
-            self._save_identity_map()
-            del self._pending_claims[claim_id]
-            self._save_pending_claims()
-            return f"Confirmed. {source_id} and {target_id} are now the same person."
-        # Pass 2 (miss): the code matched no candidate — count one attempt on
-        # every candidate and drop those that reach the attempt cap. This
-        # stays the brute-force guard against code guessing on one's own
-        # claim (review finding 2026-08-10); cross- and same-bridge
-        # bystanders are only touched on a genuine miss.
-        changed = bool(candidates)
-        for claim_id, claim in candidates:
-            claim["attempts"] = claim.get("attempts", 0) + 1
-            if claim["attempts"] >= self.IDENTITY_CONFIRM_MAX_ATTEMPTS:
-                del self._pending_claims[claim_id]
-        # Expired candidates were filtered out above; purge them from the
-        # persisted map so expired claims do not linger.
-        expired = [
-            claim_id
-            for claim_id, claim in self._pending_claims.items()
-            if claim["target"].partition("~")[0] == bridge and time.time() > claim["expires"]
-        ]
-        for claim_id in expired:
-            del self._pending_claims[claim_id]
-            changed = True
-        if changed:
-            self._save_pending_claims()
-        return "Invalid or unknown code."
-
-    def _cmd_unified_set_username(self, bridge: str, data: dict, name: str) -> str:
-        """Set the display name of the sender's canonical person.
-
-        Stored per canonical person (identity map) so the same person on two
-        bridges sets it once. Persisted to ``usernames.json``.
-        """
-        if not name:
-            return "Usage: /unified set username <name>"
-        person = self._resolve_identity(bridge, data.get("sender", ""))
-        self._usernames[person] = name
-        self._save_usernames()
-        return f"Username set to '{name}'."
-
-    # ── protokoll lifecycle ──────────────────────────────────
-
-    def _safe_protokoll_name(self, raw: str) -> str | None:
-        """Filesystem-safe protokoll sitzung/thread leaf name.
-
-        Mirrors :meth:`_resolve_media_path`: the candidate artifact path is
-        canonicalized and must stay under ``<bridge_dir>/protokoll``; a
-        crafted ``../``-traversal (or absolute path) escapes the bridge
-        tree and is rejected (returns ``None``). The returned name is the
-        ``Path(raw).name`` basename so nested separators collapse to a
-        single leaf — the artifact always lands at
-        ``<bridge_dir>/protokoll/<thread>/<basename>.md``.
-        """
-        if not raw or not self._bridge_dir:
-            return None
-        base = self._bridge_dir / "protokoll"
-        candidate = (base / f"{raw}.md")
-        try:
-            resolved = candidate.resolve()
-        except (OSError, ValueError):
-            return None
-        if not resolved.is_relative_to(self._bridge_dir.resolve()):
-            logger.warning(
-                "Rejecting protokoll name escaping bridge dir: %r (resolved: %s)",
-                raw, resolved,
-            )
-            return None
-        leaf = Path(raw).name
-        if not leaf or leaf in (".", ".."):
-            return None
-        return leaf
-
-    def _protokoll_dir(self, thread_name: str) -> Path:
-        """Directory where protokoll artifacts are stored: <bridge_dir>/protokoll/<thread>/.
-
-    # the thread name is used as a filesystem directory component and
-        must never escape the ``protokoll`` root. A crafted name like ``../../evil``
-        (or an absolute path) is collapsed to its basename leaf, so the artifact
-        always lands under ``<bridge_dir>/protokoll/<basename>/``. Lookup by the
-        original thread name is unaffected — this only sanitizes the on-disk dir.
-        """
-        if not self._bridge_dir:
-            return Path()
-        leaf = Path(thread_name).name
-        if not leaf or leaf in (".", ".."):
-            return Path()
-        return self._bridge_dir / "protokoll" / leaf
-
-    def _cmd_unified_protokoll_open(
-        self, bridge: str, data: dict, name: str, sitzung: str = ""
-    ) -> str:
-        """Open a protokoll session (leader-only).
-
-        ``/unified protokoll open <thread> [sitzung]`` — the sender must be
-        the thread leader (``created_by``). Records an active ``protokoll``
-        state on the thread that the inbound path appends messages to.
-        The session name defaults to the thread name.
-        """
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        sender = data.get("sender", "")
-        if sender != thread.get("created_by", ""):
-            return "Protokoll is leader-only. Only the thread creator can open a session."
-        # sanitize the sitzung name BEFORE storing it. A malicious
-        # name like `../../evil` would otherwise escape the protokoll dir
-        # when the artifact is written on close.
-        raw_sitzung = sitzung or name
-        sitzung_name = self._safe_protokoll_name(raw_sitzung)
-        if sitzung_name is None:
-            return (
-                f"Invalid protokoll session name '{raw_sitzung}': name must "
-                f"not escape the protokoll directory."
-            )
-        had_prot = "protokoll" in thread
-        previous_prot = thread.get("protokoll")
-        previous_mode = thread.get("mode")
-        thread["protokoll"] = {
-            "name": sitzung_name,
-            "opened_at": _now_iso(),
-            "opened_by": sender,
-            "messages": [],
-        }
-        thread["mode"] = "protokoll"
-        if not self._save_unified_threads():
-            # a failed state write must not report a successful open: roll
-            # the in-RAM mutation back (the disk truth is the old state)
-            if had_prot:
-                thread["protokoll"] = previous_prot
-            else:
-                thread.pop("protokoll", None)
-            if previous_mode is None:
-                thread.pop("mode", None)
-            else:
-                thread["mode"] = previous_mode
-            return (
-                f"Failed to persist protokoll open for '{name}' — the "
-                f"state write failed; the session is NOT open."
-            )
-        return (
-            f"Protokoll session '{sitzung_name}' opened for '{name}'. "
-            f"Incoming messages are collected; close with "
-            f"/unified protokoll close {name}."
-        )
-
-    def _cmd_unified_protokoll_close(
-        self, bridge: str, data: dict, name: str
-    ) -> str:
-        """Close the protokoll session and write the artifact (leader-only).
-
-        Renders the collected messages as Markdown under
-        ``<bridge_dir>/protokoll/<thread>/<sitzung>.md`` and clears the
-        live ``protokoll`` state. If no session is open, replies with a
-        hint instead.
-        """
-        thread = self._unified_threads.get(name)
-        if not thread:
-            return f"Unified thread '{name}' not found."
-        sender = data.get("sender", "")
-        if sender != thread.get("created_by", ""):
-            return "Protokoll is leader-only. Only the thread creator can close a session."
-        prot = thread.get("protokoll")
-        if not prot:
-            return (
-                f"No open protokoll session for '{name}'. "
-                f"Open one with /unified protokoll open {name}."
-            )
-        # re-sanitize the stored sitzung name (defence-in-depth —
-        # an older adapter version may have accepted a traversal name, or
-        # the persistence file may have been tampered with). The artifact
-        # path is built from this name; refuse to write if it escapes.
-        raw_sitzung = prot.get("name", name)
-        sitzung_name = self._safe_protokoll_name(raw_sitzung)
-        if sitzung_name is None:
-            logger.warning(
-                "Rejecting protokoll close with unsafe stored name %r (thread=%s)",
-                raw_sitzung, name,
-            )
-            return (
-                f"Invalid protokoll session name '{raw_sitzung}': name "
-                f"escapes the protokoll directory. Artifact not written."
-            )
-        out_dir = self._protokoll_dir(name)
-        try:
-            _mkdir_private(out_dir)  # owner-only, umask-independent
-        except OSError as e:
-            return f"Failed to create protokoll dir: {e}"
-        lines = [
-            f"# Protokoll: {sitzung_name}",
-            "",
-            f"- Thread: {name}",
-            f"- Opened: {prot.get('opened_at', '')}",
-            f"- Closed: {_now_iso()}",
-            f"- Leader: {prot.get('opened_by', sender)}",
-            "",
-            "## Verlauf",
-            "",
-        ]
-        msgs = prot.get("messages", [])
-        if not msgs:
-            lines.append("_Keine Nachrichten gesammelt._")
-            lines.append("")
-            lines.append(
-                "> Hinweis: Diese Sitzung wurde nachträglich angelegt. Die "
-                "Zusammenfassung der Historie übernimmt der Agent auf Anforderung."
-            )
-            lines.append("")
-        else:
-            for m in msgs:
-                ts = m.get("ts", "")
-                who = m.get("sender_name") or m.get("sender", "")
-                lines.append(f"### {ts} — {who}")
-                lines.append("")
-                lines.append(m.get("text", ""))
-                lines.append("")
-        artifact = out_dir / f"{sitzung_name}.md"
-        try:
-            artifact.write_text("\n".join(lines), "utf-8")
-        except OSError as e:
-            return f"Failed to write protokoll artifact: {e}"
-        # Clear the live state and revert to participant mode.
-        previous_prot = prot
-        previous_mode = thread.get("mode")
-        thread["protokoll"] = None
-        thread["mode"] = "participant"
-        if not self._save_unified_threads():
-            # the artifact landed, but the state write did not: report the
-            # failure instead of a successful close and keep the session
-            # open in RAM (the disk truth is still the open session)
-            thread["protokoll"] = previous_prot
-            if previous_mode is None:
-                thread.pop("mode", None)
-            else:
-                thread["mode"] = previous_mode
-            return (
-                f"Failed to persist protokoll close for '{name}' — the "
-                f"state write failed; the session is still open (artifact "
-                f"was written to {artifact})."
-            )
-        return (
-            f"Protokoll session '{sitzung_name}' closed. "
-            f"Artifact: {artifact}"
-        )
-
+        return self._host._relay_progress_state(dedupe_key, target) == "created"

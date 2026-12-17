@@ -170,6 +170,10 @@ def test_ensure_media_dirs_is_0700(_permissive_umask, _register_platform,
 def test_standalone_send_outbox_is_0700(_permissive_umask, tmp_path):
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
+    reg = bridge_dir / "registry"
+    reg.mkdir()
+    (reg / "imsg.yaml").write_text(
+        "name: imsg\ntarget_format: [chat_id]\n", encoding="utf-8")
     cfg = PlatformConfig(enabled=True, extra={"bridge_dir": str(bridge_dir)})
     res = asyncio.run(_standalone_send(cfg, "imsg~chat1", "hello"))
     assert res.get("success"), res

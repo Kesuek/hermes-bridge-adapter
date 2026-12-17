@@ -6,6 +6,27 @@ Instead of each messaging platform connecting directly to the Gateway, the Bridg
 
 **Terminology:** an **External Service** is the messaging platform itself (your messaging service, a chatbot, …). An **External Service Wrapper** (or just *wrapper*) is the script that binds that platform to the JSON-file contract — it reads `outbox/`, writes `inbox/` and `status/`, and copies attachments. The adapter never talks to the platform directly; it only exchanges JSON files with the wrapper.
 
+## Package Structure
+
+The adapter is a package of small modules with typed contracts: one module per
+concern, explicit docking points, and a single composition root
+(`adapter/facade.py`). Every message runs through one universal target check
+(`commands.parse` then the `auth`/`router` modules), and a fan-out from a
+unified thread expands into parallel per-copy deliveries. The import
+direction and the opaque-raw-JSON rule are enforced by an AST test. See
+[`adapter/README.md`](adapter/README.md) for the module map, the import rule
+and how to add a new gate or service.
+
+## Interactive flow diagram
+
+[`docs/flow.html`](docs/flow.html) is a self-contained interactive walk-through
+of the module flow (26 modules): eight scenarios animate one message step by
+step through the modules — including the unknown-sender gates, a refused
+command, router drop → quarantine and the operator `system~quarantine` query.
+Every module box is clickable for its summary, and each step prints its
+`bridgeadapter://<module>` log line. Open the file in a browser; it needs no
+network access or build step.
+
 ## How It Works
 
 ```

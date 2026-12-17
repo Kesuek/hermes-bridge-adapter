@@ -1148,11 +1148,10 @@ def test_inbound_relays_to_other_members(tmp_path):
 
 
 def test_relay_dedup_same_person_two_bridges(tmp_path):
-    """Phase 4: relay dedups per (bridge, chat_id), not per person.
+    """Fan-out excludes the sender by identity, including merged addresses.
 
-    A person who joined from two bridges still receives the message on each
-    of their addresses (multicast); the dedup guarantees the SAME address
-    is never written twice.
+    A person who joined from two bridges is one identity; their merged
+    addresses all match the sender, so no copy is written back to them.
     """
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
@@ -1162,12 +1161,13 @@ def test_relay_dedup_same_person_two_bridges(tmp_path):
         {"sender": "user@example.com", "chat": {"id": "u1"}},
         "projekt",
     )
-    # same person joins from talk → merges into the one member 
+    # same person joins from talk → merges into the one member
     a._cmd_unified_join("talk", {"sender": "alex", "chat": {"id": "t1"}}, "projekt")
-    asyncio.run(a._relay_to_other_members("projekt", "imsg", "Alex", "Hallo"))
-    # alex is on talk (1 address) → exactly 1 talk outbox file
+    asyncio.run(a._relay_to_other_members(
+        "projekt", "imsg", "Alex", "Hallo",
+        sender_identity="imsg~user@example.com"))
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
-    assert len(talk_files) == 1, "relay must dedup same address, not same person"
+    assert talk_files == [], "sender identity must exclude all merged addresses"
 
 
 def test_unified_exit_pauses_thread_routing(tmp_path):
@@ -1219,6 +1219,7 @@ def test_paused_thread_does_not_route_to_unified(tmp_path):
 def test_unified_alias_u_shortcut(tmp_path):
     from unittest.mock import AsyncMock
     a = _make_adapter(tmp_path)
+    a._bridges = ["imsg"]
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
     a.handle_message = AsyncMock()
@@ -1726,6 +1727,9 @@ def test_unified_command_requires_authorized_sender(tmp_path):
     assert not files, "unauthorized user must not trigger outbound claim send"
     # And no pending claim was recorded.
     assert not a._pending_claims, "unauthorized user must not create a pending claim"
+    # The refused command is not swallowed: the row falls through to the
+    # gateway like any unauthorized message (core gate decides).
+    assert a.handle_message.await_count == 1
 
 
 def test_unified_command_allowed_for_authorized_sender(tmp_path):

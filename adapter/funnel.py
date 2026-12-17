@@ -36,16 +36,14 @@ so a restart owns whatever it finds (J10). The transaction is one plain
 in-process object per call — the adapter keeps no per-call flags.
 """
 
-import asyncio
-import logging
 import time
-from pathlib import Path
 
 from gateway.platforms.base import BasePlatformAdapter
-from .journal import DEFAULT_WINDOW
+from .contracts import DEFAULT_WINDOW
+from .log import get_logger
 from .state import _merge_by_euid
 
-logger = logging.getLogger("adapter")
+_log = get_logger("funnel")
 
 
 def _handed_off(receipt) -> bool:
@@ -174,7 +172,7 @@ class InboxTransaction:
                 # put — the pending records suppress nothing (L1), so the
                 # row re-polls and the transferred batch is resolved by
                 # euid re-merge (never by repeating a mark).
-                logger.warning(
+                _log.warning(
                     "delivered mark stayed unwritten for batch %s — row and "
                     "batch kept, ownership transferred to the resolution "
                     "owner", (self.flush or {}).get("bid"))
@@ -225,7 +223,7 @@ class InboxTransaction:
         if not owner._save_unified_threads():
             st["buffer"] = buf
             owner._note_pending_undo(name, euid)
-            logger.warning(
+            _log.warning(
                 "frequency ledger copy %s could not be taken back — "
                 "retried before the next attempt", euid)
 
@@ -279,7 +277,7 @@ class InboxTransaction:
             if not self._retry_promote(
                     lambda: owner._promote_dedupe_key(key),
                     f"dedupe key {key!r}"):
-                logger.warning(
+                _log.warning(
                     "row bookkeeping incomplete: dedupe key %r not confirmed "
                     "— row kept for the retry", self.pending_key)
                 return False
@@ -289,7 +287,7 @@ class InboxTransaction:
             if not self._retry_promote(
                     lambda k=key: owner._promote_dispatched_id(k),
                     f"dispatched id {key!r}"):
-                logger.warning(
+                _log.warning(
                     "row bookkeeping incomplete: dispatched id %r not "
                     "confirmed — row kept for the retry", key)
                 return False
@@ -301,7 +299,7 @@ class InboxTransaction:
         for attempt in range(1, self.WRITE_RETRIES + 1):
             if promote():
                 return True
-            logger.warning(
+            _log.warning(
                 "row bookkeeping: %s not durable (attempt %d/%d)",
                 label, attempt, self.WRITE_RETRIES)
         return False
@@ -331,7 +329,7 @@ class InboxTransaction:
         for attempt in range(1, self.WRITE_RETRIES + 1):
             if self._owner._journal_mark_delivered(bid):
                 return True
-            logger.warning(
+            _log.warning(
                 "flush batch %s: delivered mark not durable (attempt %d/%d)",
                 bid, attempt, self.WRITE_RETRIES)
         return False
@@ -361,11 +359,11 @@ class InboxTransaction:
         front of the unlink. A failed promotion keeps the row (the drop is
         deterministic, so the next re-poll retries it) and the batch.
         """
-        logger.info(
+        _log.info(
             "terminal drop after the flush consumed the buffer — re-arming "
             "the batch instead of marking it delivered")
         if not self._confirm():
-            logger.warning(
+            _log.warning(
                 "terminal drop: row bookkeeping not durable — row and batch "
                 "kept for the retry")
             self._transfer()
@@ -391,7 +389,7 @@ class InboxTransaction:
         name = ctx.get("name") or ""
         owner = self._owner
         if name not in owner._unified_threads:
-            logger.warning(
+            _log.warning(
                 "entry-flush re-arm: thread %r gone — entries stay in the "
                 "flush journal for the restart replay", name)
             owner._journal_transfer(ctx.get("bid"))
@@ -405,71 +403,13 @@ class InboxTransaction:
             ctx.get("window") or DEFAULT_WINDOW)
         if owner._save_unified_threads():
             owner._journal_pop(ctx.get("bid"))
-            logger.warning(
+            _log.warning(
                 "entry-flush re-armed %d entries for %r (durable)",
                 len(merged), name)
         else:
-            logger.warning(
+            _log.warning(
                 "entry-flush re-arm persist failed for %r — the batch stays "
                 "in the flush journal (sole durable copy)", name)
             # Ownership transfer (§9.1): the retained batch is resolved by
             # the thread's next flush attempt or the periodic sweep.
             owner._journal_transfer(ctx.get("bid"))
-
-
-class FunnelMixin:
-    """THE inbox funnel (F4: exactly one place orders these writes)."""
-
-    def _txn(self) -> InboxTransaction:
-        """The active transaction of the row currently in the pipeline."""
-        txn = getattr(self, "_active_txn", None)
-        if txn is None:
-            raise RuntimeError(
-                "pipeline phase ran outside the funnel transaction")
-        return txn
-
-    async def _process_incoming(
-        self, bridge: str, data: dict, filepath: Path
-    ) -> dict | None:
-        """One ordered transaction per inbox row (F1/F2/F3).
-
-        The phases report into the transaction; this wrapper decides the
-        disposition. An exception or cancellation BEFORE the handoff takes
-        F2 (release + re-arm) and propagates — the row stays for the retry.
-        A hard interpreter stop (KeyboardInterrupt/SystemExit) deliberately
-        takes no disposition: the journal batch plus the restart replay own
-        the content then, exactly like a process crash.
-        """
-        txn = InboxTransaction(self, bridge, filepath)
-        previous = getattr(self, "_active_txn", None)
-        self._active_txn = txn
-        if (getattr(self, "_unified_state_unreadable", False)
-                or getattr(self, "_unified_replay_failed", False)):
-            # F03: fail before the first side effect — no ledger stamp, no
-            # dispatch, no seen-marker, no row consumption while the state
-            # file is unreadable or the journal has not converged (the
-            # gates would run on an empty thread map and free the row)
-            self._active_txn = previous
-            raise RuntimeError(
-                "unified state unreadable — ingress halted, row stays")
-        if getattr(self, "_dedup_corrupt", False):
-            # F05: a corrupt dedupe ledger blocks ALL dependent deliveries
-            # before the first effect — nothing dispatches or gets acked
-            # while the ledger cannot record what happened
-            self._active_txn = previous
-            raise RuntimeError(
-                "dedup ledger corrupt — ingress halted, row stays")
-        try:
-            try:
-                receipt = await self._process_incoming_impl(
-                    bridge, data, filepath)
-            except asyncio.CancelledError:
-                txn.abort()          # F2 — release, then re-arm, then stop
-                raise
-            except Exception:
-                txn.abort()          # F2 — row stays on disk for the retry
-                raise
-            txn.settle(receipt)      # F1 / F3
-            return receipt
-        finally:
-            self._active_txn = previous

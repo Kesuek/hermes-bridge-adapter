@@ -42,26 +42,23 @@ exist and both live here, where the one-time legacy data is read:
   applied by the next replay.
 """
 
+from __future__ import annotations
+
+
 import copy
+import hashlib
 import json
-import logging
 import time
 import uuid
 
-from .quarantine import (
-    QuarantineCorrupt,
-    QuarantineStore,
-    identity_key,
-)
+from .contracts import DEFAULT_WINDOW
+from .log import get_logger
 from .state import _merge_by_euid
 
-logger = logging.getLogger("adapter")
+_log = get_logger("journal")
 
 FILENAME = "unified_flush_journal.json"
 
-# Entries restored by a replay open their digest window for this many
-# seconds when the record carried no usable window of its own.
-DEFAULT_WINDOW = 25.0
 
 
 class JournalCorrupt(RuntimeError):
@@ -246,7 +243,7 @@ class FlushJournal:
         try:
             return self.load()
         except JournalCorrupt as e:
-            logger.warning("Bad %s: %s", FILENAME, e)
+            _log.warning("Bad %s: %s", FILENAME, e)
             return {"batches": []}
 
     @classmethod
@@ -315,7 +312,7 @@ class FlushJournal:
         try:
             journal = self.load()
         except JournalCorrupt as e:
-            logger.warning("Refusing to journal a flush: %s", e)
+            _log.warning("Refusing to journal a flush: %s", e)
             return None
         p = self.path()
         if not p:
@@ -353,7 +350,7 @@ class FlushJournal:
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
-            logger.warning("Cannot mark a delivered batch: %s", e)
+            _log.warning("Cannot mark a delivered batch: %s", e)
             return False
         p = self.path()
         if not p:
@@ -379,7 +376,7 @@ class FlushJournal:
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
-            logger.warning("Cannot remove a batch: %s", e)
+            _log.warning("Cannot remove a batch: %s", e)
             return False
         p = self.path()
         if not p:
@@ -393,7 +390,7 @@ class FlushJournal:
             try:
                 p.unlink()
             except OSError as e:
-                logger.warning("%s unlink failed: %s", FILENAME, e)
+                _log.warning("%s unlink failed: %s", FILENAME, e)
             return True
         return self._write(p, remaining)
 
@@ -424,7 +421,7 @@ class FlushJournal:
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
-            logger.warning("Cannot resolve flush journal batches: %s", e)
+            _log.warning("Cannot resolve flush journal batches: %s", e)
             return False
         p = self.path()
         if not p:
@@ -502,11 +499,11 @@ class FlushJournal:
             qid = store.add(batch["bid"], batch.get("name"), entries, overlap)
             if qid is None:
                 self._rollback(before)
-                logger.warning(
+                _log.warning(
                     "resolution: quarantine write failed — the batch stays "
                     "in the journal")
                 return False
-            logger.warning(
+            _log.warning(
                 "resolution: pure-legacy overlap of thread %r quarantined as "
                 "%s — awaiting an operator decision",
                 batch.get("name"), qid)
@@ -519,14 +516,14 @@ class FlushJournal:
             st["buffer"] = _merge_by_euid(st.get("buffer") or [], entries)
             st["state"] = "digesting"
             st["digest_until"] = now + (windows.get(key) or DEFAULT_WINDOW)
-            logger.warning(
+            _log.warning(
                 "resolution: re-merged %d journal entr(ies) into %r "
                 "(checked persist next)", len(entries), key)
 
         if any(merged.values()) or adopted or ram_ahead:
             if not self._owner._save_unified_threads():
                 self._rollback(before)
-                logger.warning(
+                _log.warning(
                     "resolution persist failed — the batch stays in the "
                     "journal (sole durable copy); the next attempt repeats "
                     "this resolution")
@@ -553,7 +550,7 @@ class FlushJournal:
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
-            logger.warning("Cannot supersede journal batches: %s", e)
+            _log.warning("Cannot supersede journal batches: %s", e)
             return False
         delivered = next((b for b in batches if b["bid"] == bid), None)
         if delivered is None:
@@ -595,12 +592,12 @@ class FlushJournal:
             if not self._write(p, []):
                 return False
             self._delete()
-            logger.info(
+            _log.info(
                 "J8 supersession: %d covered batch(es) retired", len(victims))
             return True
         if not self._write(p, remaining):
             return False
-        logger.info(
+        _log.info(
             "J8 supersession: %d covered batch(es) retired", len(victims))
         return True
 
@@ -620,13 +617,13 @@ class FlushJournal:
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
-            logger.warning("Refusing to replay a corrupt %s: %s", FILENAME, e)
+            _log.warning("Refusing to replay a corrupt %s: %s", FILENAME, e)
             return False
         store = self.quarantine()
         try:
             records = store.load()["quarantined"]
         except QuarantineCorrupt as e:
-            logger.warning(
+            _log.warning(
                 "Refusing to replay with a corrupt quarantine file: %s", e)
             return False
         if not self._apply_decisions(store, records):
@@ -637,7 +634,7 @@ class FlushJournal:
         try:
             batches = self.load()["batches"]
         except JournalCorrupt as e:
-            logger.warning("Refusing to replay a corrupt %s: %s", FILENAME, e)
+            _log.warning("Refusing to replay a corrupt %s: %s", FILENAME, e)
             return False
 
         pending = [b for b in batches if b.get("delivered") is not True]
@@ -685,11 +682,11 @@ class FlushJournal:
             qid = store.add(batch["bid"], batch.get("name"), entries, overlap)
             if qid is None:
                 self._rollback(before)
-                logger.warning(
+                _log.warning(
                     "flush journal replay: quarantine write failed — "
                     "the batch stays in the journal")
                 return False
-            logger.warning(
+            _log.warning(
                 "flush journal replay: pure-legacy overlap of thread %r "
                 "quarantined as %s (%d entries) — awaiting an operator "
                 "decision", batch.get("name"), qid, len(entries))
@@ -706,7 +703,7 @@ class FlushJournal:
             st.setdefault("buffer", [])[:0] = entries
             st["state"] = "digesting"
             st["digest_until"] = now + (windows.get(name) or DEFAULT_WINDOW)
-            logger.info(
+            _log.info(
                 "flush journal replay: %d entries restaged for %r",
                 len(entries), name)
 
@@ -715,7 +712,7 @@ class FlushJournal:
                 # RAM must not run ahead of the durable state the journal
                 # still guards; the next replay starts from the same bytes.
                 self._rollback(before)
-                logger.warning(
+                _log.warning(
                     "flush journal replay persist failed — journal kept for "
                     "the next replay")
                 return False
@@ -733,7 +730,7 @@ class FlushJournal:
         """
         undecided = [r for r in records if r.get("decision") is None]
         if undecided:
-            logger.warning(
+            _log.warning(
                 "%d quarantined legacy batch(es) await an operator decision "
                 "in %s: %s", len(undecided), store.path(),
                 ", ".join(str(r.get("qid")) for r in undecided))
@@ -751,7 +748,7 @@ class FlushJournal:
                 try:
                     batch_list = self.load()["batches"]
                 except JournalCorrupt as e:
-                    logger.warning(
+                    _log.warning(
                         "Cannot apply quarantine decision %s: %s",
                         record.get("qid"), e)
                     return False
@@ -760,7 +757,7 @@ class FlushJournal:
                 if (match is not None
                         and self._record_covers_batch(match, record)):
                     if not self.pop(bid):
-                        logger.warning(
+                        _log.warning(
                             "quarantine record %s: covered source batch %s "
                             "could not be removed — decision not applied "
                             "yet", record.get("qid"), bid)
@@ -772,7 +769,7 @@ class FlushJournal:
             # is the entire content decision. Retire either way, and only
             # after the deliver apply persisted.
             if not store.pop(record.get("qid")):
-                logger.warning(
+                _log.warning(
                     "quarantine record %s could not be retired — the next "
                     "replay re-applies it", record.get("qid"))
                 return False
@@ -827,11 +824,11 @@ class FlushJournal:
         st["digest_until"] = time.time() + DEFAULT_WINDOW
         if not self._owner._save_unified_threads():
             self._rollback(before)
-            logger.warning(
+            _log.warning(
                 "quarantine decision apply persist failed for %r — the "
                 "record and its euids stay the sole copy", name)
             return False
-        logger.info(
+        _log.info(
             "quarantine decision applied: %d entries delivered for %r",
             len(additions), name)
         return True
@@ -962,4 +959,247 @@ class FlushJournal:
         try:
             p.unlink()
         except OSError as e:
-            logger.warning("%s unlink failed: %s", FILENAME, e)
+            _log.warning("%s unlink failed: %s", FILENAME, e)
+
+
+# ── Quarantine sidecar (legacy replay overlap, JQ) ──────────────────
+
+QUARANTINE_FILENAME = "unified_flush_journal_quarantine.json"
+
+OUTCOMES = ("deliver", "adopt_as_duplicate")
+
+
+class QuarantineCorrupt(RuntimeError):
+    """The quarantine file violates its schema; the bytes stay untouched."""
+
+
+def identity_key(entry, with_mid: bool = True) -> str:
+    """Canonical text of an entry's exact legacy identity tuple.
+
+    ``(mid, sender, ts)`` when the entry carries a mid (``with_mid``),
+    ``(sender, text, ts)`` otherwise — exact tuple equality, never a
+    heuristic (the operator reads the multiset, the engine never resolves
+    by content).
+    """
+    try:
+        ts = float(entry.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    mid = entry.get("mid")
+    if with_mid and isinstance(mid, str) and mid:
+        parts = ["mid", mid, str(entry.get("sender") or ""), repr(ts)]
+    else:
+        parts = ["text", str(entry.get("sender") or ""),
+                 str(entry.get("text") or ""), repr(ts)]
+    return json.dumps(parts, ensure_ascii=False)
+
+
+def qid_for(bid: str, name: str, keys) -> str:
+    """Deterministic AND collision-free quarantine id.
+
+    The unique batch id is part of the hash, so two DIFFERENT batches
+    with identical content derive two different ids (each quarantines as
+    its own record) while a re-run of the SAME batch re-derives its own.
+    """
+    payload = "q|" + str(bid) + "|" + str(name) + "|" + "|".join(sorted(keys))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+class QuarantineStore:
+    """The JQ sidecar: records awaiting a decision and recorded decisions."""
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    def path(self):
+        base = self._owner._unified_path()
+        return base.with_name(QUARANTINE_FILENAME) if base else None
+
+    # ── reads ─────────────────────────────────────────────────────────
+
+    def load(self) -> dict:
+        """Read and schema-validate the sidecar; missing reads as empty."""
+        p = self.path()
+        if not p or not p.exists():
+            return {"quarantined": []}
+        try:
+            data = json.loads(p.read_text("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise QuarantineCorrupt(f"unreadable quarantine file: {e}") from e
+        return self._validate(data)
+
+    def read(self) -> dict:
+        """Best-effort read for diagnostics — never raises."""
+        try:
+            return self.load()
+        except QuarantineCorrupt as e:
+            _log.warning("Bad %s: %s", QUARANTINE_FILENAME, e)
+            return {"quarantined": []}
+
+    @classmethod
+    def _validate(cls, data) -> dict:
+        if not isinstance(data, dict):
+            raise QuarantineCorrupt("quarantine file is not an object")
+        records = data.get("quarantined")
+        if not isinstance(records, list):
+            raise QuarantineCorrupt("quarantine file carries no record list")
+        for record in records:
+            cls._validate_record(record)
+        return data
+
+    @staticmethod
+    def _validate_record(record) -> None:
+        if not isinstance(record, dict):
+            raise QuarantineCorrupt("quarantine record is not an object")
+        for key in ("qid", "bid", "name"):
+            if not isinstance(record.get(key), str) or not record[key]:
+                raise QuarantineCorrupt(f"quarantine record carries no {key}")
+        entries = record.get("entries")
+        if not isinstance(entries, list) or not entries:
+            raise QuarantineCorrupt("quarantine record carries no entries")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise QuarantineCorrupt("quarantine entry is not an object")
+            for key in ("sender", "text"):
+                if not isinstance(entry.get(key), str):
+                    raise QuarantineCorrupt(f"quarantine entry carries no {key}")
+            if isinstance(entry.get("ts"), bool) or not isinstance(
+                    entry.get("ts"), (int, float)):
+                raise QuarantineCorrupt("quarantine entry carries no numeric ts")
+            if not isinstance(entry.get("euid"), str) or not entry["euid"]:
+                # Stamped at quarantine time, BEFORE any decision exists.
+                raise QuarantineCorrupt("quarantine entry carries no euid")
+            if "mid" in entry and not isinstance(entry["mid"], str):
+                raise QuarantineCorrupt("quarantine entry mid is not a string")
+            if "dispatched" in entry and entry["dispatched"] is not True:
+                raise QuarantineCorrupt(
+                    "quarantine entry dispatched flag is not true")
+        overlap = record.get("overlap")
+        if not isinstance(overlap, list):
+            raise QuarantineCorrupt("quarantine record carries no overlap list")
+        for item in overlap:
+            if (not isinstance(item, list) or len(item) != 3
+                    or not isinstance(item[0], str)
+                    or isinstance(item[1], bool) or not isinstance(item[1], int)
+                    or isinstance(item[2], bool) or not isinstance(item[2], int)):
+                raise QuarantineCorrupt("quarantine overlap row is invalid")
+        record_ts = record.get("ts")
+        if isinstance(record_ts, bool) or not isinstance(record_ts, (int, float)):
+            raise QuarantineCorrupt("quarantine record carries no numeric ts")
+        decision = record.get("decision")
+        if decision is not None:
+            if not isinstance(decision, dict):
+                raise QuarantineCorrupt("quarantine decision is not an object")
+            if decision.get("outcome") not in OUTCOMES:
+                raise QuarantineCorrupt("quarantine decision outcome is unknown")
+            if not isinstance(decision.get("note"), str):
+                raise QuarantineCorrupt("quarantine decision carries no note")
+            decision_ts = decision.get("ts")
+            if isinstance(decision_ts, bool) or not isinstance(
+                    decision_ts, (int, float)):
+                raise QuarantineCorrupt(
+                    "quarantine decision carries no timestamp")
+
+    # ── mutations ─────────────────────────────────────────────────────
+
+    def _write(self, records) -> bool:
+        p = self.path()
+        if not p:
+            return False
+        return bool(self._owner._atomic_write_json(p, {"quarantined": records}))
+
+    def add(self, bid, name, entries, overlap) -> "str | None":
+        """Quarantine ONE batch (idempotent per batch id).
+
+        Returns the record's qid, or ``None`` when the checked write did
+        not land (the caller keeps the batch in the journal and does not
+        touch the thread state). Re-adding the same batch — a re-run after
+        a crash — finds its record and is a no-op.
+        """
+        try:
+            records = self.load()["quarantined"]
+        except QuarantineCorrupt as e:
+            _log.warning("Refusing to quarantine a batch: %s", e)
+            return None
+        keys = [identity_key(entry) for entry in entries]
+        qid = qid_for(bid, name, keys)
+        if any(record.get("qid") == qid for record in records):
+            return qid
+        stamped = []
+        for entry in entries:
+            copy_entry = dict(entry)
+            if not copy_entry.get("euid"):
+                copy_entry["euid"] = uuid.uuid4().hex
+            stamped.append(copy_entry)
+        records.append({
+            "qid": qid,
+            "bid": str(bid),
+            "name": str(name),
+            "entries": stamped,
+            "overlap": [list(item) for item in overlap],
+            "ts": time.time(),
+            "decision": None,
+        })
+        if not self._write(records):
+            return None
+        return qid
+
+    def decide(self, qid, outcome, note="") -> bool:
+        """RECORD an operator decision; applying is the replay's job.
+
+        A recorded decision changes nothing by itself: the next replay
+        applies it per record (apply-then-retire on the persisted euids).
+        """
+        if outcome not in OUTCOMES:
+            raise ValueError(f"unknown quarantine outcome {outcome!r}")
+        try:
+            records = self.load()["quarantined"]
+        except QuarantineCorrupt as e:
+            _log.warning("Cannot record a quarantine decision: %s", e)
+            return False
+        changed = False
+        conflict = False
+        for record in records:
+            if record.get("qid") != qid:
+                continue
+            existing = record.get("decision")
+            if existing is not None:
+                # a recorded decision is never re-decided: an identical
+                # repeat is an idempotent success, a DIFFERENT outcome is
+                # a conflict (False — the first decision stays untouched)
+                if (isinstance(existing, dict)
+                        and existing.get("outcome") != outcome):
+                    conflict = True
+                continue
+            record["decision"] = {
+                "outcome": outcome, "note": str(note), "ts": time.time(),
+            }
+            changed = True
+        if conflict:
+            return False
+        if not changed:
+            return any(r.get("qid") == qid for r in records)
+        return self._write(records)
+
+    def pop(self, qid) -> bool:
+        """Retire ONE record (checked, atomic); ``True`` when it is gone."""
+        if not qid:
+            return True
+        try:
+            records = self.load()["quarantined"]
+        except QuarantineCorrupt as e:
+            _log.warning("Cannot retire a quarantine record: %s", e)
+            return False
+        remaining = [r for r in records if r.get("qid") != qid]
+        if len(remaining) == len(records):
+            return True
+        if not remaining:
+            p = self.path()
+            if not self._write([]):
+                return False
+            try:
+                p.unlink()
+            except OSError as e:
+                _log.warning("%s unlink failed: %s", QUARANTINE_FILENAME, e)
+            return True
+        return self._write(remaining)

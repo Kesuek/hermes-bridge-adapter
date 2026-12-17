@@ -5,7 +5,127 @@ All notable changes to the Bridge Adapter plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Invite flow for `/unified create` (`commands`).** `/unified create <name>
+  invite <addr> [...]` creates the thread and sends each invitee a message
+  asking them to join (`Reply with /unified join <name>`); invitees are not
+  members until they run `/unified join`. `/unified create <name>` without
+  `invite` creates the room without members for a system/cron origin; sends
+  to a thread with no members fail explicitly (`has no members`) — until an
+  invitee joins, cron messages go nowhere (documented limitation).
+- **Idempotent standalone delivers (`standalone`).** `Standalone.deliver(...,
+  idempotency_key=...)` derives deterministic outbox files and fan-out copy
+  keys from the key, so a cron retry writes no duplicate copies.
+- **Quarantine instead of a silent drop (`quarantine`, `log`).** A router drop
+  and a drop-only `inbound_rules` gate no longer discard a message: the row
+  is archived as `quarantine/<qid>.json` through the storage module (message
+  header, `reason`, `detail`, `state "new"`, `stored_at` and the row's log
+  excerpt) and the drop receipt carries the `quarantine_id`. The row still
+  settles F1 (unlinked, no retry). The logging module now binds one trace id
+  per row (`bind_trace`, bounded in-memory ring, `trace_excerpt`, cleared at
+  row end) so the excerpt (up to 40 lines) travels with the entry.
+- **Operator gate and router scope `system` (`operator`, `router`).** The new
+  `operator` module reads `BRIDGE_OPERATORS` (comma-separated qualified ids
+  `<bridge>~<id>`) at call time and is fail-closed (unset/empty means nobody
+  is an operator). Bridge-origin requests check the requester itself, LLM
+  origin checks `on_behalf_of` (denied when absent) and cron/system origin is
+  internal. The router gains the scope `system` with the grammar
+  `system~<module>`; v1 module is `system~quarantine` (unknown/empty modules
+  drop as `invalid_target`). Bridge messages addressed to
+  `system~quarantine` are answered only for an allowlisted sender
+  (`list`, `show <qid>`, `log <qid>`) and the answer is sent back as a
+  normal USER message over the router/outbox path; an unauthorized sender
+  falls through to the gateway unchanged. Non-operators receive exactly
+  `You are not authorized to use this module.`
+- **LLM query hook.** `BridgeAdapter.system_query(text, on_behalf_of=None,
+  requester="llm")` returns the quarantine answer text into the agent
+  session (no outbox write); a non-operator or a missing `on_behalf_of`
+  yields the denial text.
+
+### Changed
+
+- `Target.scope` and `RouteDecision.kind` gained `system`; `Target` carries
+  the resolved `module` name and drop receipts carry `quarantine_id`.
+- **Universal target check (`auth`, `router`, `standalone`).** Every message
+  now passes through one funnel: `commands.parse` recognizes adapter commands
+  on every ingress path, `auth` gates bridge-origin envelopes against the
+  exact-qualified allowlist (fail-closed), and `router` owns the destination
+  grammar (`<bridge>~<target>`, `unified~<name>`, `llm`) plus manifest
+  `target_format` validation. Out-of-process cron delivery moved into the
+  `standalone` module and uses the same command/router path. Message data is
+  carried in an immutable `Envelope` (wrapper JSON stays opaque in
+  `Envelope.raw`).
+- **Parallel unified fan-out.** A unified thread expands into one `Copy` per
+  member except the sender (identity comparison), each with its own copy key
+  and routed independently; a failing or invalid copy does not block the
+  others. The LLM is an optional member, not an implicit one.
+- **`/unified create <name> [invite <addr> ...]`** creates the thread and sends
+  invite messages (invitees join themselves with `/unified join <name>`);
+  explicit member addresses remain accepted as the legacy form and
+  **`/unified invite <addr>`** validates the target through the router before
+  adding it.
+### Changed
+
+- **Standalone ingress is restricted and documented.** Out-of-process
+  (cron/system) delivery accepts only `/unified create` and plain sends; a
+  memberless thread rejects sends explicitly and no cross-process lock guards
+  out-of-process state writes (see `adapter/README.md` known limitations).
+  `Standalone.deliver(..., idempotency_key=...)` makes retries idempotent.
+- **Adapter package modularized (one module per concern, typed contracts).**
+  The former mixin files are split into layered modules from kernel
+  (`contracts`, `log`, `storage`, `config`) through domain modules (`ledger`,
+  `registry`, `poll`, `rules`, `auth`, `router`, `delivery`, `send`,
+  `media`, `unified`, `identity`, `commands`, `protokoll`, `buffers`,
+  `journal`, `funnel`) up to `pipeline`, `standalone`, the `facade`
+  composition root and the `plugin` entry point. `BridgeAdapter` keeps its
+  full compatibility surface via thin delegations, and `processing.py`
+  remains as a re-export shim. A boundary test enforces the import layers,
+  single-writer state ownership, the opaque-raw-JSON rule and facade
+  completeness.
+- **`send` delivers to user addresses only.** It receives resolved targets,
+  no longer parses addresses, validates target formats or multicasts a
+  unified thread; the former relay module's copy-key durability helpers live
+  in `unified`.
+- **Buffering is LLM-only.** Bridge direct messages to the agent now pass
+  through the adaptive buffer as well; messages to users are written to the
+  outbox directly.
+- **Unauthorized bridge-origin messages fall through to the gateway.** The
+  `auth` module supplies the authorization predicate for side-effect paths
+  (commands, unified relay, protocol collection, buffering) but never drops
+  the normal message path: an unauthorized sender reaches the core gateway,
+  whose gate decides (pairing / decline), matching the 2.0.1 review contract.
+  A `/unified` command refused for an unauthorized sender is never executed
+  or answered (dedupe key stays unconfirmed) and continues as a normal
+  message through router → buffer (declines) → gateway.
+- **Unified logging through the module hub.** Every log call goes through
+  `log.get_logger("<module-id>")` and the `bridgeadapter://<module>` target
+  format; the stdlib bridge keeps existing log capture working.
+- No wire-format, state-file, journal or JSON-contract changes.
+
 ## [2.5.0] - 2026-12-14
+
+### Fixed
+
+- **Fan-out sender comparison uses qualified addresses only.** Sender and
+  member tokens are built from qualified forms (`<bridge>~<user>`,
+  `<bridge>:<user>`, `<bridge>~<chat>`, `<bridge>:<chat>`) plus the mapped
+  canonical person label and `llm`; bare user/chat/bridge names no longer
+  take part. Two different people sharing a local handle on different bridges
+  no longer suppress each other's mirror copy.
+- Command reply targets (`commands._send_reply`) and identity-claim targets
+  are validated through `router.resolve` (grammar + manifest `target_format`)
+  before any outbox write; a malformed target returns an error reply and
+  creates no pending claim or outbox entry.
+- Out-of-process standalone ingress accepts only `/unified create` and plain
+  messages; other commands return an error dict instead of raising
+  `AttributeError`.
+- `send.set_reaction_handler` uses imported typing names in its annotation.
+- Host lifecycle hooks (`_mark_connected` / `_mark_disconnected`) are optional
+  and guarded; the boundary test audits that every `self._name(...)` call in
+  `facade.py` resolves to a method defined on the facade.
 
 ### Migration (from 2.0.x)
 

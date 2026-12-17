@@ -260,7 +260,8 @@ def test_keyed_buffered_message_is_ledgered_immediately(tmp_path):
 
 def test_unauthorized_silent_sender_falls_through(tmp_path):
     """Silent mode must buffer ONLY authorized traffic: an unauthorized
-    sender falls through to the normal path (gateway gate decides)."""
+    sender is never buffered and falls through to the normal path (the
+    core gateway gate decides pairing/decline)."""
     a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~alex"})
     name = _mk_thread(a)
     a._cmd_unified_mode("imsg", {"sender": "alex"}, name, "silent")
@@ -270,6 +271,7 @@ def test_unauthorized_silent_sender_falls_through(tmp_path):
               tmp_path / "u1.json")
 
     assert a.handle_message.await_count == 1  # normal path (gateway decides)
+    assert r["drop_reason"] is None  # not an adapter drop, not a buffer receipt
     st = a._unified_threads[name].get("_adaptive", {})  # never initialized
     assert st.get("buffer") in ([], None)  # never buffered
     assert st.get("state", "idle") != "digesting"
@@ -288,9 +290,24 @@ def test_unauthorized_adaptive_sender_falls_through(tmp_path):
     r = _proc(a, "imsg", _msg("hi", sender="intruder"), tmp_path / "u2.json")
 
     assert a.handle_message.await_count == 1
-    assert r["drop_reason"] is None  # not a buffer receipt
+    assert r["drop_reason"] is None  # not an adapter drop, not a buffer receipt
     st = a._adaptive_state(name)
     assert len(st["buffer"]) == 0  # never entered the persisted digest state
+
+
+def test_unauthorized_plain_bridge_message_reaches_gateway(tmp_path):
+    """Normal (non-command) unauthorized bridge traffic is never dropped by
+    the adapter: the auth predicate gates side effects only, the message
+    reaches the gateway whose core gate decides pairing/decline."""
+    a = _make_adapter(tmp_path, extra={"bridge_imsg_allowed_users": "imsg~alex"})
+    a.handle_message = AsyncMock()
+
+    r = _proc(a, "imsg", _msg("hello there", chat_id="u9", sender="stranger"),
+              tmp_path / "u9.json")
+
+    assert a.handle_message.await_count == 1
+    assert r["delivered_to_agent"] is True
+    assert r["drop_reason"] is None
 
 
 def test_authorized_silent_sender_is_still_buffered(tmp_path):
