@@ -275,7 +275,7 @@ class Pipeline:
             if instr_line:
                 effective_text = f"{effective_text}\n{instr_line}"
 
-        event = self._host._pi_build_event(
+        event = await self._host._pi_build_event(
             bridge, data, effective_text, source, gateway_msg_id,
         )
 
@@ -1060,7 +1060,7 @@ class Pipeline:
             routing_ctx += f" (reply_to {data.get('reply_to')})"
         return source, routing_ctx
 
-    def _pi_build_event(
+    async def _pi_build_event(
         self, bridge: str, data: dict, effective_text: str, source,
         gateway_msg_id: str,
     ):
@@ -1082,20 +1082,10 @@ class Pipeline:
         else:
             msg_type = MessageType.TEXT
 
-        # Resolve attachment paths
-        media_urls = []
-        media_types = []
-        for att in attachments:
-            raw_path = att.get("url") or att.get("path", "")
-            if raw_path:
-                abs_path = self._host._resolve_media_path(raw_path)
-                if abs_path and abs_path.exists():
-                    media_urls.append(str(abs_path))
-                    media_types.append(att.get("type", "document"))
-                else:
-                    _log.warning(
-                        "Attachment not found: %s (resolved: %s)", raw_path, abs_path
-                    )
+        # LLM/agent media URLs use Hermes-cache copies; raw_message keeps the
+        # original bridge attachment paths for forwarding/retry/quarantine.
+        media_urls, media_types = await self._host._cache_attachments_for_agent(
+            bridge, attachments)
 
         # ── Stable gateway message_id ───────────────────────────
         # ``gateway_msg_id`` was minted above (before the unified mapping)

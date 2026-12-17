@@ -105,6 +105,61 @@ class Media:
             _log.error("Failed to copy attachment %s: %s", source_resolved, e)
             return None
 
+    async def cache_attachments_for_agent(self, bridge: str, attachments: list) -> tuple[list[str], list[str]]:
+        """Resolve bridge attachments and cache copies for the gateway/agent turn.
+
+        The original bridge files stay untouched (forwarding/retry/quarantine
+        keep using them in ``raw_message``); LLM-path ``media_urls`` point at
+        validated Hermes-cache copies.
+        """
+        media_urls: list[str] = []
+        media_types: list[str] = []
+        try:
+            from gateway.platforms.base import cache_media_bytes_async
+        except ImportError:  # older core without the unified byte-cache helper
+            cache_media_bytes_async = None
+        for att in attachments or []:
+            if not isinstance(att, dict):
+                continue
+            raw_path = att.get("url") or att.get("path", "")
+            if not raw_path:
+                continue
+            abs_path = self._host._resolve_media_path(raw_path)
+            if abs_path is None or not abs_path.exists():
+                _log.warning(
+                    "Attachment not found: %s (resolved: %s)", raw_path, abs_path)
+                continue
+            att_type = str(att.get("type") or "document")
+            if cache_media_bytes_async is None:
+                media_urls.append(str(abs_path))
+                media_types.append(att_type)
+                continue
+            default_kind = {
+                "image": "image", "sticker": "image",
+                "audio": "audio", "video": "video",
+            }.get(att_type)
+            try:
+                blob = await asyncio.to_thread(abs_path.read_bytes)
+                cached = await cache_media_bytes_async(
+                    blob,
+                    filename=str(att.get("filename") or att.get("name") or abs_path.name),
+                    mime_type=str(att.get("mime") or att.get("mime_type") or ""),
+                    default_kind=default_kind,
+                )
+            except Exception as e:  # validation/size/I/O failures skip this attachment
+                _log.warning(
+                    "Attachment cache failed on bridge %s (type=%s): %s",
+                    bridge, att_type, e)
+                continue
+            if cached is None:
+                _log.warning(
+                    "Attachment rejected by gateway media cache on bridge %s (type=%s)",
+                    bridge, att_type)
+                continue
+            media_urls.append(cached.path)
+            media_types.append(cached.media_type)
+        return media_urls, media_types
+
     async def _run_cleanup(self) -> None:
         """Remove expired claims, old media and stale outbox files.
 
