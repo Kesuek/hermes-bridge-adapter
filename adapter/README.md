@@ -158,3 +158,33 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 - **Idempotency is opt-in for standalone.** Pass
   `Standalone.deliver(..., idempotency_key="...")` so a retry maps to the same
   outbox files and fan-out copy keys.
+
+## Breaking change: identity map v2 (qualified addresses)
+
+The identity map moves from bare account ids (`aliases` / `wrappers`) to
+qualified addresses:
+
+```json
+{
+  "alice": { "addresses": ["imsg~u1", "talk~u2"] }
+}
+```
+
+Bare ids are not bridge-unique (the same local id on two bridges is two
+different people) and are no longer resolved. On load, the previous shape is
+handled best-effort: v1 `wrappers` entries are normalized in memory to
+qualified addresses; bare ids from v1 `aliases` and legacy alias lists are
+preserved on disk with a warning but ignored for resolution until migrated.
+New writes carry qualified addresses only.
+
+**Upgrade checklist:**
+
+1. Back up `identity_map.json` and `unified_threads.json`.
+2. Re-run `/unified identity claim` for any accounts that were linked only
+   through bare aliases so they are stored as `bridge~id` addresses.
+3. **Unified teams created before the upgrade may need to be re-formed:**
+   members whose identity link existed only through bare aliases are
+   unresolved, and stored member `person` snapshots can be stale. Check each
+   thread's members and, where needed, recreate it (`/unified create <name>`
+   with the intended addresses or invites) or have members `/unified join
+   <name>` again.

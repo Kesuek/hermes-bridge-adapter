@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **Identity map v2 stores qualified addresses; existing unified teams may
+  need to be re-created.** `identity_map.json` entries move from bare
+  account ids (`aliases` / `wrappers`) to qualified addresses
+  (`{"<person>": {"addresses": ["<bridge>~<id>", ...]}}`). Bare ids and
+  legacy list entries are no longer resolved, so member identity links and
+  displayed authors can be missing after the upgrade; affected unified
+  teams may have to be re-formed. Back up `identity_map.json` and
+  `unified_threads.json` before upgrading, re-run `/unified identity claim`
+  for accounts that were only linked through bare aliases, and re-create or
+  re-join affected threads (`/unified create <name>` / `/unified join
+  <name>`). The loader reads the previous shape best-effort: v1 `wrappers`
+  are normalized in memory to qualified addresses, bare legacy entries are
+  preserved on disk with a warning and ignored for resolution until
+  migrated. See `adapter/README.md` (Identity map v2 / migration).
+
 ### Added
 
 - **Invite flow for `/unified create` (`commands`).** `/unified create <name>
