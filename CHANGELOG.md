@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Corrupt unified state is never overwritten by an out-of-process create.**
+  `standalone` is now a thin ingress that only forwards the cron message;
+  the `commands` module builds the system execution context and loads
+  `unified_threads.json` fail-closed. An unreadable or schema-invalid file
+  returns an honest error (`unified state unreadable — refusing to modify`),
+  keeps the original bytes untouched, and runs neither the create nor any
+  invite/outbox write; valid create/invite and plain sends behave as before.
+
 ### Breaking changes
 
 - **Identity map v2 stores qualified addresses; existing unified teams may
@@ -79,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Module layering:** `commands` is layer 2 (owns the out-of-process execution context), `pipeline`/`standalone` are layer 3, `facade` is layer 4, and plugin/entry modules are layer 5.
 - `Target.scope` and `RouteDecision.kind` gained `system`; `Target` carries
   the resolved `module` name and drop receipts carry `quarantine_id`.
 - **Universal target check (`auth`, `router`, `standalone`).** Every message
