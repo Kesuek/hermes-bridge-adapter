@@ -335,9 +335,9 @@ def test_unified_fanout_same_local_name_other_bridge_gets_copy():
     assert ("imsg", "alice@example.com") not in targets
 
 
-def test_unified_fanout_merged_identity_skips_all_own_addresses():
-    """A mapped person is still skipped on every own address (identity
-    comparison preserved for merged identities)."""
+def test_unified_fanout_other_address_of_same_person_gets_copy():
+    """Two addresses of one mapped person: the exact origin address is
+    skipped, the person's other address still receives the forward."""
     threads = {}
     store = _unified_store(
         threads,
@@ -354,4 +354,5 @@ def test_unified_fanout_merged_identity_skips_all_own_addresses():
 
     copies = store.expand(thread, "imsg~alice", text="hi")
     targets = {(c.target.bridge, c.target.recipient) for c in copies}
-    assert ("talk", "room-42") not in targets
+    assert ("talk", "room-42") in targets
+    assert ("imsg", "alice@example.com") not in targets

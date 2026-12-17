@@ -11,7 +11,6 @@ live here because they protect the copy keys.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import hashlib
 import json
 import os
@@ -347,11 +346,15 @@ class UnifiedStore:
             ensure_ascii=False, separators=(",", ":"))
         return "copy-" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:24]
 
+    ADDR_TOKEN_PREFIX = "addr:"
+    PERSON_TOKEN_PREFIX = "person:"
+    SYSTEM_TOKEN_PREFIX = "system:"
+
     @staticmethod
     def _addr_tokens(bridge: str, value: str) -> set[str]:
-        """Qualified address forms for one (bridge, value) pair.
+        """Typed address tokens for one (bridge, value) pair.
 
-        Only qualified forms enter the sender comparison — bare user names,
+        Only qualified forms enter the token space — bare user names,
         chat ids or bridge names never do (two people on different bridges
         can share a local handle and must not be treated as one sender).
         """
@@ -359,7 +362,21 @@ class UnifiedStore:
         v = str(value or "")
         if not b or not v:
             return set()
-        return {f"{b}~{v}", f"{b}:{v}"}
+        return {f"{UnifiedStore.ADDR_TOKEN_PREFIX}{b}~{v}",
+                f"{UnifiedStore.ADDR_TOKEN_PREFIX}{b}:{v}"}
+
+    @staticmethod
+    def _person_token(label: str) -> str | None:
+        """Typed person token (system keywords share no namespace)."""
+        text = str(label or "")
+        if not text:
+            return None
+        return f"{UnifiedStore.PERSON_TOKEN_PREFIX}{text}"
+
+    @staticmethod
+    def _system_token(name: str) -> str:
+        """Typed system-origin token (``cron`` / ``llm``)."""
+        return f"{UnifiedStore.SYSTEM_TOKEN_PREFIX}{name}"
 
     @staticmethod
     def _split_sender(value: str) -> tuple[str, str]:
@@ -373,23 +390,43 @@ class UnifiedStore:
             return bridge, user
         return "", text
 
+    def _lookup_person(self, bridge: str, user: str) -> tuple[str, bool]:
+        """Resolve (bridge, user) -> (label, known) against the host identity."""
+        lookup = getattr(self._host, "_lookup_identity", None)
+        if callable(lookup):
+            try:
+                label, known = lookup(bridge, user)
+            except Exception:  # identity trouble never breaks fan-out
+                return str(user or ""), False
+            return str(label or ""), bool(known)
+        resolve = getattr(self._host, "_resolve_identity", None)
+        if callable(resolve):
+            try:
+                label = str(resolve(bridge, user) or "")
+            except Exception:  # identity trouble never breaks fan-out
+                return str(user or ""), False
+            return label, bool(label and label != user)
+        return str(user or ""), False
+
     def _sender_tokens(self, sender) -> set[str]:
         if sender is None:
             return set()
         tokens: set[str] = set()
         if isinstance(sender, Envelope):
-            origin = getattr(sender, "origin", "bridge")
+            origin = str(getattr(sender, "origin", "bridge") or "bridge")
             bridge = str(getattr(sender, "bridge", "") or "")
             raw_sender = str(getattr(sender, "sender", "") or "")
+            if origin in ("llm", "cron"):
+                tokens.add(self._system_token(origin))
             sb, su = self._split_sender(raw_sender)
             if sb:
                 tokens |= self._addr_tokens(sb, su)
+            elif raw_sender in ("llm", "cron") and not bridge:
+                tokens.add(self._system_token(raw_sender))
             else:
                 tokens |= self._addr_tokens(bridge, su)
             tokens |= self._addr_tokens(
                 bridge, str(getattr(sender, "chat_id", "") or ""))
-            if origin == "llm":
-                tokens.add("llm")
             return tokens
         if isinstance(sender, dict):
             bridge = str(sender.get("bridge") or "")
@@ -405,22 +442,19 @@ class UnifiedStore:
         if bridge:
             tokens |= self._addr_tokens(bridge, user)
         else:
-            tokens.add(text)  # system keyword such as llm / cron
+            tokens.add(self._system_token(text))  # system keyword such as llm / cron
         return tokens
 
     def _sender_person(self, sender) -> str:
-        """Canonical person label for a mapped identity (empty when unmapped).
+        """Typed person token for a mapped identity (empty when unmapped).
 
-        An unknown identity resolves to its raw user id; that bare value is
-        never a comparison token (it would collide with same-named users on
-        other bridges). Only a real identity-map label qualifies.
+        Unknown identities are not tokens: a bare raw id would collide with
+        same-named users on other bridges. A real identity-map hit counts
+        even when the canonical label equals the raw id.
         """
-        resolve = getattr(self._host, "_resolve_identity", None)
-        if not callable(resolve):
-            return ""
         bridge = user = ""
         if isinstance(sender, Envelope):
-            if getattr(sender, "origin", "bridge") == "llm":
+            if getattr(sender, "origin", "bridge") in ("llm", "cron"):
                 return ""
             bridge = str(getattr(sender, "bridge", "") or "")
             raw = str(getattr(sender, "sender", "") or "")
@@ -436,13 +470,10 @@ class UnifiedStore:
             bridge, user = self._split_sender(text)
         if not bridge or not user:
             return ""
-        try:
-            person = str(resolve(bridge, user) or "")
-        except Exception:  # identity trouble never breaks fan-out
+        label, known = self._lookup_person(bridge, user)
+        if not known:
             return ""
-        if not person or person == user:
-            return ""
-        return person
+        return self._person_token(label) or ""
 
     def _member_tokens(self, member) -> set[str]:
         tokens: set[str] = set()
@@ -456,36 +487,143 @@ class UnifiedStore:
             tokens |= self._addr_tokens(mb, mu)
             tokens |= self._addr_tokens(mb, mc)
         person = str(member.get("person") or "")
-        raw_values = {str(member.get("user_id") or ""),
-                      str(member.get("chat_id") or "")}
-        if person and person not in raw_values:
-            tokens.add(person)
+        token = self._person_token(person)
+        if token:
+            tokens.add(token)
+        for mb, _mc, mu in pairs:
+            if not mb or not mu:
+                continue
+            label, known = self._lookup_person(str(mb), str(mu))
+            if known:
+                token = self._person_token(label)
+                if token:
+                    tokens.add(token)
         if (str(member.get("bridge") or "") == "llm"
                 or str(member.get("chat_id") or "") == "llm"):
-            tokens.add("llm")
+            tokens.add(self._system_token("llm"))
         return tokens
 
+    def _origin(self, sender, envelope, origin_chat_id: str):
+        """Describe the sending origin for address matching and labelling.
+
+        Returns ``(system, bridge, sender_id, chat_id, bridge_only)``:
+        ``system`` is ``cron``/``llm`` for system origins, ``bridge`` the
+        source bridge and ``sender_id`` the source user id. A bare bridge
+        string marks the legacy caller form in ``bridge_only``.
+        """
+        system = ""
+        ob = os_ = oc = ""
+        bridge_only = ""
+        chat = str(origin_chat_id or "")
+        if isinstance(sender, Envelope):
+            origin = str(sender.origin or "bridge")
+            if origin in ("llm", "cron"):
+                system = origin
+            else:
+                ob = str(sender.bridge or "")
+                raw = str(sender.sender or "")
+                sb, su = self._split_sender(raw)
+                if sb:
+                    ob = ob or sb
+                    os_ = su
+                elif raw in ("llm", "cron") and not ob:
+                    system = raw
+                else:
+                    os_ = raw
+            oc = chat or str(sender.chat_id or "")
+        elif isinstance(sender, dict):
+            ob = str(sender.get("bridge") or "")
+            raw = str(sender.get("sender") or sender.get("user_id") or "")
+            sb, su = self._split_sender(raw)
+            if sb:
+                ob = ob or sb
+                os_ = su
+            else:
+                os_ = raw
+            oc = chat or str(sender.get("chat_id") or "")
+        else:
+            raw = str(sender or "").strip()
+            sb, su = self._split_sender(raw)
+            if sb:
+                ob, os_ = sb, su
+                oc = chat
+            elif raw in ("llm", "cron"):
+                system = raw
+                oc = chat
+            elif raw:
+                bridge_only = raw
+        return system, ob, os_, oc, bridge_only
+
+    def author_label(self, sender, *, envelope=None, label=None,
+                     origin_chat_id="", fallback="") -> str:
+        """Display label of the original author for the forward text."""
+        if label:
+            return str(label)
+        system, ob, os_, oc, _bridge_only = self._origin(
+            sender, envelope, origin_chat_id)
+        if system:
+            name = getattr(envelope, "sender_name", "") if isinstance(
+                envelope, Envelope) else ""
+            return str(name or system)
+        if ob:
+            person, _known = self._lookup_person(ob, os_)
+            usernames = getattr(self._host, "_usernames", None) or {}
+            name = usernames.get(person) if person else None
+            if name:
+                return str(name)
+            return f"{ob}~{oc or os_}"
+        if fallback:
+            return str(fallback)
+        if isinstance(envelope, Envelope) and envelope.sender_name:
+            return str(envelope.sender_name)
+        return "unknown"
+
     @staticmethod
-    def _copy_envelope(envelope, sender, text):
-        if isinstance(envelope, Envelope):
-            if text:
-                return dataclasses.replace(envelope, text=text)
-            return envelope
+    def _skip_address(mb: str, mc: str, mu: str, *, system: str, ob: str,
+                      os_: str, oc: str, bridge_only: str) -> bool:
+        """Skip exactly the address the message came from (pure address match).
+
+        No identity or person label participates here: a member's other
+        addresses still receive the forward. System origins never skip over
+        person labels; the LLM origin only skips its own ``llm`` address.
+        """
+        if bridge_only:
+            return mb == bridge_only
+        if system:
+            return system == "llm" and (mb == "llm" or mc == "llm")
+        if not ob or mb != ob:
+            return False
+        if oc and mc == oc:
+            return True
+        if os_ and mc == os_:
+            return True
+        if os_ and mu == os_:
+            return True
+        return False
+
+    @staticmethod
+    def _forward_envelope(thread_name: str, author_label: str,
+                          text: str) -> Envelope:
+        """Build a NEW envelope per copy: the unified module is the sender."""
         return Envelope(
+            id=str(uuid.uuid4()),
             origin="unified",
-            sender="" if isinstance(sender, (dict, Envelope)) else str(sender),
-            text=text or "",
+            sender=f"unified~{thread_name}",
+            sender_name=thread_name,
+            thread_id=thread_name,
+            text=f"{author_label} wrote: {text}",
         )
 
     def expand(self, thread, sender="", *, occurrence_key="", text="",
-               envelope=None):
-        """Expand one thread into one fan-out copy per member except sender.
+               envelope=None, label=None, origin_chat_id=""):
+        """Expand one thread into one forward per member address except origin.
 
-        The sender comparison runs over identity labels (``bridge~sender``,
-        ``bridge:chat``, canonical person, unified handle and ``llm``), so
-        the sending member is skipped on every merged address. A member
-        address without a bridge yields a copy with a drop target instead
-        of aborting the other copies.
+        Forwarding is a pure address match: every member address except the
+        exact originating address receives its own new envelope authored by
+        the unified module (``origin="unified"``) carrying one
+        ``<author_label> wrote: <text>`` prefix. A member address without a
+        bridge or target yields a copy with a drop target instead of
+        aborting the other addresses.
         """
         if isinstance(thread, str):
             thread_name = thread
@@ -497,37 +635,37 @@ class UnifiedStore:
             return []
         if not isinstance(thread_obj, dict):
             return []
+        if not text and isinstance(envelope, Envelope):
+            text = envelope.text
+        system, ob, os_, oc, bridge_only = self._origin(
+            sender, envelope, origin_chat_id)
+        author = self.author_label(
+            sender, envelope=envelope, label=label,
+            origin_chat_id=origin_chat_id)
         sender_tokens = self._sender_tokens(sender)
         person = self._sender_person(sender)
         if person:
             sender_tokens.add(person)
         sender_key = "|".join(sorted(sender_tokens))
-        # Callers that only know the source bridge (no sender identity) pass
-        # the bare bridge name: skip all members on that bridge, matching the
-        # legacy source-bridge rule without comparing bare names.
-        bridge_only = ""
-        if isinstance(sender, str):
-            candidate = sender.strip()
-            if (candidate and "~" not in candidate and ":" not in candidate
-                    and candidate not in ("llm", "cron")):
-                bridge_only = candidate
         copies = []
         seen = set()
         for member in (thread_obj.get("members") or {}).values():
             if not isinstance(member, dict):
                 continue
-            if (bridge_only
-                    and str(member.get("bridge") or "") == bridge_only):
-                continue
-            if sender_tokens & self._member_tokens(member):
-                continue
-            pairs = [(member.get("bridge"), member.get("chat_id"))]
+            pairs = [(member.get("bridge"), member.get("chat_id"),
+                      member.get("user_id"))]
             for addr in member.get("addresses") or []:
                 if isinstance(addr, dict):
-                    pairs.append((addr.get("bridge"), addr.get("chat_id")))
-            for mb, mc in pairs:
+                    pairs.append((addr.get("bridge"), addr.get("chat_id"),
+                                  addr.get("user_id")))
+            for mb, mc, mu in pairs:
                 mb = str(mb or "")
                 mc = str(mc or "")
+                mu = str(mu or "")
+                if self._skip_address(
+                        mb, mc, mu, system=system, ob=ob, os_=os_, oc=oc,
+                        bridge_only=bridge_only):
+                    continue
                 if not mb or not mc:
                     copies.append(Copy(
                         copy_key=self._copy_key(
@@ -535,7 +673,8 @@ class UnifiedStore:
                         target=Target(
                             scope="drop", drop_reason="invalid_target",
                             detail="fan-out member address has no bridge or target"),
-                        envelope=self._copy_envelope(envelope, sender, text),
+                        envelope=self._forward_envelope(
+                            thread_name, author, text),
                     ))
                     continue
                 if (mb, mc) in seen:
@@ -551,7 +690,7 @@ class UnifiedStore:
                     copy_key=self._copy_key(
                         thread_name, occurrence_key, sender_key, mb, mc),
                     target=target,
-                    envelope=self._copy_envelope(envelope, sender, text),
+                    envelope=self._forward_envelope(thread_name, author, text),
                 ))
         return copies
 
@@ -607,30 +746,32 @@ class Relay:
 
     async def _relay_to_other_members(
         self, unified_name: str, source_bridge: str, sender_name: str, text: str,
-        dedupe_key: str = "", progress_key: str = "",
-        row_path: str | None = None, sender_identity: str | None = None,
+        dedupe_key: str = "", progress_key: str = "", row_path: str | None = None,
+        sender_identity: str | None = None, origin_chat_id: str = "",
+        label: str | None = None,
     ) -> bool:
         """Fan an inbound unified-thread message out to all other members.
 
-        Expansion goes through ``UnifiedStore.expand``; every copy is
-        decided by the router and delivered in parallel under its own copy
-        key. Per-copy failures are isolated and reported as a single
-        failed flag so the row retry only re-sends copy keys that did not
-        land.
+        Expansion goes through ``UnifiedStore.expand``; every copy is a new
+        forward envelope authored by the unified module, decided by the
+        router and delivered in parallel under its own copy key. Per-copy
+        failures are isolated and reported as a single failed flag so the
+        row retry only re-sends copy keys that did not land.
         """
         thread = self._host._unified_threads.get(unified_name)
         if not thread:
             return False
         sender_key = sender_identity or source_bridge
-        relay_text = f"[{sender_name}] {text}"
-        envelope = Envelope(
-            origin="bridge", bridge=source_bridge, sender=sender_key,
-            text=relay_text, metadata={"dedupe_key": dedupe_key} if dedupe_key else {},
-        )
-        copies = self._host.unified_store.expand(
+        store = self._host.unified_store
+        author_label = store.author_label(
+            sender_key, label=label, origin_chat_id=origin_chat_id,
+            fallback=sender_name)
+        forward_text = f"{author_label} wrote: {text}"
+        copies = store.expand(
             unified_name, sender_key,
             occurrence_key=progress_key or dedupe_key,
-            text=relay_text, envelope=envelope,
+            text=text, label=author_label,
+            origin_chat_id=origin_chat_id,
         )
         if not copies:
             return False
@@ -649,14 +790,14 @@ class Relay:
                 return False
             if decision.kind == "llm":
                 return await self._relay_llm_copy(
-                    unified_name, sender_name, relay_text, copy)
+                    unified_name, author_label, text, copy)
             if decision.kind != "user" or not decision.bridge or not decision.target:
                 return False
             copy_identity = base_identity
             async with self._host._relay_key_lock(copy_identity):
                 return await self._host._relay_one_target(
                     decision.bridge, decision.target, sender_name, text,
-                    relay_text, meta, dedupe_key, progress_key, pkey,
+                    forward_text, meta, dedupe_key, progress_key, pkey,
                     copy_identity, row_path)
 
         results = await asyncio.gather(
@@ -670,7 +811,7 @@ class Relay:
                 failed = True
         return failed
 
-    async def _relay_llm_copy(self, unified_name: str, sender_name: str,
+    async def _relay_llm_copy(self, unified_name: str, author_label: str,
                               text: str, copy) -> bool:
         """Persist one LLM-target fan-out copy into the LLM buffer state."""
         if "_adaptive_state" not in dir(self._host):
@@ -679,7 +820,8 @@ class Relay:
         pre = _adaptive_snapshot(st)
         profile = self._host._buffer_profile_frequency("")
         act, _detail = self._host._buffer_note(
-            st, sender_name, text, profile, peer=unified_name)
+            st, f"unified~{unified_name}",
+            f"{author_label} wrote: {text}", profile, peer=unified_name)
         if act == "flush":
             # the caller is the fan-out path, not a session dispatch: keep
             # the entries durable instead of dropping a rendered bundle

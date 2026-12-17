@@ -1145,7 +1145,8 @@ class _SystemCommandContext:
                     error_kind="routing")
             copies = expand_thread(
                 self, thread, "llm",
-                envelope=Envelope(origin="llm", sender="llm", text=text))
+                envelope=Envelope(origin="llm", sender="llm", text=text),
+                label="llm")
             results = []
             for copy in copies:
                 cdec = self.router.decide(copy)
@@ -1251,7 +1252,7 @@ class _SystemCommandRunner:
             copies = expand_thread(
                 self._host, thread, "cron",
                 occurrence_key=idempotency_key or envelope.id,
-                text=text, envelope=envelope,
+                text=text, envelope=envelope, label="cron",
             )
             return await self._deliver_copies(
                 copies, chat_id, idempotency_key=idempotency_key)

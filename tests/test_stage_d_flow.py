@@ -125,7 +125,7 @@ def test_fanout_excludes_sender_and_skips_bad_copy(tmp_path):
     assert len(_outbox_files(bridge_dir, "imsg")) == 0  # sender excluded
     talk = _outbox_files(bridge_dir, "talk")
     assert len(talk) == 1
-    assert json.loads(talk[0].read_text("utf-8"))["text"] == "[Alex] hello"
+    assert json.loads(talk[0].read_text("utf-8"))["text"] == "imsg~u1 wrote: hello"
 
 
 def test_unified_outbound_copies_run_in_parallel(tmp_path):
