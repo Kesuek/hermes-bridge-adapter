@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Documentation:** documented that inbound attachments remain in bridge
+  media paths (`media/<bridge>/incoming/`) and are read directly by the
+  gateway core on the same host; the byte-based Hermes cache helpers are
+  intentionally not used (path contract, forwarding/retry/quarantine reuse,
+  no duplicate storage), with the isolated-sandbox caveat noted.
 - **Event-type imports use the leaf module.** `pipeline.py` and `buffers.py`
   import `MessageEvent` / `MessageType` from `gateway.platforms.event` (with
   an `ImportError` fallback to `gateway.platforms.base` for older cores).

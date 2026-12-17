@@ -135,6 +135,8 @@ capabilities: [text]
 }
 ```
 
+**Attachment path note:** inbound attachment `url`/`path` values are bridge-relative paths under `media/<bridge>/incoming/` (never a Hermes cache path). The adapter resolves them to absolute bridge paths and passes those to the gateway core; the wrapper owns the file and the same path stays available for forwarding, retry and quarantine. The core's byte-cache helpers are not used by this file-path contract (see `adapter/README.md` Known limitations for the sandbox caveat).
+
 ### Outbox (outgoing message — adapter → wrapper)
 
 ```json

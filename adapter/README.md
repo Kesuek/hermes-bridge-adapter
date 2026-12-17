@@ -190,6 +190,21 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
+- **Inbound attachments stay in bridge media, not the Hermes media cache.**
+  Wrappers deliver attachments as files under `<bridge_dir>/media/<bridge>/incoming/`
+  (inbox `attachments[].url` is relative to the bridge directory). The adapter
+  canonicalizes the path, rejects escapes from `bridge_dir`, and passes the
+  absolute bridge path in `MessageEvent.media_urls`; the gateway core reads
+  that local path directly for vision/STT/document handling on the same host.
+  The core's byte-based `cache_image_from_bytes` / `cache_audio_from_bytes` /
+  `cache_document_from_bytes` helpers are deliberately **not** used: bytes
+  never pass through the adapter, the file-path contract is the wrapper
+  interface, and the same bridge path is required for unified forwarding,
+  retry and quarantine. Copying into the Hermes cache would duplicate storage
+  without helping the wrappers. Caveat: in an isolated agent sandbox the
+  bridge directory must be reachable (the core's `rehome_inbound_media` only
+  relocates files under the Hermes cache); if that deployment ever changes,
+  a cache copy becomes necessary.
 - **Inbound dedup ledger and reconnect.** `dedup_map.json` persists confirmed
   ids (`<bridge>~<local_id>`), mirror dedupe keys (`dk~<key>`) and durable
   command markers (`cx~<marker>`, pinned against TTL/cap). Writes are
