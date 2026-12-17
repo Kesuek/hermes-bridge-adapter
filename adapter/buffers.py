@@ -11,7 +11,10 @@ import json
 import math
 import time
 import uuid
-from gateway.platforms.base import MessageEvent, MessageType
+try:
+    from gateway.platforms.event import MessageEvent, MessageType
+except ImportError:  # older Hermes cores without the leaf event module
+    from gateway.platforms.base import MessageEvent, MessageType
 from .config import BridgeConfig, _qualified_user_id
 from .state import _adaptive_restore, _adaptive_snapshot, _merge_by_euid
 from .log import get_logger
