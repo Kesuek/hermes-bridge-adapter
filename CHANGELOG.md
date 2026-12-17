@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Documentation:** corrected the deduplication/delivery-semantics wording.
+  Root README now describes the persistent two-phase inbound ledger
+  (`dedup_map.json`), reconnect/restart suppression and the remaining
+  at-least-once window instead of claiming "no ID-based dedup";
+  `UNIFIED_THREADS.md` documents pending `pk~`/`pi~` vs confirmed `dk~`/
+  `bridge~id` and pinned `cx~` command markers.
 - **Deferred contract/docs findings clarified (no runtime change).**
   README documents the narrowed idempotency contract (best effort for the
   lifetime of the relay file in `outbox/`; the registered cron hook passes no
