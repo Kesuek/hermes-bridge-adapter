@@ -24,6 +24,11 @@
   h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
   h1 span { color: var(--acc); font-family: var(--mono); font-size: 14px; }
   .subtitle { color: var(--dim); font-size: 12px; }
+  .msg-legend { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-top: 5px; font-size: 11px; color: var(--dim); }
+  .msg-legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .msg-legend .sw.user { background: var(--a); }
+  .msg-legend .sw.agent { background: #2dd4bf; }
+  .msg-legend .sw.adapter { background: #9be15d; }
   .controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 10px; }
   .control { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .control > label { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--dim); white-space: nowrap; }
@@ -168,6 +173,7 @@
   <div class="title-row">
     <h1>Bridge-Adapter <span>// Stage E · infobox · current dev</span></h1>
     <span class="subtitle">standalone = plain-message ingress · commands owns parsing, execution &amp; the offline context · quarantine + infobox operator-gated · typed idempotency</span>
+    <div class="msg-legend"><span><i class="sw user"></i>User message</span><span><i class="sw agent"></i>Hermes agent (LLM)</span><span><i class="sw adapter"></i>Generated inside the adapter / system</span></div>
   </div>
   <div class="controls">
     <div class="control">
@@ -305,7 +311,16 @@
     3: { label: 'Phase 3 — User 2 joins' },
     4: { label: 'Phase 4 — cron sends → both users' }
   };
-  const LANE_COLORS = ['#4da3ff', '#ff9f43', '#7ee0b8', '#c084fc'];
+  const MSG_COLORS = { user: '#4da3ff', agent: '#2dd4bf', adapter: '#9be15d' };
+  const LANE_COLORS = [MSG_COLORS.adapter];
+  function scenarioMessageKind() {
+    if (state.scenario === 2 || state.scenario === 3) return 'agent';
+    if (state.scenario === 4) return 'adapter';
+    return 'user';
+  }
+  function setTokenColor(token, color) {
+    setTokenColor(token, color);
+  }
 
   // ── reusable step builders (all English) ───────────────────────────
   const cmdCheck = () => ({ node: 'commands', module: 'commands', docking: 'commands.parse(text) → None',
@@ -653,9 +668,9 @@
         docking: 'Quarantine.query("show <qid>", …) → str',
         text: 'Read-only lookup returns the <b>full</b> entry: message-id, message header, reason/detail and the personal log excerpt (<code>list</code>, <code>show &lt;qid&gt;</code>, <code>log &lt;qid&gt;</code>).',
         log: { level:'info', msg:'query show <qid> (operator allowed; QID validated + ensure_within)' }, kernel: ['log','storage'] },
-      routerStep('router.resolve("imsg~alice@example.com") → Target(scope=bridge) · decide → kind="user"',
+      { ...routerStep('router.resolve("imsg~alice@example.com") → Target(scope=bridge) · decide → kind="user"',
         'The answer is not sent directly from quarantine: the requester address is resolved and decided by the <b>router</b> first (<code>resolve(requester)</code>, <code>decide</code> → USER); <code>send</code> receives the resolved target.',
-        'reply target imsg~alice@example.com → USER (router)'),
+        'reply target imsg~alice@example.com → USER (router)'), msg: 'adapter' },
       ...userPath(A, 'outA', 'quarantine answer to alice'),
       ...closeSteps()
     ];
@@ -849,6 +864,8 @@
     els.runBtn.textContent = '⏸ Pause';
     els.logstream.innerHTML = ''; els.logCount.textContent = '0';
     const steps = state.scenario === 4 ? lifecycleSteps(state.phase) : stepsFor(state.scenario);
+    const baseColor = MSG_COLORS[scenarioMessageKind()];
+    let currentColor = baseColor;
     let prevEl = null;
     let stepCount = 0;
     for (let i = 0; i < steps.length; i++) {
@@ -868,10 +885,12 @@
         continue;
       }
       const curEl = nodeEl(step.node);
+      if (step.msg && MSG_COLORS[step.msg]) currentColor = MSG_COLORS[step.msg];
       document.querySelectorAll('.node.active').forEach(n => { n.classList.remove('active'); n.classList.add('visited'); });
       if (curEl) curEl.classList.add(step.reject ? 'rejected' : (step.warn ? 'warned' : 'active'));
       if (prevEl && curEl) {
-        drawTrail(prevEl, curEl, '#4da3ff', '0.35');
+        drawTrail(prevEl, curEl, currentColor, '0.35');
+        setTokenColor(els.token, currentColor);
         if (!(await animateToken(els.token, prevEl, curEl, runId))) return;
       }
       if (step.reject && curEl) { curEl.classList.remove('rejected'); void curEl.offsetWidth; curEl.classList.add('rejected'); }
