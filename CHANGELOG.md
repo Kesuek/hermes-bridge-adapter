@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Gateway transport disposition (ACK/DROP/RETRY).** The adapter now honors
+  `MessageEvent.gateway_status` / `gateway_drop_reason` when the gateway
+  provides the public admission contract: `ACK` transfers ownership, `DROP`
+  settles the row with a negative delivery receipt and no replay, and `RETRY`
+  retains the input for the next poll (legacy cores without the properties
+  keep the `_gateway_accepted` fallback). Silent-digest flushes treat a
+  gateway `DROP` as terminal instead of re-arming the batch, and
+  `wait_for_gateway_admission = True` makes the bridge poller wait for a busy
+  FIFO admission behind pending media capture before retiring the row.
 - **Create confirms persistence before success or invites (R09a).**
   `_cmd_unified_create` returns a `CreateResult` (string-compatible with
   `ok`/`created` flags); a failed `_save_unified_threads()` rolls the new

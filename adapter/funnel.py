@@ -59,25 +59,16 @@ def _handed_off(receipt) -> bool:
 
 
 def gateway_accepted(owner, event) -> bool:
-    """Did the REAL gateway accept the handoff of this event (§9.2)?
-
-    ``handle_message`` returning normally is only a positive handoff when
-    the gateway actually took the event. The gateway's own
-    ``handle_message`` publishes that explicitly: it starts
-    ``event._gateway_accepted = False`` and only sets it ``True`` once a
-    session processing task owns the turn — the no-installed-handler branch
-    (and every other early decline) returns WITHOUT setting it, after
-    logging the dropped inbound. Returning normally must therefore never be
-    read as a handoff on that path (spec §9.4 row 18: no handler is not a
-    positive handoff).
-
-    Any other callable (a test double, a replacement handler) publishes no
-    acceptance flag, so the plain §9.2 rule applies: returning without an
-    exception is the handoff.
+    """Check admission on the stock gateway. Its public gateway_status
+    supersedes the legacy private flag. Callers handle terminal DROP before
+    this check. Custom handlers retain the normal-return contract.
     """
     func = getattr(owner.handle_message, "__func__", None)
     if func is not BasePlatformAdapter.handle_message:
         return True
+    status = getattr(event, "gateway_status", None)
+    if status is not None:
+        return status == "ACK"
     return getattr(event, "_gateway_accepted", False) is True
 
 
@@ -100,6 +91,9 @@ class InboxTransaction:
         # F02: a /unified command row — its side effects are gated on the
         # durable confirmation and the funnel owns its unlink.
         self.command_row: bool = False
+        # A core DROP covers the submitted bundle, unlike a local gate that
+        # rejects just the triggering row before submission.
+        self.gateway_dropped = False
         # F11: (thread, euid) of a frequency ledger copy persisted before
         # the gateway accepted the turn — an abort takes exactly that
         # occurrence back.
@@ -162,7 +156,11 @@ class InboxTransaction:
                 else:
                     self._transfer()
             return
-        if not _handed_off(receipt):
+        if self.gateway_dropped:
+            self._undo_dispatch()
+            # Reuse the journal's terminal marker to suppress replay. The
+            # external receipt still records delivered_to_agent=False.
+        elif not _handed_off(receipt):
             self._terminal_drop()
             return
         if self.flush is not None:
