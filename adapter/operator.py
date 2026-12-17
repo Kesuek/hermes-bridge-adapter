@@ -26,8 +26,7 @@ requester=<r> on_behalf_of=<o>`` through the logging hub.
 
 from __future__ import annotations
 
-import os
-
+from .config import scoped_env
 from .contracts import GateDecision
 from .log import get_logger
 
@@ -54,16 +53,19 @@ class Operator:
         self._host = host
 
     def operators(self) -> set[str]:
-        """The configured operator ids (read at call time, never raises)."""
+        """The configured operator ids (extra first, then profile-scoped env)."""
         try:
-            raw = os.environ.get(OPERATORS_ENV, "") or ""
-            if not raw.strip():
-                return set()
-            return {
-                entry.strip()
-                for entry in raw.split(",")
-                if _is_qualified(entry.strip())
-            }
+            extra = getattr(self._host, "_extra", None)
+            if isinstance(extra, dict) and extra.get("operators") is not None:
+                raw = extra.get("operators")
+                if isinstance(raw, (list, tuple, set)):
+                    entries = [str(e).strip() for e in raw]
+                else:
+                    entries = [e.strip() for e in str(raw).split(",")]
+            else:
+                raw = scoped_env(OPERATORS_ENV, "")
+                entries = [e.strip() for e in raw.split(",")]
+            return {e for e in entries if _is_qualified(e)}
         except Exception:  # noqa: BLE001 - fail closed, never raise
             return set()
 

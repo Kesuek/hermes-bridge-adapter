@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Profile-scoped configuration and operator scope.** `env_enablement_fn`
+  seeds `BRIDGE_DIR` / `BRIDGE_POLL_INTERVAL` through Hermes'
+  `seed_extra_from_env`. Facade, bridge config (`BridgeConfig`) and the
+  operator gate read `config.extra` first, then the active profile's secret
+  scope; an unset value no longer falls through to another multiplexed
+  profile's process environment. `BRIDGE_OPERATORS` is explicitly per-profile
+  (also accepted as `extra["operators"]`), fail-closed when missing.
 - **Interim gateway ACK fallback for cores without admission disposition.**
   After `handle_message()` returns normally on a stock gateway with an
   installed handler, the adapter now marks the event accepted and settles the

@@ -109,12 +109,20 @@ router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row set
   the answer goes back as a normal USER message over the router/outbox path.
   An unauthorized sender falls through to the gateway like any other
   unauthorized message (no query, no leak).
-- **Operator gate.** `operator` reads `BRIDGE_OPERATORS` (comma-separated
-  qualified ids `<bridge>~<id>`) at call time; fail-closed (unset/empty
-  means nobody is an operator). Effective requester: bridge origin = the
-  sender; LLM origin = its `on_behalf_of` (denied when absent); cron/system
-  = internal, allowed. Every decision logs `bridgeadapter://operator:
-  allowed|denied requester=<r> on_behalf_of=<o>`.
+- **Operator gate.** `operator` reads `config.extra["operators"]` first, then
+  the **profile-scoped** `BRIDGE_OPERATORS` (comma-separated qualified ids
+  `<bridge>~<id>`) at call time; fail-closed (unset/empty means nobody is an
+  operator, and a missing value never inherits another profile's list).
+  Effective requester: bridge origin = the sender; LLM origin = its
+  `on_behalf_of` (denied when absent); cron/system = internal, allowed.
+  Every decision logs `bridgeadapter://operator: allowed|denied
+  requester=<r> on_behalf_of=<o>`.
+- **Profile-scoped settings.** Bridge dir, poll interval, agent handle and
+  bridge allowlists read `config.extra` first and otherwise the active
+  profile's secret scope (`get_scoped_secret` / `seed_extra_from_env`), never
+  an unscoped process environment value from another multiplexed profile.
+  `Operator` lists are per-profile. Operator decisions for LLM requester=llm
+  therefore stay within the profile that owns the bridge directory.
 - **LLM query hooks (in-context, no outbox write):**
   `BridgeAdapter.system_query(text, on_behalf_of=None, requester="llm")`
   forwards to `quarantine.query(...)` and `BridgeAdapter.infobox_query(...)`
