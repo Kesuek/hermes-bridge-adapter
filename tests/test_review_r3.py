@@ -172,8 +172,7 @@ def _outbox(a, bridge):
 
 def test_forward_text_single_author_prefix(tmp_path):
     a = f._make_adapter(tmp_path)
-    a._identity_map = {"alice": {"wrappers": {"imsg": "u1"},
-                                 "aliases": ["u1"]}}
+    a._identity_map = {"alice": {"addresses": ["imsg~u1"]}}
     a._usernames = {"alice": "Alice"}
     a._unified_threads["team"] = {
         "name": "team", "mode": "participant",

@@ -193,34 +193,6 @@ class Identity:
                     return person, True
         return raw, False
 
-    def _lookup_identity(self, wrapper_or_user_id: str,
-                         user_id: str | None = None) -> tuple[str, bool]:
-        """Resolve (wrapper, user_id) → (label, known).
-
-        ``known`` is True iff the identity map produced a hit:
-        current shape: dict entry, wrappers.get(w) == uid, or uid in aliases;
-        legacy shape: uid in entry (alias list). Unknown pairs return
-        ``(uid, False)`` — note ``uid`` is the raw id.
-        """
-        if user_id is None:
-            w = None
-            uid = wrapper_or_user_id
-        else:
-            w = wrapper_or_user_id
-            uid = user_id
-        for person, entry in self._host._identity_map.items():
-            if isinstance(entry, dict):
-                wrappers = entry.get("wrappers", {})
-                aliases = entry.get("aliases", [])
-                if w is not None and wrappers.get(w) == uid:
-                    return person, True
-                if uid in aliases:
-                    return person, True
-            else:
-                # legacy: bare list of aliases
-                if uid in entry:
-                    return person, True
-        return uid, False  # unknown → itself, not known
 
     def _resolve_identity(self, wrapper_or_user_id: str, user_id: str | None = None) -> str:
         """Map a ``(wrapper, user_id)`` pair to a canonical person.
