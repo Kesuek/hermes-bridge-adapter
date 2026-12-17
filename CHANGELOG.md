@@ -47,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unified forwarding carries attachments.** Fan-out copies now include the
+  sender's bridge attachments: each source file is copied to the target
+  member's `media/<target_bridge>/outgoing/` and added to the target outbox
+  attachment list (relative path/type/mime/size) alongside the forwarded
+  `"<author> wrote:"` text. The LLM still receives Hermes-cache paths in
+  `event.media_urls`; the source bridge file stays in place.
 - **Inbound media for the LLM comes from the Hermes cache.** Resolved bridge
   attachments are read and cached through the gateway's
   `cache_media_bytes_async` (validation, size limit, safe cache path) and

@@ -202,6 +202,9 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
   bridge paths under `media/<bridge>/outgoing/`. Invalid/oversized media is
   skipped with a warning (the text turn still runs). On older cores without
   the unified byte-cache helper the adapter falls back to the bridge path.
+  Unified-thread fan-out to other members copies each original bridge
+  attachment into `media/<target_bridge>/outgoing/` and puts that relative
+  path in the target outbox; the sender's bridge file stays in place.
 - **Inbound dedup ledger and reconnect.** `dedup_map.json` persists confirmed
   ids (`<bridge>~<local_id>`), mirror dedupe keys (`dk~<key>`) and durable
   command markers (`cx~<marker>`, pinned against TTL/cap). Writes are

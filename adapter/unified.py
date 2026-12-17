@@ -744,11 +744,47 @@ class Relay:
     def __init__(self, host):
         self._host = host
 
+    def _prepare_relay_attachments(
+        self, target_bridge: str, attachments: list | None, copy_prefix: str,
+    ) -> list[dict]:
+        """Copy bridge originals into the target bridge's outgoing media."""
+        prepared: list[dict] = []
+        for idx, att in enumerate(attachments or []):
+            if not isinstance(att, dict):
+                continue
+            raw = att.get("url") or att.get("path") or ""
+            if not raw:
+                continue
+            abs_path = self._host._resolve_media_path(raw)
+            if abs_path is None or not abs_path.exists():
+                _log.warning(
+                    "relay attachment unavailable for bridge %s (index=%s)",
+                    target_bridge, idx)
+                continue
+            rel = self._host._copy_to_media_dir(
+                target_bridge, str(abs_path), f"{copy_prefix}-{idx}", "outgoing")
+            if not rel:
+                _log.warning(
+                    "relay attachment copy failed for bridge %s (index=%s)",
+                    target_bridge, idx)
+                continue
+            entry = {
+                "type": str(att.get("type") or "document"),
+                "url": rel,
+                "mime": str(att.get("mime") or att.get("mime_type") or ""),
+                "size": abs_path.stat().st_size,
+            }
+            filename = att.get("filename") or att.get("name")
+            if filename:
+                entry["filename"] = str(filename)
+            prepared.append(entry)
+        return prepared
+
     async def _relay_to_other_members(
         self, unified_name: str, source_bridge: str, sender_name: str, text: str,
         dedupe_key: str = "", progress_key: str = "", row_path: str | None = None,
         sender_identity: str | None = None, origin_chat_id: str = "",
-        label: str | None = None,
+        label: str | None = None, attachments: list | None = None,
     ) -> bool:
         """Fan an inbound unified-thread message out to all other members.
 
@@ -798,7 +834,7 @@ class Relay:
                 return await self._host._relay_one_target(
                     decision.bridge, decision.target, sender_name, text,
                     forward_text, meta, dedupe_key, progress_key, pkey,
-                    copy_identity, row_path)
+                    copy_identity, row_path, attachments=attachments)
 
         results = await asyncio.gather(
             *(_deliver_one(c) for c in copies), return_exceptions=True)
@@ -837,7 +873,7 @@ class Relay:
         self, mb: str, mc: str, sender_name: str, text: str,
         relay_text: str, meta: dict | None, dedupe_key: str,
         progress_key: str, pkey: str, identity: str,
-        row_path: str | None,
+        row_path: str | None, attachments: list | None = None,
     ) -> bool:
         """Hand off one relay target (F-STAGE protocol). Returns failed."""
         target = f"{mb}~{mc}"
@@ -846,15 +882,17 @@ class Relay:
             ensure_ascii=False, separators=(",", ":"))
         visible = self._host._outbox_idempotency_path(mb, idempotency_key)
         staged = self._host._outbox_staged_path(mb, idempotency_key)
+        relay_attachments = self._prepare_relay_attachments(
+            mb, attachments, visible.stem)
         expected, _ = self._host._build_outbox_entry(
-            mb, target, text=relay_text, metadata=meta,
-            idempotency_key=idempotency_key)
+            mb, target, text=relay_text, attachments=relay_attachments,
+            metadata=meta, idempotency_key=idempotency_key)
         legacy_idem = self._host._legacy_relay_key(
             target, dedupe_key, progress_key, sender_name, text)
         legacy_path = self._host._outbox_idempotency_path(mb, legacy_idem)
         legacy_expected, _ = self._host._build_outbox_entry(
-            mb, target, text=relay_text, metadata=meta,
-            idempotency_key=legacy_idem)
+            mb, target, text=relay_text, attachments=relay_attachments,
+            metadata=meta, idempotency_key=legacy_idem)
         state = self._host._relay_progress_state(pkey, target)
 
         # 1. A visible entry already exists: validate / adopt it.
@@ -941,7 +979,8 @@ class Relay:
         if state == "created":
             if staged.exists():
                 if not self._host._promote_staged_outbox(
-                        mb, target, relay_text, meta, idempotency_key):
+                        mb, target, relay_text, meta, idempotency_key,
+                        attachments=relay_attachments):
                     _log.warning(
                         "relay mirror to %s: staged promote failed after "
                         "created marker — retry kept", target)
@@ -965,8 +1004,8 @@ class Relay:
         # 5. Ensure the staged (invisible) entry exists.
         if not staged.exists():
             result = await self._host._write_outbox(
-                mb, target, text=relay_text, metadata=meta,
-                idempotency_key=idempotency_key, staged=True,
+                mb, target, text=relay_text, attachments=relay_attachments,
+                metadata=meta, idempotency_key=idempotency_key, staged=True,
             )
             ok = getattr(result, "success", result)
             if ok is not True:
@@ -983,7 +1022,8 @@ class Relay:
             return True
         # 7. Atomic promotion staged -> visible.
         if not self._host._promote_staged_outbox(
-                mb, target, relay_text, meta, idempotency_key):
+                mb, target, relay_text, meta, idempotency_key,
+                attachments=relay_attachments):
             _log.warning(
                 "relay mirror to %s: staged promote failed — retry kept",
                 target)

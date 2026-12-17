@@ -183,6 +183,7 @@ class Outbox:
     def _promote_staged_outbox(
         self, bridge: str, chat_id: str, text: str,
         metadata: dict | None, idempotency_key: str,
+        attachments: list | None = None,
     ) -> bool:
         """Atomically promote the staged entry to the wrapper-visible path.
 
@@ -194,8 +195,8 @@ class Outbox:
         """
         staged = self._host._outbox_staged_path(bridge, idempotency_key)
         expected, visible = self._host._build_outbox_entry(
-            bridge, chat_id, text=text, metadata=metadata,
-            idempotency_key=idempotency_key)
+            bridge, chat_id, text=text, attachments=attachments,
+            metadata=metadata, idempotency_key=idempotency_key)
         _mkdir_private(visible.parent)
         if visible.exists():
             if not self._host._outbox_entry_matches(visible, expected):
