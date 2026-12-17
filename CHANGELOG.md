@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`bridge_inspect` plugin tool.** Toolset `bridge-adapter` exposes
+  operator-gated read-only `quarantine` and `infobox` queries to agent turns
+  on bridge sessions. The acting user is taken from the session context, never
+  from tool arguments.
+
 ### Changed
 
 - **Documentation:** documented that inbound attachments remain in bridge

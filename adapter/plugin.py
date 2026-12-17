@@ -6,6 +6,7 @@ out-of-process standalone send path.
 
 from __future__ import annotations
 
+import weakref
 from pathlib import Path
 
 from .config import MAX_MESSAGE_LENGTH, extra_or_scoped_env, scoped_env
@@ -14,9 +15,45 @@ from .log import get_logger
 
 _log = get_logger("plugin")
 
+# Live adapters built through the plugin factory, for plugin tools that need
+# to reach the adapter serving the current session.
+_LIVE_ADAPTERS: weakref.WeakSet = weakref.WeakSet()
+
+_NO_ADAPTER_TEXT = "No active Bridge Adapter for this session."
+_BAD_MODULE_TEXT = "Unknown bridge inspect module; use 'quarantine' or 'infobox'."
+
+_BRIDGE_INSPECT_SCHEMA = {
+    "name": "bridge_inspect",
+    "description": (
+        "Read-only, operator-gated inspection of the Bridge Adapter. "
+        "Use module='quarantine' with query 'list', 'show <qid>' or "
+        "'log <qid>'; or module='infobox' with query "
+        "'list [since <seq>] [limit <n>]' or 'show <seq>'. "
+        "The acting user is taken from the current bridge session and "
+        "must be configured as an operator."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "module": {
+                "type": "string",
+                "enum": ["quarantine", "infobox"],
+                "description": "System module to inspect.",
+            },
+            "query": {
+                "type": "string",
+                "description": "Read-only query text for the selected module.",
+            },
+        },
+        "required": ["module", "query"],
+    },
+}
+
 
 def _build_adapter(config):
-    return BridgeAdapter(config)
+    adapter = BridgeAdapter(config)
+    _LIVE_ADAPTERS.add(adapter)
+    return adapter
 
 
 def check_requirements() -> bool:
@@ -78,6 +115,72 @@ def env_enablement_fn() -> dict | None:
     return seed or None
 
 
+def _normalize_profile(value) -> str | None:
+    name = str(value).strip() if value is not None else ""
+    return None if name in ("", "default") else name
+
+
+def _session_env(name: str):
+    try:
+        from gateway.session_context import get_session_env
+    except Exception:  # noqa: BLE001 - plugin stays importable without gateway
+        return None
+    try:
+        return get_session_env(name)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _select_live_adapter():
+    live = [adapter for adapter in list(_LIVE_ADAPTERS) if adapter is not None]
+    if not live:
+        return None
+    profile = _normalize_profile(_session_env("HERMES_SESSION_PROFILE"))
+    matching = [
+        adapter for adapter in live
+        if _normalize_profile(getattr(adapter, "_owner_profile", None)) == profile
+    ]
+    if len(matching) == 1:
+        return matching[0]
+    return None
+
+
+def _session_on_behalf_of() -> str | None:
+    for key in ("HERMES_SESSION_ACTOR_ID", "HERMES_SESSION_USER_ID"):
+        value = _session_env(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _bridge_inspect_handler(args: dict | None = None) -> str:
+    """Handle ``bridge_inspect`` without trusting any caller-supplied identity."""
+    if not isinstance(args, dict):
+        args = {}
+    module = str(args.get("module") or "").strip().lower()
+    query = str(args.get("query") or "")
+    adapter = _select_live_adapter()
+    if adapter is None:
+        return _NO_ADAPTER_TEXT
+    if module == "quarantine":
+        method = "system_query"
+    elif module == "infobox":
+        method = "infobox_query"
+    else:
+        return _BAD_MODULE_TEXT
+    on_behalf_of = _session_on_behalf_of()
+    try:
+        return getattr(adapter, method)(
+            query, on_behalf_of=on_behalf_of, requester="llm")
+    except Exception:  # noqa: BLE001 - fail closed, never leak internals
+        _log.warning("bridge_inspect failed (module=%s)", module)
+        return "Bridge inspection failed."
+
+
+def _bridge_inspect_available() -> bool:
+    return any(adapter is not None for adapter in list(_LIVE_ADAPTERS))
+
+
 def register(ctx):
     """Plugin entry point — called by the Hermes plugin system."""
     ctx.register_platform(
@@ -114,3 +217,15 @@ def register(ctx):
             "you stay silent."
         ),
     )
+    register_tool = getattr(ctx, "register_tool", None)
+    if callable(register_tool):
+        register_tool(
+            name="bridge_inspect",
+            toolset="bridge-adapter",
+            schema=_BRIDGE_INSPECT_SCHEMA,
+            handler=_bridge_inspect_handler,
+            description=_BRIDGE_INSPECT_SCHEMA["description"],
+            emoji="\U0001f50d",
+            check_fn=_bridge_inspect_available,
+            default_platforms=("bridge-adapter",),
+        )
