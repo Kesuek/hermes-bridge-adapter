@@ -386,7 +386,7 @@
       return [
         { node: 'commands', module: 'Cron job · one-time setup', layer: 'command path', phase,
           docking: 'adapter command: /unified create team invite imsg~alice@example.com',
-          text: '<b>Phase 1 — create team:</b> when the cron job is created, its one-time setup creates the unified team and invites the imsg user (alice) through the adapter command path. Cron ingress itself only delivers plain messages. <b>No LLM</b> is added.',
+          text: '<b>Phase 1 — create team:</b> when the cron job is created, its one-time setup creates the unified team and invites the imsg user (alice) through the adapter command path. The <code>invite</code> keyword sends an invite message (the invitee joins with <code>/unified join</code>); adding addresses without the keyword is the legacy direct-add. Cron ingress itself only delivers plain messages. <b>No LLM</b> is added.',
           log: { level:'info', msg:'one-time setup via adapter command: /unified create team' }, kernel: ['log','config'] },
         { node: 'commands', module: 'commands', layer: 'system commands · L2', phase,
           docking: 'commands.parse(text) → Command("create")',

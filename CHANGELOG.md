@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Deferred contract/docs findings clarified (no runtime change).**
+  README documents the narrowed idempotency contract (best effort for the
+  lifetime of the relay file in `outbox/`; the registered cron hook passes no
+  key; typed `direct`/`fanout` namespaces with fail-closed conflicts), the
+  trusted-inbox assumption (no provenance check on `metadata.dedupe_key`), the
+  auth gate precedence (explicit drop gates win over gateway fall-through),
+  the address-only unified forwarding with unified-authored
+  `<author_label> wrote:` messages, the collision-resistant quarantine QIDs
+  with per-ingress traces, and the direct-add vs. `invite` command syntax.
+  `docs/flow.html` labels the `invite` keyword path separately from legacy
+  direct-add.
 - **Out-of-process cron/standalone ingress accepts plain messages only.**
   Every `/unified` command from the standalone path (including
   `/unified create`) is now refused by the commands module with an honest

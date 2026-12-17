@@ -49,13 +49,14 @@ helpers used by the store and journal modules. The compatibility shim
 
 ```
 EXTERN (bridge):  poll -> auth -> rules -> ledger -> commands.parse -> router.resolve
-INTERN (llm):     facade.send / standalone (origin=cron) -> commands.parse -> router.resolve
-                  unified thread session reply -> router.resolve
+INTERN (llm):     facade.send -> commands.parse -> router.resolve
+INTERN (unified session): agent send -> commands.parse -> router.resolve
+OUT-OF-PROCESS:   standalone -> plain messages only (all /unified commands refused) -> router.resolve
 
 router (user)     -> send/outbox (USER delivery)
 router (llm)      -> buffer -> journal -> flush -> SessionSource + handle_message
-router (unified)  -> unified.expand -> parallel Copies -> router.decide -> send | buffer
-router (system)   -> operator gate -> quarantine.query | infobox.query (read-only) -> reply via USER path
+router (unified)  -> unified.expand -> parallel forward copies -> router.decide -> send | buffer
+router (system)   -> operator gate -> quarantine.query | infobox.query (read-only) -> reply via router/send
 router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row settles F1
 ```
 
@@ -63,23 +64,43 @@ router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row set
   JSON once and fills typed fields; the opaque wrapper dict stays in
   `Envelope.raw` and is read only by `poll`/`pipeline`/`delivery`
   (enforced by the boundary test).
-- **`auth`** runs only for `origin == "bridge"`; internal origins go straight
-  into the router. **`router`** is the only module that parses address
-  syntax (`<bridge>~<target>`, `unified~<name>`, `llm`) and validates
+- **`auth`** runs only for `origin == "bridge"` as a fail-closed predicate that
+  gates side effects; it never drops a row by itself. Internal origins go
+  straight into the router. **`router`** is the only module that parses
+  address syntax (`<bridge>~<target>`, `unified~<name>`, `llm`) and validates
   `target_format`. **`send`** receives a resolved target and never parses
   addresses or multicasts.
-- **`unified`** stores members and expands a thread into one `Copy` per
-  member except the sender (identity comparison), each with its own
-  `copy_key`; **`commands.parse`** runs on every ingress path before routing.
+- **Gate precedence (authorization):** auth is a predicate, not a terminal
+  drop. Explicit drop gates (unroutable/invalid target, drop-only inbound
+  rules, unified mode `off`) win over the gateway fall-through: an
+  unauthorized bridge sender hitting one of those endpoints is quarantined or
+  dropped before the gateway. All other unauthorized rows are never dropped
+  by the adapter and fall through to the core gateway (pairing/decline).
+- **`unified`** stores members; fan-out is a pure address comparison. Every
+  member address except the exact origin address gets a **new** forward
+  message authored by the unified module (`origin="unified"`,
+  `sender="unified~<thread>"`, text `<author_label> wrote: <text>`), each with
+  its own `copy_key`. A person's own second address still receives the
+  forwarding (no person-label skip); the identity map only supplies the
+  display label (username if set, else qualified origin address; system
+  origins use `cron wrote:` / `llm wrote:`). **`commands.parse`** runs on every
+  ingress path before routing.
 - **`buffers`** lives only on the LLM path; user copies are written directly
   to the outbox and never buffered.
 - **Router drop = quarantine, never silent discard.** A router drop and a
   drop-only `inbound_rules` gate archive the row first:
   `quarantine.store(...)` writes `quarantine/<qid>.json` atomically (message
-  header, `reason`, `detail`, the row's bound log-trace excerpt, up to 40
-  lines) and the drop receipt carries `quarantine_id`. The row still settles
-  F1 (unlink, no retry). The row trace id is `<bridge>~<local mid or row
-  hash>` (bound for the row's duration, cleared in its `finally`).
+  header, `reason`, `detail`, the row's personal log excerpt, up to 40 lines)
+  and the drop receipt carries `quarantine_id`. The row always settles F1
+  (unlink, no retry). QIDs are collision-resistant
+  `<bridge>~<stem>-<sha256[:24]>` (legacy qids stay readable); `show`/`log`
+  validate the QID shape and resolve through `ensure_within` (symlink-safe).
+  Archive failures are accepted loss: the row is still dropped, a qualified
+  error is logged (`step=mkdir|write, qid, path, reason, detail, error`) and an
+  infobox `quarantine_error` entry is written (a successful store records a
+  `quarantine` entry). The log trace is bound per ingress as
+  `<qid>:<nonce>` (cleared in the row's `finally`), so duplicate ids/retries
+  never share a trace ring.
 - **Router scope `system` (grammar `system~<module>`).** v1 modules are
   `system~quarantine` and `system~infobox`; unknown/empty modules drop as
   `invalid_target` (and are quarantined). A bridge message starting with
@@ -168,15 +189,32 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
   the setup step when a cron job is created), never by a recurring cron
   delivery. A thread without members (or whose invitees have not joined yet)
   rejects cron sends with `has no members` until someone runs
-  `/unified join <name>`.
-- **No cross-process lock for out-of-process state writes.** The commands
-  module's offline execution context loads and writes `unified_threads.json`
-  itself (fail-closed on corrupt state: error, no write, original bytes kept);
-  do not run a cron `/unified create` concurrently with adapter-side unified
-  edits. Atomic writes prevent torn files, not lost updates.
-- **Idempotency is opt-in for standalone.** Pass
-  `Standalone.deliver(..., idempotency_key="...")` so a retry maps to the same
-  outbox files and fan-out copy keys.
+  `/unified join <name>`. There is therefore no out-of-process writer for
+  `unified_threads.json` (no lease/second writer); plain-send routing loads
+  the state fail-closed (corrupt state → error, bytes untouched) and may use a
+  snapshot if the adapter updates a room concurrently.
+- **Idempotency contract (best effort, outbox lifetime).** `idempotency_key` is
+  opt-in on the direct outbound API (`Standalone.deliver(..., idempotency_key)`
+  for plain sends; wrapper send API). Keys use typed namespaces
+  (`direct`/`fanout`) and a conflict (same key, different target/payload) or
+  corrupt record fails closed (`error_kind="idempotency"`). The guarantee is
+  **best effort while the relay file exists in `outbox/`**: no durable ledger
+  outlives wrapper drain/cleanup, and there is no exactly-once across an
+  external provider. The registered cron hook does not accept or pass an
+  idempotency key (the host API first needs a stable occurrence key); callers
+  that need retry keys use the direct API. Legacy direct records
+  (`relay-<sha256(key)>.json`) are read-only.
+- **Inbox is trusted by design.** Wrapper files under `inbox/<bridge>/` are
+  local (`0600`, same process trust boundary). The adapter performs no
+  provenance check on `metadata.dedupe_key`; an untrusted local writer could
+  confirm or poison a global dedupe key. Hardening is a ticket if the inbox is
+  ever moved outside the trusted boundary.
+- **Commands from cron are refused, not executed.** The one-time room setup
+  uses the adapter command path. Direct-add vs. invite syntax:
+  `/unified create <name> invite <addr> ...` sends invite messages (the
+  invitee joins with `/unified join <name>`); `/unified create <name> <addr>`
+  (no `invite` keyword) is the legacy direct-add which makes the addresses
+  members immediately.
 
 ## Breaking change: identity map v2 (qualified addresses)
 
@@ -205,5 +243,6 @@ New writes carry qualified addresses only.
    members whose identity link existed only through bare aliases are
    unresolved, and stored member `person` snapshots can be stale. Check each
    thread's members and, where needed, recreate it (`/unified create <name>`
-   with the intended addresses or invites) or have members `/unified join
-   <name>` again.
+   with direct-add addresses, or `/unified create <name> invite <addr> ...`
+   to send invites that require `/unified join <name>`) or have members
+   re-join the existing thread.
