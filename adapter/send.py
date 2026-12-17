@@ -356,7 +356,9 @@ class SendService:
         )
 
     async def get_chat_info(self, chat_id):
-        return {"name": chat_id, "type": "dm"}
+        target = str(chat_id or "")
+        chat_type = "thread" if target.startswith("unified~") else "dm"
+        return {"name": target, "type": chat_type, "chat_id": target}
 
     def set_reaction_handler(
         self, handler: Optional[Callable[[dict], Any]]
