@@ -9,6 +9,7 @@ suite and legacy callers use. Behavior lives in the domain modules.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -114,6 +115,9 @@ class BridgeAdapter(BasePlatformAdapter):
         self._buffer_flush_task: asyncio.Task | None = None
         self._running = False
         self._reaction_handler: Optional[callable] = None
+        # Short in-flight gateway handoff window (holds_unadmitted_input).
+        self._gateway_handoff_inflight = 0
+        self._gateway_handoff_started = 0.0
 
         # Funnel transaction of the inbox row currently in the pipeline
         # (adapter/funnel.py). ONE object per call — the phases report
@@ -1108,6 +1112,31 @@ class BridgeAdapter(BasePlatformAdapter):
 
     def _gateway_accepted(self, event) -> bool:
         return gateway_accepted(self, event)
+
+    GATEWAY_HANDOFF_MAX_SECONDS = 30.0
+
+    def _begin_gateway_handoff(self) -> None:
+        if self._gateway_handoff_inflight == 0:
+            self._gateway_handoff_started = time.monotonic()
+        self._gateway_handoff_inflight += 1
+
+    def _end_gateway_handoff(self) -> None:
+        if self._gateway_handoff_inflight > 0:
+            self._gateway_handoff_inflight -= 1
+        if self._gateway_handoff_inflight == 0:
+            self._gateway_handoff_started = 0.0
+
+    def holds_unadmitted_input(self) -> bool:
+        """True only while a gateway handoff await is in flight (bounded 30 s).
+
+        Persisted buffers, digest windows and journal batches survive a
+        restart; only the in-flight ``handle_message`` transfer is not yet
+        settled, so a planned idle restart should wait briefly for it.
+        """
+        if getattr(self, "_gateway_handoff_inflight", 0) <= 0:
+            return False
+        started = getattr(self, "_gateway_handoff_started", 0.0)
+        return (time.monotonic() - started) < self.GATEWAY_HANDOFF_MAX_SECONDS
 
     def _outbox_send(self, msg):
         return self.outbox.send(msg)

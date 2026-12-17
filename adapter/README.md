@@ -190,6 +190,12 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
+- **`holds_unadmitted_input()` is an in-flight handoff guard only.** It returns
+  True only while `await handle_message(event)` (direct message or silent
+  digest dispatch) is in progress, bounded to 30 seconds so a hung handler
+  cannot block an idle restart forever. Persisted buffers, digest windows,
+  flush-journal batches and pending undo/quarantine/claim files are
+  restart-recoverable and deliberately do not hold the restart.
 - **Log privacy levels.** Invalid targets, unauthorized senders and operator
   decisions are logged at WARN/INFO without target addresses or sender
   identifiers (only reason and bridge/origin). The full raw detail is emitted
