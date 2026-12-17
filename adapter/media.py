@@ -7,6 +7,7 @@ are the module API, private names stay for the compatibility facade.
 from __future__ import annotations
 
 import asyncio
+import io
 import shutil
 import time
 from pathlib import Path
@@ -15,6 +16,77 @@ from .log import get_logger
 from .storage import mkdir_private as _mkdir_private
 
 _log = get_logger("media")
+
+
+_HEIF_BRANDS = frozenset({
+    b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heif", b"avif", b"avis",
+})
+
+
+def _looks_like_heif(blob: bytes) -> bool:
+    return (
+        len(blob) >= 12
+        and blob[4:8] == b"ftyp"
+        and blob[8:12] in _HEIF_BRANDS
+    )
+
+
+def _heic_to_jpeg_bytes(blob: bytes) -> bytes | None:
+    """Convert HEIF/HEIC/AVIF bytes to a display/provider friendly JPEG.
+
+    Returns None when Pillow or the HEIF opener is unavailable or decoding
+    fails, so the caller can keep the original bytes.
+    """
+    try:
+        from PIL import Image, ImageOps
+    except Exception:  # noqa: BLE001 - optional dependency
+        return None
+    try:
+        with io.BytesIO(blob) as buf:
+            try:
+                import pillow_heif  # type: ignore
+                pillow_heif.register_heif_opener()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                import pillow_avif  # type: ignore
+            except Exception:  # noqa: BLE001
+                pass
+            with Image.open(buf) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                if max(im.size) > 2048:
+                    im.thumbnail((2048, 2048))
+                out = io.BytesIO()
+                im.save(out, format="JPEG", quality=85, optimize=True)
+                return out.getvalue()
+    except Exception as exc:  # noqa: BLE001 - keep original on decode failure
+        _log.warning("HEIF image normalization failed: %s", exc)
+        return None
+
+
+def _normalize_agent_image(
+    blob: bytes, filename: str, mime_type: str, att_type: str,
+) -> tuple[bytes, str, str]:
+    """Normalize HEIF/HEIC images for the agent cache.
+
+    Device photos arrive as HEIC named ``.jpg``; the core image path then
+    sees the raw bytes, transcode-to-PNG can blow the provider request limit
+    and UI previews cannot decode the stored .jpg. Converting to a bounded
+    JPEG keeps the cache path displayable and provider-friendly.
+    """
+    mime = (mime_type or "").lower()
+    is_image = att_type in ("image", "sticker") or mime.startswith("image/")
+    if not is_image:
+        return blob, filename, mime_type
+    if not (_looks_like_heif(blob) or mime in ("image/heic", "image/heif", "image/avif")):
+        return blob, filename, mime_type
+    converted = _heic_to_jpeg_bytes(blob)
+    if converted is None:
+        return blob, filename, mime_type
+    name = Path(filename or "image.jpg")
+    return converted, name.with_suffix(".jpg").name, "image/jpeg"
 
 
 class Media:
@@ -140,10 +212,14 @@ class Media:
             }.get(att_type)
             try:
                 blob = await asyncio.to_thread(abs_path.read_bytes)
+                filename = str(att.get("filename") or att.get("name") or abs_path.name)
+                mime_type = str(att.get("mime") or att.get("mime_type") or "")
+                blob, filename, mime_type = await asyncio.to_thread(
+                    _normalize_agent_image, blob, filename, mime_type, att_type)
                 cached = await cache_media_bytes_async(
                     blob,
-                    filename=str(att.get("filename") or att.get("name") or abs_path.name),
-                    mime_type=str(att.get("mime") or att.get("mime_type") or ""),
+                    filename=filename,
+                    mime_type=mime_type,
                     default_kind=default_kind,
                 )
             except Exception as e:  # validation/size/I/O failures skip this attachment

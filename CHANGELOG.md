@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HEIF/HEIC inbound image normalization.** The agent media cache converts
+  HEIC/HEIF/AVIF photos (e.g. iMessage photos named `.jpg`) to a bounded JPEG
+  (max 2048px, EXIF orientation applied) before caching; original bridge files
+  stay untouched. Prevents undecodable `.jpg` previews and oversized PNG
+  transcodes hitting provider request limits.
+
 - **`bridge_inspect` plugin tool.** Toolset `bridge-adapter` exposes
   operator-gated read-only `quarantine` and `infobox` queries to agent turns
   on bridge sessions. The acting user is taken from the session context, never

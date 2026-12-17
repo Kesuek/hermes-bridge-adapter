@@ -210,6 +210,10 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
   Unified-thread fan-out to other members copies each original bridge
   attachment into `media/<target_bridge>/outgoing/` and puts that relative
   path in the target outbox; the sender's bridge file stays in place.
+  HEIF/HEIC inbound images (common from iMessage, often named `.jpg`) are
+  normalized to a bounded JPEG (max 2048px, EXIF orientation applied) in the
+  agent cache so previews can decode the cached `.jpg` and provider requests
+  stay below size limits; the bridge original remains untouched.
 - **Inbound dedup ledger and reconnect.** `dedup_map.json` persists confirmed
   ids (`<bridge>~<local_id>`), mirror dedupe keys (`dk~<key>`) and durable
   command markers (`cx~<marker>`, pinned against TTL/cap). Writes are
