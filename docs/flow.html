@@ -657,8 +657,6 @@
       ...userPath(A, 'outA', 'quarantine answer to alice'),
       ...closeSteps()
     ];
-  }
-
     if (n === 9) {
       // LLM command → infobox result; operator queries system~infobox
       return [
@@ -695,6 +693,8 @@
         ...closeSteps()
       ];
     }
+  }
+
   const SCENARIOS = [
     'Bridge A → unified~team (fan-out)',
     'Bridge B → LLM (direct to the agent, through buffer)',
