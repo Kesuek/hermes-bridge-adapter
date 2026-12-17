@@ -69,7 +69,15 @@ def gateway_accepted(owner, event) -> bool:
     status = getattr(event, "gateway_status", None)
     if status is not None:
         return status == "ACK"
-    return getattr(event, "_gateway_accepted", False) is True
+    # Interim compatibility until the gateway publishes the admission
+    # disposition: a normal return from the stock handler with an installed
+    # message handler is treated as accepted (steer/redirect and verified
+    # busy paths do not set the legacy private flag). No handler stays not
+    # accepted.
+    if getattr(owner, "_message_handler", None) is None:
+        return False
+    event._gateway_accepted = True
+    return True
 
 
 class InboxTransaction:

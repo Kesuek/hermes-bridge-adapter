@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Interim gateway ACK fallback for cores without admission disposition.**
+  After `handle_message()` returns normally on a stock gateway with an
+  installed handler, the adapter now marks the event accepted and settles the
+  row instead of re-offering it on every poll; the public `gateway_status`
+  contract remains preferred when the core provides it. A gateway without an
+  installed handler still keeps the row.
 - **Gateway transport disposition (ACK/DROP/RETRY).** The adapter now honors
   `MessageEvent.gateway_status` / `gateway_drop_reason` when the gateway
   provides the public admission contract: `ACK` transfers ownership, `DROP`
