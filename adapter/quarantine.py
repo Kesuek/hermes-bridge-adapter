@@ -113,14 +113,77 @@ class Quarantine:
         }
         directory = self._quarantine_dir()
         path = directory / f"{qid}.json"
+        text = str(
+            getattr(envelope, "text", "")
+            or row.get("text", "")
+            or ""
+        )
         try:
             mkdir_private(directory)
         except OSError as exc:
-            _log.warning("quarantine directory not creatable (%s): %s", directory, exc)
+            _log.error(
+                "quarantine archive failed step=mkdir qid=%s path=%s "
+                "reason=%s detail=%s error=%s",
+                qid, path, reason, detail, exc,
+            )
+            self._report_infobox(
+                qid=qid, command="quarantine_error", ok=False,
+                result=(
+                    f"archive failed: mkdir {directory} failed: {exc} "
+                    f"(qid={qid}, path={path}, reason={reason}, "
+                    f"detail={detail})"
+                ),
+                text=text,
+            )
+            return qid
         if not self._store.write_atomic(path, entry):
-            _log.error("quarantine entry not written: %s", path)
-        _log.info("stored %s (reason=%s)", qid, reason)
+            _log.error(
+                "quarantine archive failed step=write qid=%s path=%s "
+                "reason=%s detail=%s error=atomic write returned False "
+                "(check disk space/permissions)",
+                qid, path, reason, detail,
+            )
+            self._report_infobox(
+                qid=qid, command="quarantine_error", ok=False,
+                result=(
+                    f"archive failed: atomic write returned False for {path} "
+                    f"(qid={qid}, path={path}, reason={reason}, "
+                    f"detail={detail})"
+                ),
+                text=text,
+            )
+            return qid
+        _log.info("stored %s path=%s reason=%s detail=%s",
+                  qid, path, reason, detail)
+        self._report_infobox(
+            qid=qid, command="quarantine", ok=True,
+            result=(
+                f"new quarantine entry {qid}: reason={reason} "
+                f"detail={detail}"
+            ),
+            text=text,
+        )
         return qid
+
+    def _report_infobox(self, *, qid, command, ok, result, text):
+        """Report a quarantine event/error to the infobox for analysis.
+
+        Reporting is best-effort and must never break the drop disposition:
+        failures are logged and the caller still returns the qid.
+        """
+        infobox = getattr(self._host, "infobox", None)
+        if infobox is None:
+            return
+        try:
+            infobox.record(
+                requester="quarantine", target=qid, command=command,
+                ok=ok, result=result, text=text,
+            )
+        except Exception as exc:  # noqa: BLE001 - reporting must not break drop
+            _log.error(
+                "quarantine infobox report failed qid=%s command=%s error=%s",
+                qid, command, exc,
+            )
 
     # ── query ─────────────────────────────────────────────────────────
 

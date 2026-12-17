@@ -23,6 +23,7 @@ domain modules never import the facade or each other across layers.
 | `router.py` | 1 | Destination address grammar and per-copy decision (scope `system` included) | `Router.resolve(target) -> Target`, `Router.decide(copy) -> RouteDecision` | – |
 | `operator.py` | 1 | Operator gate (env allowlist `BRIDGE_OPERATORS`, exact-qualified, fail-closed) | `Operator.is_operator(qualified_id) -> bool`, `Operator.require(requester, on_behalf_of=None) -> GateDecision` | – |
 | `quarantine.py` | 1 | Drop disposition (archive instead of drop) and operator-gated read-only query | `Quarantine.store(...) -> qid`, `Quarantine.query(text, requester, on_behalf_of=None) -> str`, `Quarantine.qid_for(bridge, data)` | quarantine entries directory |
+
 | `infobox.py` | 1 | Command-result store for commands without a bridge reply path (LLM origin) and operator-gated read query | `Infobox.record(requester, target, command, ok, result, text="") -> dict`, `Infobox.entries(since_seq=0, limit=50)`, `Infobox.query(text, requester, on_behalf_of=None) -> str` | `infobox.json` (bounded ring) |
 | `delivery.py` | 1 | Delivery evidence (receipts) and reply correlation | `Receipts`, `ReplyMap` | `_reply_map` |
 | `send.py` | 1 | USER delivery only: outbox staging/idempotency/promote and platform send API | `Outbox` (`send`, `_write_outbox`, `_promote_staged_outbox`), `SendService` | outbox files, reaction handler |
@@ -41,6 +42,8 @@ Helpers: `state.py` holds thread-state schema validation and migration
 helpers used by the store and journal modules. The compatibility shim
 `processing.py` only re-exports the legacy plugin entry points from
 `facade.py`/`plugin.py`; `__init__.py` is the package re-export surface.
+`Quarantine.store(...)` always returns the qid and never raises on archive failure: the dropped inbox row is unlinked regardless. Successful stores append an infobox entry (`requester="quarantine"`, `command="quarantine"`, `ok=True`, text of the dropped message); a mkdir/write failure emits a qualified error log (`step=mkdir|write`, qid, path, reason, detail, error) and appends an infobox error entry (`command="quarantine_error"`, `ok=False`) — best-effort, so infobox failures never break the drop.
+
 
 ## Message flow (Stage E)
 
