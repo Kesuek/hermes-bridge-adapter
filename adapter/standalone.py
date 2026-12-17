@@ -11,6 +11,7 @@ fail-closed because a running adapter (with its durable buffer) is required.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from pathlib import Path
@@ -173,10 +174,20 @@ class _StandaloneContext:
 
         outbox_dir = self._bridge_dir / "outbox" / bridge
         mkdir_private(outbox_dir)
-        msg_id = str(uuid.uuid4())
+        if idempotency_key:
+            digest = hashlib.sha256(
+                idempotency_key.encode("utf-8")).hexdigest()
+            filepath = outbox_dir / f"relay-{digest}.json"
+            entry_id = f"out_{digest[:8]}"
+            if filepath.exists():
+                return SendResult(success=True, message_id=entry_id)
+        else:
+            msg_id = str(uuid.uuid4())
+            entry_id = f"out_{msg_id[:8]}"
+            filepath = outbox_dir / f"{msg_id}.json"
         entry = {
             "bridge": bridge,
-            "id": f"out_{msg_id[:8]}",
+            "id": entry_id,
             "target": chat_id,
             "text": text,
             "attachments": attachments or [],
@@ -185,7 +196,6 @@ class _StandaloneContext:
             "thread_id": thread_id,
             "metadata": dict(metadata or {}),
         }
-        filepath = outbox_dir / f"{msg_id}.json"
         if not self._atomic_write_json(filepath, entry):
             return SendResult(success=False, message_id="",
                               error=f"bridge standalone send: outbox row not written: {filepath}")
@@ -256,7 +266,8 @@ class Standalone:
             self._host = _StandaloneContext(Path(bridge_dir_or_host), extra)
 
     async def deliver(self, chat_id, message, thread_id=None,
-                      media_files=None, force_document=False) -> dict:
+                      media_files=None, force_document=False,
+                      idempotency_key: str | None = None) -> dict:
         """Deliver one cron/system message through the shared router."""
         text = str(message)
         if not chat_id:
@@ -331,6 +342,8 @@ class Standalone:
             result = await self._host._write_outbox(
                 target.bridge, target.recipient, text=text,
                 thread_id=thread_id,
+                **({"idempotency_key": idempotency_key}
+                   if idempotency_key else {}),
             )
             if getattr(result, "success", result) is not True:
                 return {"error": getattr(result, "error", None)
@@ -358,9 +371,11 @@ class Standalone:
                 }
             copies = expand_thread(
                 self._host, thread, "cron",
-                occurrence_key=envelope.id, text=text, envelope=envelope,
+                occurrence_key=idempotency_key or envelope.id,
+                text=text, envelope=envelope,
             )
-            return await self._deliver_copies(copies, chat_id)
+            return await self._deliver_copies(
+                copies, chat_id, idempotency_key=idempotency_key)
         return {
             "error": (
                 "bridge standalone send: llm target requires a running "
@@ -368,7 +383,8 @@ class Standalone:
             ),
         }
 
-    async def _deliver_copies(self, copies, chat_id) -> dict:
+    async def _deliver_copies(self, copies, chat_id,
+                              idempotency_key=None) -> dict:
         errors = []
         delivered = 0
 
@@ -378,6 +394,9 @@ class Standalone:
                 result = await self._host._write_outbox(
                     decision.bridge, decision.target,
                     text=copy.envelope.text,
+                    **({"idempotency_key":
+                        f"{idempotency_key}:{copy.copy_key}"}
+                       if idempotency_key else {}),
                 )
                 if getattr(result, "success", result) is not True:
                     return False, getattr(result, "error", None) or "write failed"

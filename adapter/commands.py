@@ -125,9 +125,52 @@ class Commands:
     async def _run_create(self, bridge: str, data: dict, args: list) -> str:
         name = args[0] if args else ""
         if not name:
-            return "Usage: /unified create <name> [members...]"
-        return self._host._cmd_unified_create(
-            bridge, data, name, members=tuple(args[1:]))
+            return "Usage: /unified create <name> [invite <addr> ...]"
+        rest = list(args[1:])
+        if rest and rest[0] == "invite":
+            members = ()
+            invitees = rest[1:]
+        else:
+            members = tuple(rest)
+            invitees = []
+        message = self._host._cmd_unified_create(
+            bridge, data, name, members=members)
+        if invitees:
+            message += await self._send_invites(name, invitees)
+        return message
+
+    async def _send_invites(self, name: str, addresses) -> str:
+        """Send invite messages; invitees join themselves with /unified join."""
+        thread = self._host._unified_threads.get(name)
+        parts = []
+        for address in addresses:
+            if thread is None:
+                parts.append(
+                    f"Invite rejected for '{address}': thread '{name}' not found.")
+                continue
+            member, error = self._member_from_address(address)
+            if member is None:
+                parts.append(f"Invite rejected for '{address}': {error}")
+                continue
+            key = f"{member['bridge']}:{member['chat_id']}"
+            if key in thread.get("members", {}):
+                parts.append(f"{address} is already a member of '{name}'.")
+                continue
+            invite_text = (
+                f"You are invited to unified thread '{name}'. "
+                f"Reply with /unified join {name} to join."
+            )
+            result = await self._host._write_outbox(
+                member["bridge"], member["chat_id"], text=invite_text)
+            if getattr(result, "success", result) is not True:
+                parts.append(
+                    f"Invite to {address} failed: "
+                    f"{getattr(result, 'error', '') or 'write failed'}")
+            else:
+                parts.append(
+                    f"Invited {address} to '{name}' "
+                    f"(join with /unified join {name}).")
+        return (" " + " ".join(parts)) if parts else ""
 
     async def _run_invite(self, bridge: str, data: dict, args: list) -> str:
         name = ""
@@ -241,6 +284,7 @@ class Commands:
         return (
             "Unified Threads — commands (alias /u, e.g. /u c = /unified create):\n"
             "  /u c <name>                  create <name> — new thread\n"
+            "  /u c <name> invite <addr>    create + send an invite (join with /u j)\n"
             "  /u j <name>                  join <name> — join a thread\n"
             "  /u l <name>                  leave <name> — remove membership\n"
             "  /u s <name>                  switch <name> — set active thread\n"

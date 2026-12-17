@@ -23,6 +23,7 @@ A message starting with `/unified` (or the shorthand `/u`) is parsed by the adap
 | Command | Description |
 |---------|-------------|
 | `/unified create <name>` | Create a thread; the sender becomes the first member (and the **leader**) |
+| `/unified create <name> invite <addr> [...]` | Create a thread and send invite messages; invitees join themselves with `/unified join <name>` (out-of-process cron rooms start with no members — sends to a memberless room fail explicitly) |
 | `/unified status` | List all threads + member count + mode |
 | `/unified join <name>` | Join an existing thread |
 | `/unified leave <name>` | Leave a thread (remove membership) |

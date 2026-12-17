@@ -113,3 +113,138 @@ def test_standalone_rejects_non_create_commands(tmp_path, message):
     res = asyncio.run(Standalone(bridge_dir).deliver("cron", message))
     assert "error" in res and "success" not in res
     assert "not supported out-of-process" in res["error"]
+
+
+def _write_registry(bridge_dir, name, target_format):
+    reg = bridge_dir / "registry"
+    reg.mkdir(parents=True, exist_ok=True)
+    (reg / f"{name}.yaml").write_text(
+        f"name: {name}\ntarget_format: [{target_format}]\n", encoding="utf-8")
+
+
+def _outbox_files(bridge_dir, bridge="imsg"):
+    d = bridge_dir / "outbox" / bridge
+    return sorted(d.glob("*.json")) if d.exists() else []
+
+
+def test_cron_create_invite_sends_invite_message(tmp_path):
+    """create <name> invite <addr>: room exists, invitee is not a member yet,
+    an invite message with the join instruction goes out."""
+    import json
+
+    from adapter.standalone import Standalone
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    _write_registry(bridge_dir, "imsg", "email")
+    res = asyncio.run(Standalone(bridge_dir).deliver(
+        "cron", "/unified create cron-46 invite imsg~alice@example.com"))
+    assert res.get("success") is True
+    assert "Invited imsg~alice@example.com" in res["result"]
+
+    state = json.loads(
+        (bridge_dir / "unified_threads.json").read_text("utf-8"))
+    assert "cron-46" in state
+    assert state["cron-46"]["members"] == {}
+
+    files = _outbox_files(bridge_dir, "imsg")
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text("utf-8"))
+    assert "/unified join cron-46" in payload["text"]
+
+
+def test_cron_create_without_invite_leaves_memberless_room(tmp_path):
+    """create <name> alone: no members, sends go nowhere (explicit error)."""
+    import json
+
+    from adapter.standalone import Standalone
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    _write_registry(bridge_dir, "imsg", "email")
+    res = asyncio.run(Standalone(bridge_dir).deliver(
+        "cron", "/unified create cron-46"))
+    assert res.get("success") is True
+    state = json.loads(
+        (bridge_dir / "unified_threads.json").read_text("utf-8"))
+    assert state["cron-46"]["members"] == {}
+
+    sent = asyncio.run(Standalone(bridge_dir).deliver(
+        "unified~cron-46", "hello into the void"))
+    assert "error" in sent
+    assert "has no members" in sent["error"]
+
+
+def test_cron_invite_then_join_enables_delivery(tmp_path):
+    """Invite -> invitee /unified join -> next cron run reaches the member."""
+    import json
+    from unittest.mock import AsyncMock
+
+    from adapter import BridgeAdapter
+    from adapter.standalone import Standalone
+    from gateway.config import PlatformConfig
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    _write_registry(bridge_dir, "imsg", "email")
+    res = asyncio.run(Standalone(bridge_dir).deliver(
+        "cron", "/unified create cron-46 invite imsg~alice@example.com"))
+    assert res.get("success") is True
+
+    a = BridgeAdapter(PlatformConfig(
+        enabled=True,
+        extra={"bridge_dir": str(bridge_dir), "allow_all": "true"}))
+    a._reconcile_registry_sync()
+    a._load_unified_threads()
+    a.handle_message = AsyncMock()
+    row = bridge_dir / "inbox" / "imsg" / "join.json"
+    row.parent.mkdir(parents=True, exist_ok=True)
+    row.write_text("{}", encoding="utf-8")
+    asyncio.run(a._process_incoming(
+        "imsg",
+        {"id": "j1", "sender": "alice",
+         "text": "/unified join cron-46",
+         "chat": {"id": "alice@example.com", "type": "direct"}},
+        row,
+    ))
+    state = json.loads(
+        (bridge_dir / "unified_threads.json").read_text("utf-8"))
+    assert "imsg:alice@example.com" in state["cron-46"]["members"]
+
+    sent = asyncio.run(Standalone(bridge_dir).deliver(
+        "unified~cron-46", "now it lands"))
+    assert sent.get("success") is True and sent.get("delivered") == 1
+
+
+def test_standalone_idempotent_fanout_with_key(tmp_path):
+    """Same idempotency key → no duplicate outbox files; a new key writes new."""
+    from adapter.standalone import Standalone
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    _write_registry(bridge_dir, "imsg", "email")
+    asyncio.run(Standalone(bridge_dir).deliver(
+        "cron", "/unified create team imsg~alice@example.com"))
+
+    first = asyncio.run(Standalone(bridge_dir).deliver(
+        "unified~team", "run text", idempotency_key="run-1"))
+    second = asyncio.run(Standalone(bridge_dir).deliver(
+        "unified~team", "run text", idempotency_key="run-1"))
+    assert first.get("delivered") == 1 and second.get("delivered") == 1
+    assert len(_outbox_files(bridge_dir, "imsg")) == 1
+
+    asyncio.run(Standalone(bridge_dir).deliver(
+        "unified~team", "run text", idempotency_key="run-2"))
+    assert len(_outbox_files(bridge_dir, "imsg")) == 2
+
+
+def test_standalone_idempotent_direct_send_with_key(tmp_path):
+    from adapter.standalone import Standalone
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    _write_registry(bridge_dir, "imsg", "email")
+    for _ in range(2):
+        asyncio.run(Standalone(bridge_dir).deliver(
+            "imsg~alice@example.com", "ping", idempotency_key="ping-1"))
+    assert len(_outbox_files(bridge_dir, "imsg")) == 1

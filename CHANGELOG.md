@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Invite flow for `/unified create` (`commands`).** `/unified create <name>
+  invite <addr> [...]` creates the thread and sends each invitee a message
+  asking them to join (`Reply with /unified join <name>`); invitees are not
+  members until they run `/unified join`. `/unified create <name>` without
+  `invite` creates the room without members for a system/cron origin; sends
+  to a thread with no members fail explicitly (`has no members`) — until an
+  invitee joins, cron messages go nowhere (documented limitation).
+- **Idempotent standalone delivers (`standalone`).** `Standalone.deliver(...,
+  idempotency_key=...)` derives deterministic outbox files and fan-out copy
+  keys from the key, so a cron retry writes no duplicate copies.
 - **Quarantine instead of a silent drop (`quarantine`, `log`).** A router drop
   and a drop-only `inbound_rules` gate no longer discard a message: the row
   is archived as `quarantine/<qid>.json` through the storage module (message
@@ -52,10 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   member except the sender (identity comparison), each with its own copy key
   and routed independently; a failing or invalid copy does not block the
   others. The LLM is an optional member, not an implicit one.
-- **`/unified create <name> [members...]`** accepts explicit member
-  addresses, and **`/unified invite <addr>`** validates the target through the
-  router before adding it.
-
+- **`/unified create <name> [invite <addr> ...]`** creates the thread and sends
+  invite messages (invitees join themselves with `/unified join <name>`);
+  explicit member addresses remain accepted as the legacy form and
+  **`/unified invite <addr>`** validates the target through the router before
+  adding it.
 ### Changed
 
 - **Adapter package modularized (one module per concern, typed contracts).**
@@ -90,6 +101,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No wire-format, state-file, journal or JSON-contract changes.
 
 ## [2.5.0] - 2026-12-14
+
+### Fixed
+
+- Command reply targets (`commands._send_reply`) and identity-claim targets
+  are validated through `router.resolve` (grammar + manifest `target_format`)
+  before any outbox write; a malformed target returns an error reply and
+  creates no pending claim or outbox entry.
+- Out-of-process standalone ingress accepts only `/unified create` and plain
+  messages; other commands return an error dict instead of raising
+  `AttributeError`.
+- `send.set_reaction_handler` uses imported typing names in its annotation.
 
 ### Migration (from 2.0.x)
 
