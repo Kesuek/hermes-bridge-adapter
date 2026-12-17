@@ -190,21 +190,18 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 
 ## Known limitations
 
-- **Inbound attachments stay in bridge media, not the Hermes media cache.**
-  Wrappers deliver attachments as files under `<bridge_dir>/media/<bridge>/incoming/`
-  (inbox `attachments[].url` is relative to the bridge directory). The adapter
-  canonicalizes the path, rejects escapes from `bridge_dir`, and passes the
-  absolute bridge path in `MessageEvent.media_urls`; the gateway core reads
-  that local path directly for vision/STT/document handling on the same host.
-  The core's byte-based `cache_image_from_bytes` / `cache_audio_from_bytes` /
-  `cache_document_from_bytes` helpers are deliberately **not** used: bytes
-  never pass through the adapter, the file-path contract is the wrapper
-  interface, and the same bridge path is required for unified forwarding,
-  retry and quarantine. Copying into the Hermes cache would duplicate storage
-  without helping the wrappers. Caveat: in an isolated agent sandbox the
-  bridge directory must be reachable (the core's `rehome_inbound_media` only
-  relocates files under the Hermes cache); if that deployment ever changes,
-  a cache copy becomes necessary.
+- **Inbound attachments: Hermes cache for the LLM, bridge media for everything
+  else.** Wrappers deliver attachments as files under
+  `<bridge_dir>/media/<bridge>/incoming/` (inbox `attachments[].url` is
+  relative to the bridge directory). The adapter canonicalizes the path and
+  rejects escapes from `bridge_dir`, then caches a validated copy via the
+  gateway's `cache_media_bytes_async` helpers and puts that Hermes-cache path
+  in `MessageEvent.media_urls` for the agent/vision/STT/document path. The
+  original bridge path stays untouched in `raw_message["attachments"]` for
+  forwarding, retry and quarantine; the target wrapper reads only relative
+  bridge paths under `media/<bridge>/outgoing/`. Invalid/oversized media is
+  skipped with a warning (the text turn still runs). On older cores without
+  the unified byte-cache helper the adapter falls back to the bridge path.
 - **Inbound dedup ledger and reconnect.** `dedup_map.json` persists confirmed
   ids (`<bridge>~<local_id>`), mirror dedupe keys (`dk~<key>`) and durable
   command markers (`cx~<marker>`, pinned against TTL/cap). Writes are

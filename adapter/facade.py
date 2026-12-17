@@ -663,6 +663,9 @@ class BridgeAdapter(BasePlatformAdapter):
     def _resolve_media_path(self, *args, **kwargs):
         return self._service("media", Media)._resolve_media_path(*args, **kwargs)
 
+    def _cache_attachments_for_agent(self, *args, **kwargs):
+        return self._service("media", Media).cache_attachments_for_agent(*args, **kwargs)
+
     def _copy_to_media_dir(self, *args, **kwargs):
         return self._service("media", Media)._copy_to_media_dir(*args, **kwargs)
 

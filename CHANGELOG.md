@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Inbound media for the LLM comes from the Hermes cache.** Resolved bridge
+  attachments are read and cached through the gateway's
+  `cache_media_bytes_async` (validation, size limit, safe cache path) and
+  `MessageEvent.media_urls` points at those cache files. Original bridge paths
+  stay in `raw_message["attachments"]` for unified forwarding/retry/quarantine;
+  invalid or oversized attachments are skipped with a warning while the text
+  turn continues. Older cores fall back to the bridge path.
 - **`get_chat_info()` now matches the platform checklist.** The result carries
   `chat_id`, reports `type="thread"` for `unified~<name>` targets (instead of
   always `dm`) and keeps `dm` for bridge targets; empty/missing input returns
