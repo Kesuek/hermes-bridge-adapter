@@ -130,7 +130,12 @@ router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row set
   forwards to `infobox.query(...)` (both with `requester="llm"`,
   `on_behalf_of=<qualified user id or None>`) and return the answer text to
   the agent session. A non-operator gets exactly
-  `You are not authorized to use this module.` and nothing else.
+  `You are not authorized to use this module.` and nothing else. The plugin
+  also registers the `bridge_inspect` tool (toolset `bridge-adapter`) for
+  agent turns on this platform: `module` is `quarantine` or `infobox`,
+  `query` uses the module's read-only query syntax. The handler derives
+  `on_behalf_of` from the current bridge session (`ACTOR_ID`/`USER_ID`) and
+  ignores any caller-supplied identity; non-operators get the normal denial.
 - **Infobox (`infobox`).** `/unified` commands executed from an LLM session
   have no bridge reply path: their result (seq, ts, requester, target,
   command, ok, result, text) is appended to the bounded ring
