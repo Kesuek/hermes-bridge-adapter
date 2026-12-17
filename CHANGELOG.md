@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Out-of-process cron/standalone ingress accepts plain messages only.**
+  Every `/unified` command from the standalone path (including
+  `/unified create`) is now refused by the commands module with an honest
+  error (`/unified commands are not supported out-of-process (only plain
+  messages are routed)`); no unified state is loaded or written for a
+  refused command and no invite/outbox row is produced. Room creation and
+  invites happen once through the adapter command path when a cron job is
+  set up; recurring cron runs only deliver messages to `unified~<room>`.
+  This removes the out-of-process second-writer path for
+  `unified_threads.json` (no lease needed).
+
 ### Fixed
 
 - **Quarantine archive failures are logged truthfully and reported for analysis.**

@@ -103,9 +103,11 @@ def test_identity_claim_rejects_target_with_bad_format(tmp_path):
     "/unified protokoll open team",
     "/unified join team",
     "/unified help",
+    "/unified create team",
+    "/unified create team invite imsg~alice@example.com",
 ])
 def test_standalone_rejects_non_create_commands(tmp_path, message):
-    """Cron/system out-of-process may only /unified create and plain sends."""
+    """Cron/system out-of-process refuses every /unified command."""
     from adapter.standalone import Standalone
 
     bridge_dir = tmp_path / "bridge"
@@ -127,6 +129,20 @@ def _outbox_files(bridge_dir, bridge="imsg"):
     return sorted(d.glob("*.json")) if d.exists() else []
 
 
+def _seed_unified_via_adapter(bridge_dir, name, args_tail=()):
+    """Create a room through the adapter command path (not cron ingress)."""
+    from adapter import BridgeAdapter
+    from gateway.config import PlatformConfig
+
+    a = BridgeAdapter(PlatformConfig(
+        enabled=True,
+        extra={"bridge_dir": str(bridge_dir), "allow_all": "true"}))
+    a._reconcile_registry_sync()
+    data = {"sender": "cron", "chat": {"id": "cron", "type": "direct"},
+            "_system_origin": True}
+    return asyncio.run(a._run_create("cron", data, [name, *args_tail]))
+
+
 def test_cron_create_invite_sends_invite_message(tmp_path):
     """create <name> invite <addr>: room exists, invitee is not a member yet,
     an invite message with the join instruction goes out."""
@@ -137,10 +153,9 @@ def test_cron_create_invite_sends_invite_message(tmp_path):
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     _write_registry(bridge_dir, "imsg", "email")
-    res = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create cron-46 invite imsg~alice@example.com"))
-    assert res.get("success") is True
-    assert "Invited imsg~alice@example.com" in res["result"]
+    res = _seed_unified_via_adapter(
+        bridge_dir, "cron-46", ["invite", "imsg~alice@example.com"])
+    assert "Invited imsg~alice@example.com" in res
 
     state = json.loads(
         (bridge_dir / "unified_threads.json").read_text("utf-8"))
@@ -162,9 +177,8 @@ def test_cron_create_without_invite_leaves_memberless_room(tmp_path):
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     _write_registry(bridge_dir, "imsg", "email")
-    res = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create cron-46"))
-    assert res.get("success") is True
+    res = _seed_unified_via_adapter(bridge_dir, "cron-46")
+    assert "Created unified thread 'cron-46'." in res
     state = json.loads(
         (bridge_dir / "unified_threads.json").read_text("utf-8"))
     assert state["cron-46"]["members"] == {}
@@ -187,9 +201,9 @@ def test_cron_invite_then_join_enables_delivery(tmp_path):
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     _write_registry(bridge_dir, "imsg", "email")
-    res = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create cron-46 invite imsg~alice@example.com"))
-    assert res.get("success") is True
+    res = _seed_unified_via_adapter(
+        bridge_dir, "cron-46", ["invite", "imsg~alice@example.com"])
+    assert "Invited imsg~alice@example.com" in res
 
     a = BridgeAdapter(PlatformConfig(
         enabled=True,
@@ -223,8 +237,7 @@ def test_standalone_idempotent_fanout_with_key(tmp_path):
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     _write_registry(bridge_dir, "imsg", "email")
-    asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create team imsg~alice@example.com"))
+    _seed_unified_via_adapter(bridge_dir, "team", ["imsg~alice@example.com"])
 
     first = asyncio.run(Standalone(bridge_dir).deliver(
         "unified~team", "run text", idempotency_key="run-1"))

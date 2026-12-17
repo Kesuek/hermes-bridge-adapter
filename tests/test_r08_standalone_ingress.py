@@ -40,8 +40,7 @@ def test_r08_standalone_deliver_refuses_corrupt_unified_state(tmp_path):
     state.write_bytes(b"{broken")
 
     res = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron",
-        "/unified create team12 invite imsg~bob@example.com",
+        "unified~team12", "hello",
     ))
 
     assert res.get("error")
@@ -61,7 +60,7 @@ def test_r08_standalone_deliver_refuses_schema_violation(tmp_path):
     state.write_bytes(original)
 
     res = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create team12 invite imsg~bob@example.com"))
+        "unified~team12", "hello"))
 
     assert "error" in res and "success" not in res
     assert "unified state unreadable" in res["error"]
@@ -69,20 +68,17 @@ def test_r08_standalone_deliver_refuses_schema_violation(tmp_path):
     assert _outbox(bridge_dir) == []
 
 
-def test_r08_standalone_deliver_still_creates_with_valid_state(tmp_path):
+def test_r08_standalone_deliver_still_sends_with_valid_state(tmp_path):
     from adapter.standalone import Standalone
 
     bridge_dir = _bridge_dir(tmp_path)
     res = asyncio.run(Standalone(bridge_dir).deliver(
-        "cron", "/unified create team12 invite imsg~bob@example.com"))
+        "imsg~bob@example.com", "plain hello"))
 
     assert res.get("success") is True
-    state = json.loads((bridge_dir / "unified_threads.json").read_text("utf-8"))
-    assert "team12" in state and state["team12"]["members"] == {}
     outbox = _outbox(bridge_dir)
     assert len(outbox) == 1
-    assert "/unified join team12" in json.loads(
-        outbox[0].read_text("utf-8"))["text"]
+    assert json.loads(outbox[0].read_text("utf-8"))["text"] == "plain hello"
 
 
 def test_standalone_module_does_not_build_state_context():
@@ -113,8 +109,8 @@ def test_r08_plugin_standalone_send_reports_error_and_keeps_bytes(tmp_path):
     state.write_bytes(b"{broken")
     res = asyncio.run(_standalone_send(
         PlatformConfig(extra={"bridge_dir": str(bridge_dir)}),
-        "cron",
-        "/unified create team12 invite imsg~bob@example.com",
+        "imsg~bob@example.com",
+        "plain hello",
     ))
     assert "error" in res and "success" not in res
     assert "unified state unreadable" in res["error"]
