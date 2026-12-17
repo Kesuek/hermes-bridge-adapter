@@ -286,3 +286,59 @@ def test_host_lifecycle_hooks_are_optional(tmp_path):
     a._mark_connected = lambda: called.append("connected")
     a._invoke_host_hook("_mark_connected")
     assert called == ["connected"]
+
+
+def _unified_store(threads, resolve=None):
+    from adapter.unified import UnifiedStore
+
+    class _Host:
+        def __init__(self):
+            self._unified_threads = threads
+            self._bridges = ["imsg", "talk"]
+
+    host = _Host()
+    if resolve is not None:
+        host._resolve_identity = resolve
+    return UnifiedStore(host)
+
+
+def test_unified_fanout_same_local_name_other_bridge_gets_copy():
+    """Two different people sharing a local handle on different bridges:
+    the non-sending member must still receive the mirror copy."""
+    threads = {}
+    store = _unified_store(threads)
+    thread = {"name": "team", "members": {
+        "imsg:alice@example.com": {
+            "bridge": "imsg", "chat_id": "alice@example.com",
+            "user_id": "alice"},
+        "talk:room-42": {
+            "bridge": "talk", "chat_id": "room-42", "user_id": "alice"},
+    }}
+    threads["team"] = thread
+
+    copies = store.expand(thread, "imsg~alice", text="hi")
+    targets = {(c.target.bridge, c.target.recipient) for c in copies}
+    assert ("talk", "room-42") in targets
+    assert ("imsg", "alice@example.com") not in targets
+
+
+def test_unified_fanout_merged_identity_skips_all_own_addresses():
+    """A mapped person is still skipped on every own address (identity
+    comparison preserved for merged identities)."""
+    threads = {}
+    store = _unified_store(
+        threads,
+        resolve=lambda bridge, user: "alice-canon" if user == "alice" else user)
+    thread = {"name": "team", "members": {
+        "imsg:alice@example.com": {
+            "bridge": "imsg", "chat_id": "alice@example.com",
+            "user_id": "alice", "person": "alice-canon"},
+        "talk:room-42": {
+            "bridge": "talk", "chat_id": "room-42",
+            "user_id": "alice", "person": "alice-canon"},
+    }}
+    threads["team"] = thread
+
+    copies = store.expand(thread, "imsg~alice", text="hi")
+    targets = {(c.target.bridge, c.target.recipient) for c in copies}
+    assert ("talk", "room-42") not in targets

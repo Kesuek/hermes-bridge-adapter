@@ -104,6 +104,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fan-out sender comparison uses qualified addresses only.** Sender and
+  member tokens are built from qualified forms (`<bridge>~<user>`,
+  `<bridge>:<user>`, `<bridge>~<chat>`, `<bridge>:<chat>`) plus the mapped
+  canonical person label and `llm`; bare user/chat/bridge names no longer
+  take part. Two different people sharing a local handle on different bridges
+  no longer suppress each other's mirror copy.
 - Command reply targets (`commands._send_reply`) and identity-claim targets
   are validated through `router.resolve` (grammar + manifest `target_format`)
   before any outbox write; a malformed target returns an error reply and

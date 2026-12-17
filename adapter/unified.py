@@ -348,32 +348,104 @@ class UnifiedStore:
         return "copy-" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:24]
 
     @staticmethod
-    def _sender_tokens(sender):
+    def _addr_tokens(bridge: str, value: str) -> set[str]:
+        """Qualified address forms for one (bridge, value) pair.
+
+        Only qualified forms enter the sender comparison — bare user names,
+        chat ids or bridge names never do (two people on different bridges
+        can share a local handle and must not be treated as one sender).
+        """
+        b = str(bridge or "")
+        v = str(value or "")
+        if not b or not v:
+            return set()
+        return {f"{b}~{v}", f"{b}:{v}"}
+
+    @staticmethod
+    def _split_sender(value: str) -> tuple[str, str]:
+        """Split a possibly qualified identity string into (bridge, user)."""
+        text = str(value or "").strip()
+        if "~" in text:
+            bridge, _, user = text.partition("~")
+            return bridge, user
+        if ":" in text:
+            bridge, _, user = text.partition(":")
+            return bridge, user
+        return "", text
+
+    def _sender_tokens(self, sender) -> set[str]:
         if sender is None:
             return set()
+        tokens: set[str] = set()
         if isinstance(sender, Envelope):
-            tokens = {sender.sender, f"{sender.bridge}~{sender.sender}",
-                      f"{sender.bridge}:{sender.chat_id}"}
-            if sender.origin == "llm":
+            origin = getattr(sender, "origin", "bridge")
+            bridge = str(getattr(sender, "bridge", "") or "")
+            raw_sender = str(getattr(sender, "sender", "") or "")
+            sb, su = self._split_sender(raw_sender)
+            if sb:
+                tokens |= self._addr_tokens(sb, su)
+            else:
+                tokens |= self._addr_tokens(bridge, su)
+            tokens |= self._addr_tokens(
+                bridge, str(getattr(sender, "chat_id", "") or ""))
+            if origin == "llm":
                 tokens.add("llm")
-            return {t for t in tokens if t}
+            return tokens
         if isinstance(sender, dict):
             bridge = str(sender.get("bridge") or "")
             user = str(sender.get("sender") or sender.get("user_id") or "")
             chat = str(sender.get("chat_id") or "")
-            return {t for t in (user, f"{bridge}~{user}", f"{bridge}:{chat}") if t}
+            tokens |= self._addr_tokens(bridge, user)
+            tokens |= self._addr_tokens(bridge, chat)
+            return tokens
         text = str(sender).strip()
-        tokens = {text} if text else set()
-        if "~" in text:
-            bridge, _, user = text.partition("~")
-            tokens.update({user, f"{bridge}:{user}"})
-        elif ":" in text:
-            bridge, _, user = text.partition(":")
-            tokens.update({user, f"{bridge}~{user}"})
-        return {t for t in tokens if t}
+        if not text:
+            return set()
+        bridge, user = self._split_sender(text)
+        if bridge:
+            tokens |= self._addr_tokens(bridge, user)
+        else:
+            tokens.add(text)  # system keyword such as llm / cron
+        return tokens
 
-    def _member_tokens(self, member):
-        tokens = set()
+    def _sender_person(self, sender) -> str:
+        """Canonical person label for a mapped identity (empty when unmapped).
+
+        An unknown identity resolves to its raw user id; that bare value is
+        never a comparison token (it would collide with same-named users on
+        other bridges). Only a real identity-map label qualifies.
+        """
+        resolve = getattr(self._host, "_resolve_identity", None)
+        if not callable(resolve):
+            return ""
+        bridge = user = ""
+        if isinstance(sender, Envelope):
+            if getattr(sender, "origin", "bridge") == "llm":
+                return ""
+            bridge = str(getattr(sender, "bridge", "") or "")
+            raw = str(getattr(sender, "sender", "") or "")
+            sb, su = self._split_sender(raw)
+            bridge, user = (sb or bridge), su
+        elif isinstance(sender, dict):
+            bridge = str(sender.get("bridge") or "")
+            raw = str(sender.get("sender") or sender.get("user_id") or "")
+            sb, su = self._split_sender(raw)
+            bridge, user = (sb or bridge), su
+        else:
+            text = str(sender).strip()
+            bridge, user = self._split_sender(text)
+        if not bridge or not user:
+            return ""
+        try:
+            person = str(resolve(bridge, user) or "")
+        except Exception:  # identity trouble never breaks fan-out
+            return ""
+        if not person or person == user:
+            return ""
+        return person
+
+    def _member_tokens(self, member) -> set[str]:
+        tokens: set[str] = set()
         pairs = [(member.get("bridge"), member.get("chat_id"),
                   member.get("user_id"))]
         for addr in member.get("addresses") or []:
@@ -381,17 +453,13 @@ class UnifiedStore:
                 pairs.append((addr.get("bridge"), addr.get("chat_id"),
                               addr.get("user_id")))
         for mb, mc, mu in pairs:
-            mb = str(mb or "")
-            mc = str(mc or "")
-            mu = str(mu or "")
-            tokens.update({v for v in (mb, mc, mu) if v})
-            if mb and mu:
-                tokens.update({f"{mb}~{mu}", f"{mb}:{mu}"})
-            if mb and mc:
-                tokens.update({f"{mb}~{mc}", f"{mb}:{mc}"})
-        person = member.get("person")
-        if person:
-            tokens.add(str(person))
+            tokens |= self._addr_tokens(mb, mu)
+            tokens |= self._addr_tokens(mb, mc)
+        person = str(member.get("person") or "")
+        raw_values = {str(member.get("user_id") or ""),
+                      str(member.get("chat_id") or "")}
+        if person and person not in raw_values:
+            tokens.add(person)
         if (str(member.get("bridge") or "") == "llm"
                 or str(member.get("chat_id") or "") == "llm"):
             tokens.add("llm")
@@ -430,11 +498,26 @@ class UnifiedStore:
         if not isinstance(thread_obj, dict):
             return []
         sender_tokens = self._sender_tokens(sender)
+        person = self._sender_person(sender)
+        if person:
+            sender_tokens.add(person)
         sender_key = "|".join(sorted(sender_tokens))
+        # Callers that only know the source bridge (no sender identity) pass
+        # the bare bridge name: skip all members on that bridge, matching the
+        # legacy source-bridge rule without comparing bare names.
+        bridge_only = ""
+        if isinstance(sender, str):
+            candidate = sender.strip()
+            if (candidate and "~" not in candidate and ":" not in candidate
+                    and candidate not in ("llm", "cron")):
+                bridge_only = candidate
         copies = []
         seen = set()
         for member in (thread_obj.get("members") or {}).values():
             if not isinstance(member, dict):
+                continue
+            if (bridge_only
+                    and str(member.get("bridge") or "") == bridge_only):
                 continue
             if sender_tokens & self._member_tokens(member):
                 continue
