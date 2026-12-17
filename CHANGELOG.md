@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adding it.
 ### Changed
 
+- **Standalone ingress is restricted and documented.** Out-of-process
+  (cron/system) delivery accepts only `/unified create` and plain sends; a
+  memberless thread rejects sends explicitly and no cross-process lock guards
+  out-of-process state writes (see `adapter/README.md` known limitations).
+  `Standalone.deliver(..., idempotency_key=...)` makes retries idempotent.
 - **Adapter package modularized (one module per concern, typed contracts).**
   The former mixin files are split into layered modules from kernel
   (`contracts`, `log`, `storage`, `config`) through domain modules (`ledger`,

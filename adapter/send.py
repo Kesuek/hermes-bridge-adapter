@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from gateway.platforms.base import SendResult
 from .config import CLEANUP_INTERVAL, STATUS_POLL_INTERVAL
-from .contracts import OutboundMessage, Target
+from .contracts import Target
 from .log import get_logger
 from .storage import mkdir_private as _mkdir_private
 

@@ -7,7 +7,6 @@ are the module API, private names stay for the compatibility facade.
 from __future__ import annotations
 
 import asyncio
-import re
 import shutil
 from pathlib import Path
 from .config import BridgeConfig, BridgeManifest, REGISTRY_POLL_INTERVAL, read_manifest

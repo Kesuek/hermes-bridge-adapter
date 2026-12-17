@@ -36,9 +36,7 @@ so a restart owns whatever it finds (J10). The transaction is one plain
 in-process object per call — the adapter keeps no per-call flags.
 """
 
-import asyncio
 import time
-from pathlib import Path
 
 from gateway.platforms.base import BasePlatformAdapter
 from .contracts import DEFAULT_WINDOW

@@ -410,7 +410,6 @@ class Standalone:
                 copy.target.detail or "bridge standalone send: copy dropped"
             )
 
-        dropped = 0
         results = await asyncio.gather(
             *(_one(c) for c in copies), return_exceptions=True)
         for result in results:

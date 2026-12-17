@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import re
 import time
 import uuid
 from pathlib import Path
@@ -624,7 +623,6 @@ class Pipeline:
         silent-flush bundle override.
         """
         thread = self._host._unified_threads[unified_name]
-        n_members = len(thread.get("members", {}))
         # The thread's mode dispatches every member message  — read
         # it once here; the deterministic branches below AND the
         # adaptive-digest participant branch depend on it.

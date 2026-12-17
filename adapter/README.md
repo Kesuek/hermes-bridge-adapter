@@ -143,3 +143,18 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 4. Wire it in `facade.py` (composition) and add a thin delegation if legacy
    callers/tests expect a private method name on `BridgeAdapter`.
 5. Add focused tests; run the full suite and the boundary test.
+
+## Known limitations
+
+- **Standalone (cron) command scope.** Out-of-process ingress accepts only
+  `/unified create <name> [invite <addr> ...]` and plain sends; every other
+  `/unified` command returns an error dict. A thread created without members
+  (or whose invitees have not joined yet) rejects sends with `has no members`
+  — cron messages go nowhere until someone runs `/unified join <name>`.
+- **No cross-process lock for out-of-process state writes.** `Standalone`
+  loads and writes `unified_threads.json` itself; do not run a cron
+  `/unified create` concurrently with adapter-side unified edits. Atomic
+  writes prevent torn files, not lost updates.
+- **Idempotency is opt-in for standalone.** Pass
+  `Standalone.deliver(..., idempotency_key="...")` so a retry maps to the same
+  outbox files and fan-out copy keys.

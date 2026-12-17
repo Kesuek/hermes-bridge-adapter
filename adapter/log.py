@@ -11,6 +11,11 @@ calling the stdlib logger directly. The hub stamps the canonical target
 * ``StdlibSink`` — bridge into the stdlib ``adapter`` logger so the gateway's
   own log handling and existing tests keep receiving the records
 
+Formatting constraint: ``ModuleLogger`` formats messages with strict
+``%``-formatting (a malformed format string with args raises, unlike the
+stdlib logger which swallows formatting errors internally). Call sites must
+pass matching arguments.
+
 Docking points
 --------------
 * ``LogSink`` protocol: any object with ``emit(record: LogRecord) -> None``

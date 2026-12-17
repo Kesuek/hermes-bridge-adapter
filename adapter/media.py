@@ -7,8 +7,6 @@ are the module API, private names stay for the compatibility facade.
 from __future__ import annotations
 
 import asyncio
-import json
-import re
 import shutil
 import time
 from pathlib import Path

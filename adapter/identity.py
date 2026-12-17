@@ -50,10 +50,10 @@ class Identity:
     def _save_identity_map(self) -> None:
         """Persist the identity map to ``identity_map.json`` (atomic write).
 
-        The identity map was historically hand-edited; the programmatic write path now also
-        it programmatically (identity-claim confirm merges a new alias into
-        a person's entry). The atomic write guards against torn writes from
-        concurrent bridges.
+        The identity map was historically hand-edited; the identity-claim
+        confirm path now also updates it programmatically (merging a new
+        alias into a person's entry). The atomic write guards against torn
+        writes from concurrent bridges.
         """
         p = self._host._identity_map_path()
         if not p:

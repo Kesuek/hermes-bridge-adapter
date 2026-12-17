@@ -488,7 +488,6 @@ class BridgeAdapter(BasePlatformAdapter):
         """Route one outbound message through the universal target check."""
         from gateway.platforms.base import SendResult
         from .commands import parse
-        from .contracts import Envelope
 
         if isinstance(content, list):
             text = " ".join(str(c) for c in content if c)

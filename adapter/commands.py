@@ -6,14 +6,13 @@ are the module API, private names stay for the compatibility facade.
 
 from __future__ import annotations
 
-import json
 import re
 import secrets
 import time
 import uuid
 from pathlib import Path
 from .config import _now_iso
-from .contracts import Command, Target
+from .contracts import Command
 from .log import get_logger
 
 _log = get_logger("commands")
@@ -479,8 +478,8 @@ class Commands:
     def _cmd_unified_join(self, bridge: str, data: dict, name: str) -> str:
         """Add the sender as a member of a unified thread.
 
-    # if the sender's canonical identity (per the identity map)
-        is already a member, merge the new ``{bridge}:{chat_id}`` address
+        If the sender's canonical identity (per the identity map) is
+        already a member, merge the new ``{bridge}:{chat_id}`` address
         into the existing member's ``addresses`` array instead of creating
         a duplicate entry. The primary member key stays the first address
         the person joined from; ``_find_unified_for_member`` also scans
