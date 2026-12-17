@@ -52,6 +52,7 @@ LAYERS = {
     "router": 1,
     "operator": 1,
     "quarantine": 1,
+    "infobox": 1,
     "registry": 1,
     "poll": 1,
     "send": 1,

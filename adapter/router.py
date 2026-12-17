@@ -21,7 +21,7 @@ from .log import get_logger
 _log = get_logger("router")
 
 # System-scope modules (v1: read-only quarantine queries).
-SYSTEM_MODULES = frozenset({"quarantine"})
+SYSTEM_MODULES = frozenset({"quarantine", "infobox"})
 
 
 class Router:

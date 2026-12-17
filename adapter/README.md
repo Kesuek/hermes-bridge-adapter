@@ -5,7 +5,7 @@ module owns one concern, keeps its state private and exposes named docking
 points. `facade.py` is the single composition root (`BridgeAdapter`); the
 domain modules never import the facade or each other across layers.
 
-## Modules (26)
+## Modules (27)
 
 | Module | Layer | Responsibility | Main docking points | Owns state |
 |---|---|---|---|---|
@@ -23,6 +23,7 @@ domain modules never import the facade or each other across layers.
 | `router.py` | 1 | Destination address grammar and per-copy decision (scope `system` included) | `Router.resolve(target) -> Target`, `Router.decide(copy) -> RouteDecision` | – |
 | `operator.py` | 1 | Operator gate (env allowlist `BRIDGE_OPERATORS`, exact-qualified, fail-closed) | `Operator.is_operator(qualified_id) -> bool`, `Operator.require(requester, on_behalf_of=None) -> GateDecision` | – |
 | `quarantine.py` | 1 | Drop disposition (archive instead of drop) and operator-gated read-only query | `Quarantine.store(...) -> qid`, `Quarantine.query(text, requester, on_behalf_of=None) -> str`, `Quarantine.qid_for(bridge, data)` | quarantine entries directory |
+| `infobox.py` | 1 | Command-result store for commands without a bridge reply path (LLM origin) and operator-gated read query | `Infobox.record(requester, target, command, ok, result, text="") -> dict`, `Infobox.entries(since_seq=0, limit=50)`, `Infobox.query(text, requester, on_behalf_of=None) -> str` | `infobox.json` (bounded ring) |
 | `delivery.py` | 1 | Delivery evidence (receipts) and reply correlation | `Receipts`, `ReplyMap` | `_reply_map` |
 | `send.py` | 1 | USER delivery only: outbox staging/idempotency/promote and platform send API | `Outbox` (`send`, `_write_outbox`, `_promote_staged_outbox`), `SendService` | outbox files, reaction handler |
 | `media.py` | 1 | Media tree directories, path resolution/copy, cleanup | `Media` | `media/` tree |
@@ -51,7 +52,7 @@ INTERN (llm):     facade.send / standalone (origin=cron) -> commands.parse -> ro
 router (user)     -> send/outbox (USER delivery)
 router (llm)      -> buffer -> journal -> flush -> SessionSource + handle_message
 router (unified)  -> unified.expand -> parallel Copies -> router.decide -> send | buffer
-router (system)   -> operator gate -> quarantine.query (read-only) -> reply via USER path
+router (system)   -> operator gate -> quarantine.query | infobox.query (read-only) -> reply via USER path
 router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row settles F1
 ```
 
@@ -76,13 +77,13 @@ router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row set
   lines) and the drop receipt carries `quarantine_id`. The row still settles
   F1 (unlink, no retry). The row trace id is `<bridge>~<local mid or row
   hash>` (bound for the row's duration, cleared in its `finally`).
-- **Router scope `system` (grammar `system~<module>`).** v1 module is
-  `system~quarantine`; unknown/empty modules drop as `invalid_target` (and
-  are quarantined). A bridge message starting with `system~quarantine` is
-  answered only for an allowlisted sender: `quarantine.query(text,
-  requester=<bridge>~<sender>, on_behalf_of=sender)` and the answer goes
-  back as a normal USER message over the router/outbox path. An
-  unauthorized sender falls through to the gateway like any other
+- **Router scope `system` (grammar `system~<module>`).** v1 modules are
+  `system~quarantine` and `system~infobox`; unknown/empty modules drop as
+  `invalid_target` (and are quarantined). A bridge message starting with
+  `system~<module>` is answered only for an allowlisted sender: the module's
+  `query(text, requester=<bridge>~<sender>, on_behalf_of=sender)` runs and
+  the answer goes back as a normal USER message over the router/outbox path.
+  An unauthorized sender falls through to the gateway like any other
   unauthorized message (no query, no leak).
 - **Operator gate.** `operator` reads `BRIDGE_OPERATORS` (comma-separated
   qualified ids `<bridge>~<id>`) at call time; fail-closed (unset/empty
@@ -90,12 +91,21 @@ router (drop)     -> quarantine.store -> drop receipt (quarantine_id) -> row set
   sender; LLM origin = its `on_behalf_of` (denied when absent); cron/system
   = internal, allowed. Every decision logs `bridgeadapter://operator:
   allowed|denied requester=<r> on_behalf_of=<o>`.
-- **LLM query hook (in-context, no outbox write):**
-  `BridgeAdapter.system_query(text, on_behalf_of=None, requester="llm") -> str`
-  forwards to `quarantine.query(text, requester="llm",
-  on_behalf_of=<qualified user id or None>)` and returns the answer text to
+- **LLM query hooks (in-context, no outbox write):**
+  `BridgeAdapter.system_query(text, on_behalf_of=None, requester="llm")`
+  forwards to `quarantine.query(...)` and `BridgeAdapter.infobox_query(...)`
+  forwards to `infobox.query(...)` (both with `requester="llm"`,
+  `on_behalf_of=<qualified user id or None>`) and return the answer text to
   the agent session. A non-operator gets exactly
   `You are not authorized to use this module.` and nothing else.
+- **Infobox (`infobox`).** `/unified` commands executed from an LLM session
+  have no bridge reply path: their result (seq, ts, requester, target,
+  command, ok, result, text) is appended to the bounded ring
+  `<bridge_dir>/infobox.json` instead of being sent as a bridge reply, and the
+  agent pulls results via `infobox_query` / `system~infobox`
+  (`list [since <seq>] [limit <n>]`, `show <seq>`), operator-gated like
+  quarantine. Bridge-origin commands still reply over the outbox; their reply
+  target is validated before the handler runs.
 
 ## Import rule
 
@@ -128,7 +138,7 @@ rules are enforced mechanically by `tests/test_module_boundaries.py`:
 - Each module logs through `log.get_logger("<module-id>")` with its canonical
   module id (`unified`, `send`, `journal`, `poll`, `buffer`, `funnel`,
   `config`, `registry`, `ledger`, `rules`, `auth`, `router`, `operator`,
-  `quarantine`, `media`, `delivery`, `identity`, `commands`, `protokoll`,
+  `quarantine`, `infobox`, `media`, `delivery`, `identity`, `commands`, `protokoll`,
   `standalone`, `plugin`, `pipeline`, `facade`).
 - Durable ordering of inbox rows stays exclusively in `funnel.py`
   (`InboxTransaction`); no other module promotes, unlinks or pops a row.

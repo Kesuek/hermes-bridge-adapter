@@ -26,6 +26,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Infobox module (`infobox`, router scope `system~infobox`).** `/unified`
+  commands executed from an LLM session have no bridge reply path; their
+  result is recorded in the bounded ring `<bridge_dir>/infobox.json`
+  (`seq`, `ts`, `requester`, `target`, `command`, `ok`, `result`, `text`)
+  and pulled by the agent through `BridgeAdapter.infobox_query(...)` or an
+  operator-gated bridge query `system~infobox` (`list [since <seq>]
+  [limit <n>]`, `show <seq>`). Non-operators get exactly
+  `You are not authorized to use this module.`; unauthorized bridge senders
+  fall through to the gateway. The router's system modules are now
+  `quarantine` and `infobox`.
+- **Command reply safety (`commands`, `facade`).** An LLM-origin `/unified`
+  command returns its reply text locally (no `_send_reply`, no `RuntimeError`
+  after a side effect) and records the result in the infobox; a bridge-origin
+  command validates its reply target through the router before the handler
+  runs.
 - **Invite flow for `/unified create` (`commands`).** `/unified create <name>
   invite <addr> [...]` creates the thread and sends each invitee a message
   asking them to join (`Reply with /unified join <name>`); invitees are not

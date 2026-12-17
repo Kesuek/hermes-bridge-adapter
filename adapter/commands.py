@@ -78,13 +78,44 @@ class Commands:
                 f"/unified command reply to {raw_target} not accepted — the "
                 "command is not confirmed, row stays for the retry")
 
+    def _reply_target(self, bridge: str, data: dict) -> tuple[str, str]:
+        """Return ``(raw_target, error)`` for a command reply.
+
+        ``error`` is empty iff the reply target resolves to a USER delivery
+        (``router.decide(...).kind == "user"``). Validating before the handler
+        runs keeps an unroutable reply from raising after a side effect.
+        """
+        chat_id = (
+            (data.get("chat", {}) or {}).get("id", "")
+            or data.get("sender", "")
+        )
+        raw_target = f"{bridge}~{chat_id}"
+        router = getattr(self._host, "router", None)
+        # Offline/unit harnesses often run without any registered bridge
+        # (and stub ``_send_reply``); without a registry there is nothing to
+        # validate against, so the pre-check stays inert until bridges exist.
+        if router is None or not getattr(self._host, "_bridges", None):
+            return raw_target, ""
+        decision = router.decide(router.resolve(raw_target))
+        if decision.kind != "user":
+            return raw_target, (
+                f"/unified command reply to {raw_target} not routable: "
+                f"{decision.drop_reason} ({decision.detail})"
+            )
+        return raw_target, ""
+
     async def _handle_unified_command(
         self, bridge: str, data: dict, filepath: Path
-    ) -> None:
-        """Parse and dispatch a ``/unified`` command from an inbox message."""
+    ) -> str | None:
+        """Parse and dispatch a ``/unified`` command from an inbox message.
+
+        Bridge-origin commands reply through the outbox; ``bridge == "llm"``
+        has no bridge reply path and returns the reply text to the caller
+        (which records it in the infobox) instead.
+        """
         cmd = parse(data.get("text", "") or "")
         if cmd is None:
-            return
+            return None
         sub = cmd.name
         args = list(cmd.args)
 
@@ -110,13 +141,19 @@ class Commands:
             "protokoll": self._host._run_protokoll,
         }
         handler = dispatch.get(sub)
+        if bridge == "llm":
+            if handler is None:
+                return f"Unknown /unified command '{sub}'. Try /unified help."
+            return await handler(bridge, data, args)
+        _raw_target, error = self._reply_target(bridge, data)
+        if error:
+            raise RuntimeError(error)
         if handler is None:
-            await self._host._send_reply(
-                bridge, data,
-                f"Unknown /unified command '{sub}'. Try /unified help.",
-            )
+            reply = f"Unknown /unified command '{sub}'. Try /unified help."
         else:
-            await self._host._send_reply(bridge, data, await handler(bridge, data, args))
+            reply = await handler(bridge, data, args)
+        await self._host._send_reply(bridge, data, reply)
+        return None
 
     async def _run_help(self, bridge: str, data: dict, args: list) -> str:
         return self._host._unified_help_text()
