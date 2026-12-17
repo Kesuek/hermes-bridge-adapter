@@ -673,6 +673,14 @@ class Pipeline:
         relay_name = self._host._resolve_unified_handle(bridge, sender)
         if relay_name.startswith("unified~"):
             relay_name = relay_name[len("unified~"):]
+        # Author label for the forwarded copy: the display name when a
+        # username is set, else the qualified origin address (resolved in
+        # the unified store from the origin chat/sender).
+        origin_chat_id = str((data.get("chat") or {}).get("id") or sender or "")
+        origin_person = self._host._resolve_identity(bridge, sender)
+        display_name = (getattr(self._host, "_usernames", None) or {}).get(
+            origin_person)
+        origin_label = str(display_name) if display_name else None
         # F10 fix 3: the relay occurrence identity is stable per inbox row
         # (the inbound dedupe_key when the row carries one, else a canonical
         # JSON-tuple hash of bridge + inbox filename). No mtime/content/sender
@@ -699,6 +707,7 @@ class Pipeline:
                 unified_name, bridge, relay_name, text, dedupe_key=mirror_key,
                 progress_key=relay_progress_key, row_path=str(filepath),
                 sender_identity=f"{bridge}~{sender}",
+                origin_chat_id=origin_chat_id, label=origin_label,
             )
             if relay_failed:
                 raise RuntimeError(

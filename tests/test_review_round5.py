@@ -129,7 +129,7 @@ def test_created_write_failure_drain_then_fresh_adapter_sends_once(tmp_path):
     assert receipt["delivered_to_agent"] is True and not row[1].exists()
     assert len(_outbox(b)) == 1
     sent = _sent(b)
-    assert sent == [("other", "[u1] hello")]
+    assert sent == [("other", "imsg~tc wrote: hello")]
     assert b._relay_progress_state("stable", "a2a~other") == "created"
     assert _staged(b) == []
 
@@ -145,7 +145,7 @@ def test_created_marker_but_crash_before_promote_recovers_once(a):
     b = _fresh(a)
     assert _relay(b) is False
     assert len(_outbox(b)) == 1 and _staged(b) == []
-    assert _sent(b) == [("other", "[U] hi")]
+    assert _sent(b) == [("other", "U wrote: hi")]
     # a repeated attempt after the drain never re-sends
     assert _relay(b) is False
     assert _sent(b) == []
@@ -158,7 +158,7 @@ def test_created_marker_but_crash_before_promote_recovers_once(a):
 def test_active_row_evidence_survives_500_later_records(a):
     _member(a)
     assert _relay(a) is False
-    assert _sent(a) == [("other", "[U] hi")]
+    assert _sent(a) == [("other", "U wrote: hi")]
     row = f._row(a, "m1", "hello")[1]
     row.write_text("{}", encoding="utf-8")
     for i in range(500):
@@ -173,7 +173,7 @@ def test_active_row_evidence_survives_500_later_records(a):
 def test_rowless_active_evidence_survives_500_later_records(a):
     _member(a)
     assert _relay(a) is False
-    assert _sent(a) == [("other", "[U] hi")]
+    assert _sent(a) == [("other", "U wrote: hi")]
     for i in range(500):
         assert a._relay_progress_set(f"new-{i}", "a2a~other", "created")
     assert a._relay_progress_state("p", "a2a~other") == "created"
@@ -211,7 +211,7 @@ def test_same_row_rewritten_with_new_mtime_keeps_one_entry(a):
     with pytest.raises(RuntimeError):
         asyncio.run(a._process_incoming("imsg", *row))
     assert len(_outbox(a)) == 1
-    assert _sent(a) == [("other", "[u1] hello")]
+    assert _sent(a) == [("other", "imsg~tc wrote: hello")]
 
 
 def test_distinct_rows_with_pipe_names_get_distinct_identities(a):
@@ -244,13 +244,13 @@ def test_distinct_rows_with_pipe_names_get_distinct_identities(a):
 def test_legacy_outbox_key_is_adopted_without_duplicate(a):
     _member(a)
     old = asyncio.run(a._write_outbox(
-        "a2a", "a2a~other", text="[U] hi",
+        "a2a", "a2a~other", text="U wrote: hi",
         metadata={"dedupe_key": "stable"},
         idempotency_key="relay|a2a~other|stable"))
     assert old.success and len(_outbox(a)) == 1
     assert _relay(a) is False
     assert len(_outbox(a)) == 1
-    assert _sent(a) == [("other", "[U] hi")]
+    assert _sent(a) == [("other", "U wrote: hi")]
     assert a._relay_progress_state("p", "a2a~other") == "created"
 
 
@@ -266,18 +266,18 @@ def test_legacy_progress_list_reads_as_created(a):
 def test_both_new_and_legacy_entries_reconcile_to_one_send(a):
     _member(a)
     legacy = asyncio.run(a._write_outbox(
-        "a2a", "a2a~other", text="[U] hi",
+        "a2a", "a2a~other", text="U wrote: hi",
         metadata={"dedupe_key": "stable"},
         idempotency_key="relay|a2a~other|stable"))
     new_key = json.dumps(["relay", "a2a", "other", "p"],
                          ensure_ascii=False, separators=(",", ":"))
     new = asyncio.run(a._write_outbox(
-        "a2a", "a2a~other", text="[U] hi",
+        "a2a", "a2a~other", text="U wrote: hi",
         metadata={"dedupe_key": "stable"}, idempotency_key=new_key))
     assert legacy.success and new.success and len(_outbox(a)) == 2
     assert _relay(a) is False
     assert len(_outbox(a)) == 1
-    assert _sent(a) == [("other", "[U] hi")]
+    assert _sent(a) == [("other", "U wrote: hi")]
     assert a._relay_progress_state("p", "a2a~other") == "created"
 
 
@@ -342,5 +342,5 @@ def test_overlapping_coroutines_with_drain_between_send_once(a):
 
     result1, result2, sent1, sent2 = asyncio.run(scenario())
     assert result1 is False and result2 is False
-    assert sent1 == [("other", "[U] hi")] and sent2 == []
+    assert sent1 == [("other", "U wrote: hi")] and sent2 == []
     assert calls == 1

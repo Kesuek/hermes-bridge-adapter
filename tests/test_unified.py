@@ -303,10 +303,10 @@ def test_send_unified_multicast_content(tmp_path):
     # Each outbox target is the member's own routable address.
     assert imsg_data["target"] == "imsg~u1"
     assert talk_data["target"] == "talk~t1"
-    # Agent replies into a unified thread are prefixed with the agent's
-    # handle  so recipients see "[hermes] ...".
-    assert imsg_data["text"] == "[hermes] Hallo alle"
-    assert talk_data["text"] == "[hermes] Hallo alle"
+    # Agent replies into a unified thread carry the agent handle as the
+    # author label: "hermes wrote: ...".
+    assert imsg_data["text"] == "hermes wrote: Hallo alle"
+    assert talk_data["text"] == "hermes wrote: Hallo alle"
 
 
 # ── /unified command parser ──────────────────────────────────────────
@@ -1110,8 +1110,7 @@ def test_relay_to_other_members(tmp_path):
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert talk_files, "relay should write to talk outbox"
     data = json.loads(talk_files[0].read_text("utf-8"))
-    assert "[Alex]" in data["text"]
-    assert "Hallo alle" in data["text"]
+    assert data["text"] == "Alex wrote: Hallo alle"
     # imsg-Outbox ist leer (nicht an Ursprungs-Bridge)
     imsg_files = list((a._bridge_dir / "outbox" / "imsg").glob("*.json"))
     assert not imsg_files, "relay must not write back to source bridge"
@@ -1140,19 +1139,14 @@ def test_inbound_relays_to_other_members(tmp_path):
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert talk_files, "relay should write to talk outbox"
     data = json.loads(talk_files[0].read_text("utf-8"))
-    # the relay uses the unified handle, not the wrapper-supplied
-    # sender_name. With no username set the fallback is the raw user_id,
-    # so the relay renders the unified identity lowercase, not the raw
-    # bridge identity the wrapper happened to supply.
-    assert "[alex]" in data["text"]
+    # the forward carries the qualified origin address as the author label
+    # when no username is set (the wrapper-supplied sender_name is not used).
+    assert data["text"] == "imsg~u1 wrote: Hallo"
 
 
-def test_relay_dedup_same_person_two_bridges(tmp_path):
-    """Fan-out excludes the sender by identity, including merged addresses.
-
-    A person who joined from two bridges is one identity; their merged
-    addresses all match the sender, so no copy is written back to them.
-    """
+def test_relay_same_person_second_address_receives_copy(tmp_path):
+    """A merged member with two addresses: only the exact originating
+    address is skipped; the second address (same person) gets the forward."""
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
     a._identity_map = {"alex": ["user@example.com", "alex"]}
@@ -1165,9 +1159,13 @@ def test_relay_dedup_same_person_two_bridges(tmp_path):
     a._cmd_unified_join("talk", {"sender": "alex", "chat": {"id": "t1"}}, "projekt")
     asyncio.run(a._relay_to_other_members(
         "projekt", "imsg", "Alex", "Hallo",
-        sender_identity="imsg~user@example.com"))
+        sender_identity="imsg~user@example.com", origin_chat_id="u1"))
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
-    assert talk_files == [], "sender identity must exclude all merged addresses"
+    assert len(talk_files) == 1, "second address of the same person gets the copy"
+    data = json.loads(talk_files[0].read_text("utf-8"))
+    assert data["text"] == "imsg~u1 wrote: Hallo"
+    imsg_files = list((a._bridge_dir / "outbox" / "imsg").glob("*.json"))
+    assert imsg_files == [], "originating address must not get a copy"
 
 
 def test_unified_exit_pauses_thread_routing(tmp_path):
@@ -1654,9 +1652,8 @@ def test_agent_handle_from_config(tmp_path):
 
 
 def test_relay_uses_unified_handle(tmp_path):
-    """Phase 3: relay messages show the unified handle, not the raw
-    bridge identity. The ``unified~`` prefix is stripped for display so the
-    relay reads ``[DisplayName] text`` rather than ``[unified~DisplayName] text``."""
+    """Phase 3: relay messages carry the display name as the author label
+    (``DisplayName wrote: ...``), not the raw bridge identity."""
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
@@ -1676,7 +1673,7 @@ def test_relay_uses_unified_handle(tmp_path):
     talk_files = list((a._bridge_dir / "outbox" / "talk").glob("*.json"))
     assert talk_files
     data = json.loads(talk_files[0].read_text("utf-8"))
-    assert "[DisplayName]" in data["text"]
+    assert data["text"] == "DisplayName wrote: Hallo"
 
 
 # ── /unified commands require an authorized sender ───────────────

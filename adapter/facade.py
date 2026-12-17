@@ -563,11 +563,13 @@ class BridgeAdapter(BasePlatformAdapter):
                 error=f"Unified thread '{name}' has no members",
                 error_kind="routing",
             )
-        agent_text = f"[{self._agent_handle}] {text}" if text else text
+        agent_text = text
         copies = self.unified_store.expand(
             thread, "llm",
             envelope=Envelope(origin="llm", bridge="llm",
-                              sender="llm", text=agent_text),
+                              sender="llm", sender_name=self._agent_handle,
+                              text=agent_text),
+            text=agent_text,
         )
         async def _send_one(copy):
             decision = self.router.decide(copy)
@@ -721,6 +723,9 @@ class BridgeAdapter(BasePlatformAdapter):
 
     def _resolve_identity(self, *args, **kwargs):
         return self._service("identity", Identity)._resolve_identity(*args, **kwargs)
+
+    def _lookup_identity(self, *args, **kwargs):
+        return self._service("identity", Identity)._lookup_identity(*args, **kwargs)
 
     def _resolve_unified_handle(self, *args, **kwargs):
         return self._service("identity", Identity)._resolve_unified_handle(*args, **kwargs)

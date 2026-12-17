@@ -111,4 +111,4 @@ def test_standalone_plain_send_to_unified_fans_out(tmp_path):
     assert res.get("success") is True and res.get("delivered") == 1
     outbox = _outbox(bridge_dir)
     assert len(outbox) == 1
-    assert json.loads(outbox[0].read_text("utf-8"))["text"] == "hello room"
+    assert json.loads(outbox[0].read_text("utf-8"))["text"] == "cron wrote: hello room"
