@@ -818,7 +818,11 @@ class BufferService:
             source=source,
             raw_message={},
         )
-        await self._host.handle_message(event)
+        self._host._begin_gateway_handoff()
+        try:
+            await self._host.handle_message(event)
+        finally:
+            self._host._end_gateway_handoff()
         if getattr(event, "gateway_status", None) == "DROP":
             _log.info("Gateway dropped silent digest (%s)", event.gateway_drop_reason)
             return True  # terminal: do not replay muted content after unmute

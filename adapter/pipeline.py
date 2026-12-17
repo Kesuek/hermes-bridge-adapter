@@ -292,7 +292,11 @@ class Pipeline:
         if local_mid:
             self._host._txn().stamp_id(f"{bridge}~{local_mid}")
 
-        await self._host.handle_message(event)
+        self._host._begin_gateway_handoff()
+        try:
+            await self._host.handle_message(event)
+        finally:
+            self._host._end_gateway_handoff()
 
         if getattr(event, "gateway_status", None) == "DROP":
             self._host._txn().gateway_dropped = True

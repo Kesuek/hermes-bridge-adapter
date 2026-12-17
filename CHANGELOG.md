@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`holds_unadmitted_input()` for the in-flight gateway handoff.** A
+  bounded counter (30 s max) is active only while `await handle_message(event)`
+  runs for direct messages or silent-digest dispatch; persisted buffer,
+  journal and undo state do not block a planned idle restart.
 - **Log privacy by level.** Invalid-target, unauthorized-sender and
   operator-decision logs now emit only the reason, bridge/origin and outcome
   at WARN/INFO; raw target/sender identifiers are DEBUG-only. The quarantine
