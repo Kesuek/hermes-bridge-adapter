@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Offline idempotency keys use typed namespaces and fail closed on conflicts (R05).**
+  Direct sends (`namespace="direct"`) and unified copies
+  (`namespace="fanout"`, `subkey=copy_key`) hash a canonical
+  `["idem1", namespace, key, subkey]` tuple, so a user-chosen key such as
+  `K:<copy_key>` can no longer collide with a fan-out copy. An existing
+  record is only treated as a retry when bridge, target, text, attachments,
+  typing, reply_to and thread_id match; a mismatch or corrupt record returns
+  `error_kind="idempotency"` (`idempotency key conflict`) with no write.
+  New entries are created atomically; legacy direct records
+  (`relay-<sha256(key)>.json`) are still read (never rewritten).
 - **Quarantine QIDs are collision-resistant; log traces are per-ingress (R12).**
   `Quarantine.qid_for()` now emits `<bridge>~<clean-stem>-<sha256[:24]>`
   (digest over bridge + message id or the canonical row), so ids that differ

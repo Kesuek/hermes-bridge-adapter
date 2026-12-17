@@ -57,6 +57,40 @@ def parse(text: str) -> Command | None:
     return Command(name=sub, args=tuple(parts[1:]))
 
 
+IDEMPOTENCY_SCHEMA = "idem1"
+
+
+def idempotency_digest(namespace: str, key: str, subkey: str = "") -> str:
+    """Canonical digest for one typed idempotency slot."""
+    canon = json.dumps(
+        [IDEMPOTENCY_SCHEMA, namespace, key, subkey],
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def legacy_idempotency_digest(key: str, subkey: str = "") -> str:
+    """Pre-fix digest layout: sha256(key) or sha256(f"{key}:{subkey}")."""
+    raw = key if not subkey else f"{key}:{subkey}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _outbox_entry_matches(existing, expected) -> bool:
+    """Whether an existing outbox entry describes the same delivery."""
+    if not isinstance(existing, dict) or not isinstance(expected, dict):
+        return False
+    return (
+        existing.get("bridge") == expected.get("bridge")
+        and existing.get("target") == expected.get("target")
+        and existing.get("text") == expected.get("text")
+        and list(existing.get("attachments") or [])
+        == list(expected.get("attachments") or [])
+        and bool(existing.get("typing")) == bool(expected.get("typing"))
+        and existing.get("reply_to") == expected.get("reply_to")
+        and existing.get("thread_id") == expected.get("thread_id")
+    )
+
+
 class Commands:
     """Commands — see module docstring."""
 
@@ -1011,28 +1045,24 @@ class _SystemCommandContext:
 
     # ── outbound helpers ──────────────────────────────────────────────
 
+    def _read_outbox_entry(self, path: Path):
+        try:
+            value = self._store.read(path)
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
     async def _write_outbox(self, bridge, chat_id, text="", attachments=None,
                             typing=False, reply_to=None, thread_id=None,
                             metadata=None, idempotency_key=None,
-                            staged=False):
+                            idempotency_namespace="direct",
+                            idempotency_subkey="", staged=False):
         from gateway.platforms.base import SendResult
 
         outbox_dir = self._bridge_dir / "outbox" / bridge
         mkdir_private(outbox_dir)
-        if idempotency_key:
-            digest = hashlib.sha256(
-                idempotency_key.encode("utf-8")).hexdigest()
-            filepath = outbox_dir / f"relay-{digest}.json"
-            entry_id = f"out_{digest[:8]}"
-            if filepath.exists():
-                return SendResult(success=True, message_id=entry_id)
-        else:
-            msg_id = str(uuid.uuid4())
-            entry_id = f"out_{msg_id[:8]}"
-            filepath = outbox_dir / f"{msg_id}.json"
-        entry = {
+        base_entry = {
             "bridge": bridge,
-            "id": entry_id,
             "target": chat_id,
             "text": text,
             "attachments": attachments or [],
@@ -1041,6 +1071,52 @@ class _SystemCommandContext:
             "thread_id": thread_id,
             "metadata": dict(metadata or {}),
         }
+        if idempotency_key:
+            digest = idempotency_digest(
+                idempotency_namespace, idempotency_key, idempotency_subkey)
+            filepath = outbox_dir / f"relay-{digest}.json"
+            entry = {"id": f"out_{digest[:8]}", **base_entry}
+            candidates = [filepath]
+            if idempotency_namespace == "direct" and idempotency_subkey == "":
+                legacy = outbox_dir / (
+                    f"relay-{legacy_idempotency_digest(idempotency_key)}.json")
+                if legacy != filepath:
+                    candidates.append(legacy)
+            for candidate in candidates:
+                if candidate.exists():
+                    existing = self._read_outbox_entry(candidate)
+                    if _outbox_entry_matches(existing, entry):
+                        return SendResult(
+                            success=True, message_id=str(existing["id"]))
+                    return SendResult(
+                        success=False, message_id="",
+                        error=(
+                            "bridge standalone send: idempotency key "
+                            f"conflict ({candidate})"
+                        ),
+                        error_kind="idempotency",
+                    )
+            created = self._store.create_atomic(
+                filepath, entry,
+                matches=lambda p, value: _outbox_entry_matches(
+                    self._read_outbox_entry(p), value),
+            )
+            existing = self._read_outbox_entry(filepath)
+            if created and existing is not None and _outbox_entry_matches(
+                    existing, entry):
+                return SendResult(
+                    success=True, message_id=str(existing.get("id") or entry["id"]))
+            return SendResult(
+                success=False, message_id="",
+                error=(
+                    "bridge standalone send: idempotency key conflict "
+                    f"({filepath})"
+                ),
+                error_kind="idempotency",
+            )
+        msg_id = str(uuid.uuid4())
+        entry = {"id": f"out_{msg_id[:8]}", **base_entry}
+        filepath = outbox_dir / f"{msg_id}.json"
         if not self._atomic_write_json(filepath, entry):
             return SendResult(success=False, message_id="",
                               error=f"bridge standalone send: outbox row not written: {filepath}")
@@ -1197,12 +1273,16 @@ class _SystemCommandRunner:
         async def _one(copy):
             decision = self._host.router.decide(copy)
             if decision.kind == "user":
+                extra = {}
+                if idempotency_key:
+                    extra = {
+                        "idempotency_key": idempotency_key,
+                        "idempotency_namespace": "fanout",
+                        "idempotency_subkey": copy.copy_key,
+                    }
                 result = await self._host._write_outbox(
                     decision.bridge, decision.target,
-                    text=copy.envelope.text,
-                    **({"idempotency_key":
-                        f"{idempotency_key}:{copy.copy_key}"}
-                       if idempotency_key else {}),
+                    text=copy.envelope.text, **extra,
                 )
                 if getattr(result, "success", result) is not True:
                     return False, getattr(result, "error", None) or "write failed"
