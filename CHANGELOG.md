@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`get_chat_info()` now matches the platform checklist.** The result carries
+  `chat_id`, reports `type="thread"` for `unified~<name>` targets (instead of
+  always `dm`) and keeps `dm` for bridge targets; empty/missing input returns
+  empty fields without raising.
 - **`holds_unadmitted_input()` for the in-flight gateway handoff.** A
   bounded counter (30 s max) is active only while `await handle_message(event)`
   runs for direct messages or silent-digest dispatch; persisted buffer,
