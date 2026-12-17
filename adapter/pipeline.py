@@ -144,7 +144,10 @@ class Pipeline:
         # collection, buffering), never the normal message path.
         auth_gate = self._host.auth.check(envelope)
         if not auth_gate.passed:
-            _log.info(
+            _log.warn(
+                "unauthorized bridge sender on %s — side effects gated, "
+                "message falls through to the gateway", bridge)
+            _log.debug(
                 "unauthorized bridge sender %s on %s — side effects gated, "
                 "message falls through to the gateway", sender, bridge)
 
@@ -360,7 +363,10 @@ class Pipeline:
             return None
         sender = data.get("sender", "") or ""
         if not self._host.auth.is_allowed(bridge, sender):
-            _log.info(
+            _log.warn(
+                "system target refused: sender not allowed on %s — "
+                "message falls through to the gateway", bridge)
+            _log.debug(
                 "system target %r refused: sender %s not allowed on %s — "
                 "message falls through to the gateway",
                 target_raw, sender, bridge)
@@ -556,7 +562,11 @@ class Pipeline:
                 # unauthorized senders) → gateway, whose core gate decides
                 # pairing/decline. The row keeps its usual message
                 # settlement, never the command-row shortcut.
-                _log.warning(
+                _log.warn(
+                    "Rejecting /unified command from unauthorized sender "
+                    "(bridge=%s)", bridge,
+                )
+                _log.debug(
                     "Rejecting /unified command from unauthorized sender %s "
                     "(bridge=%s)", sender_id, bridge,
                 )
@@ -721,7 +731,8 @@ class Pipeline:
             # F09: an unauthorized sender must not reach the other members
             # through the relay either — authorization comes BEFORE the
             # human mirror, not only before the protocol collection
-            _log.warning(
+            _log.warn("relay skipped: sender is not allowed on %s", bridge)
+            _log.debug(
                 "relay skipped: sender %s is not allowed on %s",
                 sender, bridge)
         # Unified thread modes : the thread's ``mode`` field controls
@@ -783,7 +794,11 @@ class Pipeline:
                 # an unauthorized sender may never contribute to the
                 # protocol: no message append, no collection receipt — the
                 # row falls through to the normal (gateway-gated) dispatch
-                _log.warning(
+                _log.warn(
+                    "protokoll: sender is not allowed on %s — "
+                    "contribution refused (no session message, no "
+                    "collection receipt)", bridge)
+                _log.debug(
                     "protokoll: sender %s is not allowed on %s — "
                     "contribution refused (no session message, no "
                     "collection receipt)", sender, bridge)
@@ -890,7 +905,11 @@ class Pipeline:
         dropped instead of being stranded until the next restart.
         """
         if not self._host.auth.is_allowed(bridge, sender):
-            _log.info(
+            _log.warn(
+                "%s: unauthorized sender on %s — skipping buffer "
+                "(falls through to the gateway gate)", label, bridge,
+            )
+            _log.debug(
                 "%s: unauthorized sender %s on %s — skipping buffer "
                 "(falls through to the gateway gate)", label, sender, bridge,
             )

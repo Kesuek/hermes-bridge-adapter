@@ -241,7 +241,8 @@ class LogModule:
             ts=_utc_now_iso(),
             fields=dict(fields),
         )
-        _capture_trace_line(f"{record.ts} {record.label}")
+        if lvl != "debug":
+            _capture_trace_line(f"{record.ts} {record.label}")
         with self._lock:
             snapshot = tuple(self._sinks)
         for sink in snapshot:
