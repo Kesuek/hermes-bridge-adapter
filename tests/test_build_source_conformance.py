@@ -127,6 +127,67 @@ def test_unified_message_source_uses_build_source(tmp_path):
     assert source.thread_id == "team"
 
 
+def test_two_profiles_with_same_local_chat_id_stay_attributed(tmp_path):
+    """Each adapter resolves its own profile and keeps its own return path."""
+    from gateway.config import PlatformConfig
+
+    class _Runner:
+        def _profile_name_for_source(self, source, *, adapter_profile=None):
+            return adapter_profile or "default"
+
+    adapters = {}
+    for name in ("profile-a", "profile-b"):
+        root = tmp_path / name
+        root.mkdir()
+        bridge_dir = root / "bridge"
+        bridge_dir.mkdir()
+        a = BridgeAdapter(PlatformConfig(
+            enabled=True,
+            extra={"bridge_dir": str(bridge_dir), "allow_all": "true"}))
+        reg = bridge_dir / "registry"
+        reg.mkdir()
+        (reg / "imsg.yaml").write_text(
+            "name: imsg\ntarget_format: [email]\n", encoding="utf-8")
+        a._reconcile_registry_sync()
+        a._is_user_allowed = lambda bridge, uid: True
+        a._owner_profile = name
+        a.gateway_runner = _Runner()
+        adapters[name] = (a, root)
+
+    seen = {}
+    for name, (a, root) in adapters.items():
+        events = []
+
+        async def capture(event, events=events):
+            events.append(event)
+
+        a.handle_message = capture
+        data = {
+            "id": "m-same-id",
+            "sender": "alice@example.com",
+            "sender_name": "Alice",
+            "chat_id": "alice@example.com",
+            "chat_type": "dm",
+            "text": "hello from " + name,
+        }
+        row = root / "inbox" / "imsg" / "row.json"
+        row.parent.mkdir(parents=True, exist_ok=True)
+        row.write_text("{}", encoding="utf-8")
+        asyncio.run(a._process_incoming("imsg", data, row))
+        assert events
+        src = events[0].source
+        assert src.profile == name
+        assert src.chat_id == "imsg~alice@example.com"
+        assert src.user_id == "imsg~alice@example.com"
+        assert src.profile_route_rejected is False
+        ref = getattr(src, "_transport_adapter_ref", None)
+        assert callable(ref) and ref() is a
+        seen[name] = src
+
+    assert seen["profile-a"].profile != seen["profile-b"].profile
+    assert seen["profile-a"].chat_id == seen["profile-b"].chat_id
+
+
 def test_silent_digest_source_uses_build_source(tmp_path):
     a, _ = _make_adapter(tmp_path)
     st = a._adaptive_state("team")
