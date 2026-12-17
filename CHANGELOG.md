@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Create confirms persistence before success or invites (R09a).**
+  `_cmd_unified_create` returns a `CreateResult` (string-compatible with
+  `ok`/`created` flags); a failed `_save_unified_threads()` rolls the new
+  room back and returns `Failed to persist unified thread '<name>'.` without
+  any invite. `_run_create` sends invites only when the room was actually
+  created/adopted and persisted; creating an already existing room sends no
+  invites. A failed direct-invite save also rolls back the member.
 - **Offline idempotency keys use typed namespaces and fail closed on conflicts (R05).**
   Direct sends (`namespace="direct"`) and unified copies
   (`namespace="fanout"`, `subkey=copy_key`) hash a canonical

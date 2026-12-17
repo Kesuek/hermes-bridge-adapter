@@ -75,6 +75,22 @@ def legacy_idempotency_digest(key: str, subkey: str = "") -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+class CreateResult(str):
+    """Create reply text plus structured persistence outcome flags.
+
+    Subclassing ``str`` keeps the legacy string surface (``in``/``str``)
+    intact while ``ok``/``created`` tell callers whether a room was really
+    persisted and therefore whether invites may be sent.
+    """
+
+    def __new__(cls, message, *, ok: bool = True, created: bool = False):
+        obj = super().__new__(cls, message)
+        obj.ok = bool(ok)
+        obj.created = bool(created)
+        obj.message = str(message)
+        return obj
+
+
 def _outbox_entry_matches(existing, expected) -> bool:
     """Whether an existing outbox entry describes the same delivery."""
     if not isinstance(existing, dict) or not isinstance(expected, dict):
@@ -212,9 +228,12 @@ class Commands:
         else:
             members = tuple(rest)
             invitees = []
-        message = self._host._cmd_unified_create(
+        result = self._host._cmd_unified_create(
             bridge, data, name, members=members)
-        if invitees:
+        message = str(result)
+        if (invitees
+                and getattr(result, "ok", False)
+                and getattr(result, "created", False)):
             message += await self._send_invites(name, invitees)
         return message
 
@@ -440,18 +459,23 @@ class Commands:
         if key in members:
             return f"{address} is already a member of '{name}'."
         members[key] = member
-        self._host._save_unified_threads()
+        if not self._host._save_unified_threads():
+            members.pop(key, None)
+            return f"Failed to persist invite of '{address}' to '{name}'."
         return f"Invited {address} to unified thread '{name}'."
 
     def _cmd_unified_create(self, bridge: str, data: dict, name: str,
                             members=()) -> str:
         """Create a unified thread with the sender as first member."""
         if not name:
-            return "Usage: /unified create <name>"
+            return CreateResult(
+                "Usage: /unified create <name>", ok=False, created=False)
         existing = self._host._unified_threads.get(name)
         if existing is not None:
             if existing.get("members"):
-                return f"Unified thread '{name}' already exists."
+                return CreateResult(
+                    f"Unified thread '{name}' already exists.",
+                    ok=True, created=False)
             # F19: an orphan placeholder left by the journal replay has
             # recovered content but no member metadata (no routing). The
             # create adopts the thread: the recovered content stays in its
@@ -475,11 +499,13 @@ class Commands:
                         existing[key] = old_value
                     else:
                         existing.pop(key, None)
-                return f"Failed to persist adopted unified thread '{name}'."
-            return (
+                return CreateResult(
+                    f"Failed to persist adopted unified thread '{name}'.",
+                    ok=False, created=False)
+            return CreateResult(
                 f"Adopted recovered unified thread '{name}' — you are the "
-                f"first member. Reply to unified~{name}."
-            )
+                f"first member. Reply to unified~{name}.",
+                ok=True, created=True)
         system_origin = bool(data.get("_system_origin"))
         member_map = {}
         if not system_origin:
@@ -495,7 +521,11 @@ class Commands:
         }
         added, rejected = self._add_member_addresses(thread, members)
         self._host._unified_threads[name] = thread
-        self._host._save_unified_threads()
+        if not self._host._save_unified_threads():
+            self._host._unified_threads.pop(name, None)
+            return CreateResult(
+                f"Failed to persist unified thread '{name}'.",
+                ok=False, created=False)
         if system_origin:
             message = f"Created unified thread '{name}'."
         else:
@@ -507,7 +537,7 @@ class Commands:
             message += f" Added: {', '.join(added)}."
         if rejected:
             message += f" Rejected: {'; '.join(rejected)}."
-        return message
+        return CreateResult(message, ok=True, created=True)
 
     def _cmd_unified_status(self, bridge: str, data: dict) -> str:
         """List all unified threads, the merged identities, and usernames.
