@@ -31,7 +31,7 @@ from pathlib import Path
 from .config import _now_iso, _qualified_user_id
 from .contracts import Envelope
 from .log import get_logger, trace_excerpt
-from .storage import JsonStore, mkdir_private
+from .storage import JsonStore, ensure_within, mkdir_private
 
 _log = get_logger("quarantine")
 
@@ -41,6 +41,7 @@ QUARANTINE_DIR_NAME = "quarantine"
 EXCERPT_LIMIT = 40
 
 _UNSAFE_QID_RE = re.compile(r"[^A-Za-z0-9._~-]")
+_QID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$")
 
 
 class Quarantine:
@@ -205,9 +206,20 @@ class Quarantine:
         )
         return entries
 
+    @staticmethod
+    def _valid_qid(qid: str) -> bool:
+        return (
+            isinstance(qid, str)
+            and bool(_QID_RE.match(qid))
+            and ".." not in qid
+        )
+
     def _load_entry(self, qid: str) -> dict | None:
-        path = self._quarantine_dir() / f"{qid}.json"
-        if not path.exists():
+        if not self._valid_qid(qid):
+            return None
+        directory = self._quarantine_dir()
+        path = ensure_within(directory, directory / f"{qid}.json")
+        if path is None or not path.exists():
             return None
         try:
             value = self._store.read(path)

@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Quarantine query rejects path traversal and invalid QIDs (R11).**
+  `show`/`log` accept only QIDs matching
+  `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` without `..` and resolve the entry
+  path through `ensure_within(quarantine_dir, …)` (symlink-safe); anything
+  else returns the same `No quarantine entry with id '…'.` answer. Valid
+  QIDs keep working unchanged.
 - **Quarantine archive failures are logged truthfully and reported for analysis.**
   `Quarantine.store()` keeps dropping the inbox row on a mkdir/atomic-write
   failure (accepted loss) but emits a qualified `bridgeadapter://quarantine`
