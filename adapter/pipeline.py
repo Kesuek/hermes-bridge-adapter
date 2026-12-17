@@ -729,6 +729,7 @@ class Pipeline:
                 progress_key=relay_progress_key, row_path=str(filepath),
                 sender_identity=f"{bridge}~{sender}",
                 origin_chat_id=origin_chat_id, label=origin_label,
+                attachments=data.get("attachments") or [],
             )
             if relay_failed:
                 raise RuntimeError(

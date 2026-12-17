@@ -135,7 +135,7 @@ capabilities: [text]
 }
 ```
 
-**Attachment path note:** inbound attachment `url`/`path` values are bridge-relative paths under `media/<bridge>/incoming/`. The adapter resolves them (rejecting escapes from `bridge_dir`) and caches a validated copy in the Hermes media cache for the LLM/agent path via the core `cache_media_bytes_async` helpers; `event.raw_message["attachments"]` keeps the original bridge path for forwarding, retry and quarantine. Outbox attachments remain bridge-relative `media/<bridge>/outgoing/` paths owned by the target wrapper.
+**Attachment path note:** inbound attachment `url`/`path` values are bridge-relative paths under `media/<bridge>/incoming/`. The adapter resolves them (rejecting escapes from `bridge_dir`) and caches a validated copy in the Hermes media cache for the LLM/agent path via the core `cache_media_bytes_async` helpers; `event.raw_message["attachments"]` keeps the original bridge path for forwarding, retry and quarantine. Outbox attachments remain bridge-relative `media/<bridge>/outgoing/` paths owned by the target wrapper. In unified threads, forwarded messages copy the sender's bridge attachment into each target member's `media/<target_bridge>/outgoing/` and include it in that member's outbox; the LLM gets the Hermes-cache path in `event.media_urls`.
 
 ### Outbox (outgoing message — adapter → wrapper)
 
