@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Quarantine archive failures are logged truthfully and reported for analysis.**
+  `Quarantine.store()` keeps dropping the inbox row on a mkdir/atomic-write
+  failure (accepted loss) but emits a qualified `bridgeadapter://quarantine`
+  error log (`step=mkdir|write`, `qid`, `path`, `reason`, `detail`, `error`)
+  and records an infobox error entry (`command="quarantine_error"`,
+  `ok=False`); a successful quarantine store records a new-message infobox
+  entry (`command="quarantine"`, `ok=True`, text of the dropped message).
+  Infobox reporting is best-effort and never blocks the drop.
 - **Corrupt unified state is never overwritten by an out-of-process create.**
   `standalone` is now a thin ingress that only forwards the cron message;
   the `commands` module builds the system execution context and loads
