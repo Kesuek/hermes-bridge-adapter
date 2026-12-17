@@ -360,12 +360,17 @@ class Pipeline:
             return None
         requester = _qualified_user_id(bridge, sender)
         module = decision.target or ""
-        if module != "quarantine":
+        services = {
+            "quarantine": getattr(self._host, "quarantine", None),
+            "infobox": getattr(self._host, "infobox", None),
+        }
+        service = services.get(module)
+        if service is None:
             return self._host._pi_drop_receipt(
                 bridge, data, envelope, filepath, "invalid_target",
                 f"Target '{target_raw}' has no system handler.",
             )
-        answer = self._host.quarantine.query(
+        answer = service.query(
             query.strip(), requester=requester, on_behalf_of=sender)
         reply_target = self._host.router.resolve(requester)
         reply_decision = self._host.router.decide(reply_target)

@@ -34,6 +34,7 @@ from .pipeline import Pipeline
 from .poll import Poller
 from .protokoll import Protokoll
 from .quarantine import Quarantine
+from .infobox import Infobox
 from .registry import Registry
 from .router import Router
 from .rules import Mentions, Rules
@@ -187,6 +188,7 @@ class BridgeAdapter(BasePlatformAdapter):
         self.auth = Auth(self)
         self.operator = Operator(self)
         self.quarantine = Quarantine(self, operator=self.operator)
+        self.infobox = Infobox(self, operator=self.operator)
         self.router = Router(self)
         self.commands = Commands(self)
         self.protokoll = Protokoll(self)
@@ -506,12 +508,20 @@ class BridgeAdapter(BasePlatformAdapter):
                 await self._handle_unified_command(target.bridge, data, Path())
                 return SendResult(success=True, message_id="", error="")
             if target.scope == "unified":
-                await self._handle_unified_command(
+                reply = await self._handle_unified_command(
                     "llm",
                     {"sender": "llm",
                      "chat": {"id": target.thread or "llm", "type": "direct"},
                      "text": text},
                     Path())
+                reply_text = reply or ""
+                self.infobox.record(
+                    requester="llm", target=chat_id, command=cmd.name,
+                    ok=True, result=reply_text, text=text,
+                )
+                if reply_text:
+                    _log.info(
+                        "/unified command result (local): %s", reply_text)
                 return SendResult(success=True, message_id="", error="")
 
         target = self.router.resolve(chat_id)
@@ -790,6 +800,9 @@ class BridgeAdapter(BasePlatformAdapter):
     async def _send_reply(self, *args, **kwargs):
         return await self._service("commands", Commands)._send_reply(*args, **kwargs)
 
+    def _reply_target(self, *args, **kwargs):
+        return self._service("commands", Commands)._reply_target(*args, **kwargs)
+
     async def _handle_unified_command(self, *args, **kwargs):
         return await self._service("commands", Commands)._handle_unified_command(*args, **kwargs)
 
@@ -1025,6 +1038,16 @@ class BridgeAdapter(BasePlatformAdapter):
         text to the session context; no outbox/bridge write happens here.
         """
         return self.quarantine.query(
+            text, requester=requester, on_behalf_of=on_behalf_of)
+
+    def infobox_query(self, text, on_behalf_of=None, requester="llm"):
+        """LLM-origin read-only query over recorded command results.
+
+        Operator-gated like ``system_query`` (``on_behalf_of``: qualified
+        user id or None). Returns the answer text to the session context;
+        no outbox/bridge write happens here.
+        """
+        return self.infobox.query(
             text, requester=requester, on_behalf_of=on_behalf_of)
 
     def _pi_drop_receipt(self, *args, **kwargs):
