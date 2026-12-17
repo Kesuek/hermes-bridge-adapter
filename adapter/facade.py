@@ -722,6 +722,9 @@ class BridgeAdapter(BasePlatformAdapter):
     def _resolve_identity(self, *args, **kwargs):
         return self._service("identity", Identity)._resolve_identity(*args, **kwargs)
 
+    def _lookup_identity(self, *args, **kwargs):
+        return self._service("identity", Identity)._lookup_identity(*args, **kwargs)
+
     def _resolve_unified_handle(self, *args, **kwargs):
         return self._service("identity", Identity)._resolve_unified_handle(*args, **kwargs)
 

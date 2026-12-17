@@ -427,7 +427,7 @@ def test_unified_routing_uses_unified_handle(tmp_path):
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
     a._usernames = {"alex": "DisplayName"}
-    a._identity_map = {"alex": ["user@example.com", "alex"]}
+    a._identity_map = {"alex": {"addresses": ["imsg~user@example.com", "talk~alex"]}}
     a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a.handle_message = AsyncMock()
 
@@ -1050,17 +1050,21 @@ def test_adaptive_flush_dispatches_bundle(tmp_path):
 def test_identity_map_resolves_alias(tmp_path):
     a = _make_adapter(tmp_path)
     a._identity_map = {
-        "alex": ["user@example.com", "+491714824968", "alex"],
+        "alex": {
+            "addresses": [
+                "imsg~user@example.com", "talk~+491714824968", "talk~alex",
+            ],
+        },
     }
-    assert a._resolve_identity("user@example.com") == "alex"
-    assert a._resolve_identity("alex") == "alex"
+    assert a._resolve_identity("imsg~user@example.com") == "alex"
+    assert a._resolve_identity("talk~alex") == "alex"
     assert a._resolve_identity("anja") == "anja"  # unknown → itself
 
 
 def test_join_dedup_same_person_two_bridges(tmp_path):
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._identity_map = {"alex": ["user@example.com", "alex"]}
+    a._identity_map = {"alex": {"addresses": ["imsg~user@example.com", "talk~alex"]}}
     a._cmd_unified_create(
         "imsg",
         {"sender": "user@example.com", "chat": {"id": "u1"}},
@@ -1083,18 +1087,19 @@ def test_identity_map_with_wrapper(tmp_path):
     a = _make_adapter(tmp_path)
     a._identity_map = {
         "alex": {
-            "aliases": ["user@example.com", "+491714824968", "alex"],
-            "wrappers": {"imsg": "user@example.com", "talk": "alex"},
+            "addresses": ["imsg~user@example.com", "talk~alex"],
         }
     }
-    # (wrapper, user_id) match
+    # (wrapper, user_id) exact address match
     assert a._resolve_identity("imsg", "user@example.com") == "alex"
     assert a._resolve_identity("talk", "alex") == "alex"
-    # gleicher Alias auf anderem Wrapper → alias match (kein dedup mismatch)
+    # same raw id on another wrapper is NOT merged
     assert a._resolve_identity("matrix", "alex") == "alex"
-    # unbekannt → selbst
+    assert a._lookup_identity("matrix", "alex") == ("alex", False)
+    # unknown → itself
     assert a._resolve_identity("imsg", "anja") == "anja"
-    # legacy 1-arg form still works
+    # 1-arg form matches only qualified addresses
+    assert a._resolve_identity("talk~alex") == "alex"
     assert a._resolve_identity("alex") == "alex"
 
 
@@ -1155,7 +1160,7 @@ def test_relay_dedup_same_person_two_bridges(tmp_path):
     """
     a = _make_adapter(tmp_path)
     a._load_unified_threads()
-    a._identity_map = {"alex": ["user@example.com", "alex"]}
+    a._identity_map = {"alex": {"addresses": ["imsg~user@example.com", "talk~alex"]}}
     a._cmd_unified_create(
         "imsg",
         {"sender": "user@example.com", "chat": {"id": "u1"}},
@@ -1628,8 +1633,7 @@ def test_resolve_unified_handle(tmp_path):
     """Phase 1: _resolve_unified_handle returns unified~<username>
     when a display name is set, else falls back to unified~<user_id>."""
     a = _make_adapter(tmp_path)
-    a._identity_map = {"alex": {"wrappers": {"imsg": "user@example.com"},
-                                 "aliases": ["user@example.com"]}}
+    a._identity_map = {"alex": {"addresses": ["imsg~user@example.com"]}}
     a._usernames = {"alex": "DisplayName"}
     # Username gesetzt → unified~DisplayName
     assert a._resolve_unified_handle("imsg", "user@example.com") == "unified~DisplayName"
@@ -1660,8 +1664,7 @@ def test_relay_uses_unified_handle(tmp_path):
     a = _make_adapter(tmp_path)
     a._extra["allow_all"] = "true"
     a._load_unified_threads()
-    a._identity_map = {"alex": {"wrappers": {"imsg": "user@example.com"},
-                                 "aliases": ["user@example.com", "alex"]}}
+    a._identity_map = {"alex": {"addresses": ["imsg~user@example.com", "talk~alex"]}}
     a._usernames = {"alex": "DisplayName"}
     a._cmd_unified_create("imsg", {"sender": "user@example.com", "chat": {"id": "u1"}}, "projekt")
     a._cmd_unified_join("talk", {"sender": "anja", "chat": {"id": "t1"}}, "projekt")
