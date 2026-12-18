@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bridge-Adapter · current dev — message flow through the modules</title>
+<title>Bridge-Adapter · modular v2.5.0 — message flow through the modules</title>
 <style>
   :root {
     --bg: #0d1117; --panel: #161b22; --panel2: #1c2430; --line: #2a3441;
@@ -39,6 +39,7 @@
     border-right: 1px solid var(--line);
   }
   .seg button:last-child { border-right: 0; }
+  #segScenario { max-height: 108px; overflow-y: auto; }
   .seg button.on { background: rgba(77,163,255,.16); color: var(--text); }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .dot.a { background: var(--a); } .dot.b { background: var(--b); } .dot.l { background: var(--acc2); }
@@ -171,8 +172,8 @@
 
 <header>
   <div class="title-row">
-    <h1>Bridge-Adapter <span>// Stage E · infobox · current dev</span></h1>
-    <span class="subtitle">standalone = plain-message ingress · commands owns parsing, execution &amp; the offline context · quarantine + infobox operator-gated · typed idempotency</span>
+    <h1>Bridge-Adapter <span>// modular v2.5.0 · current dev</span></h1>
+    <span class="subtitle">standalone = plain-message ingress · commands owns parsing, execution &amp; the offline context · media cache + attachment forwarding · ACK/DROP/RETRY · bridge_inspect tool · operator-gated quarantine/infobox · profile-scoped config</span>
     <div class="msg-legend"><span><i class="sw user"></i>User message</span><span><i class="sw agent"></i>Hermes agent (LLM)</span><span><i class="sw adapter"></i>Generated inside the adapter / system</span></div>
   </div>
   <div class="controls">
@@ -187,6 +188,14 @@
         <button data-s="5"><span class="dot b"></span>Unknown sender → red gates → gateway</button>
         <button data-s="6"><span class="dot b"></span>Router drop → quarantine → receipt</button>
         <button data-s="7"><span class="dot l"></span>system~quarantine query (operator)</button>
+        <button data-s="8"><span class="dot a"></span>Attachment: LLM cache + unified bridge copy</button>
+        <button data-s="9"><span class="dot l"></span>Gateway ACK / DROP / RETRY</button>
+        <button data-s="10"><span class="dot l"></span>Agent tool bridge_inspect (operator)</button>
+        <button data-s="11"><span class="dot a"></span>Non-operator → denial via router/send</button>
+        <button data-s="12"><span class="dot b"></span>Inbound drop rules + dedup guard</button>
+        <button data-s="13"><span class="dot l"></span>Buffer digest → journal replay</button>
+        <button data-s="14"><span class="dot b"></span>Cron tries /unified command → refused</button>
+        <button data-s="15"><span class="dot b"></span>Quarantine archive write failure</button>
       </div>
     </div>
     <div class="control phase-control" id="phaseControl">
@@ -225,7 +234,7 @@
           <h3>Ingress · bridge path</h3>
           <div class="node" id="poll"><span class="lay">L1</span><div class="nm">poll</div><div class="ds">single ingress · parsing · seen</div></div>
           <div class="node new" id="auth"><span class="lay">L1</span><div class="nm">auth</div><div class="ds">bridge-origin only · allowed?</div></div>
-          <div class="node" id="rules"><span class="lay">L1</span><div class="nm">rules</div><div class="ds">echo · mentions (drop-only)</div></div>
+          <div class="node" id="rules"><span class="lay">L1</span><div class="nm">rules</div><div class="ds">inbound_rules · drop-only<br>echo · own sender · empty</div></div>
           <div class="node" id="ledger"><span class="lay">L1</span><div class="nm">ledger</div><div class="ds">dedup · canonical ids</div></div>
           <div class="node new" id="standalone"><span class="lay">L3</span><div class="nm">standalone</div><div class="ds">cron entry · out-of-process<br>plain messages only → router</div></div>
         </div>
@@ -236,12 +245,13 @@
           <div class="node new hub" id="router"><span class="lay">L1</span><div class="nm">router</div><div class="ds">resolve(target) + decide(copy)<br>USER · LLM · unified~ID · system</div></div>
           <div class="node new" id="operator"><span class="lay">L1</span><div class="nm">operator</div><div class="ds">BRIDGE_OPERATORS · fail-closed</div></div>
           <div class="node new" id="quarantine"><span class="lay">L1</span><div class="nm">quarantine</div><div class="ds">drop → archive + log · infobox report<br>collision-free QID · OP query</div></div>
-          <div class="node new" id="infobox"><span class="lay">L1</span><div class="nm">infobox</div><div class="ds">command results · quarantine events<br>OP query</div></div>
+          <div class="node new" id="infobox"><span class="lay">L1</span><div class="nm">infobox</div><div class="ds">command results · quarantine events<br>OP query · bridge_inspect</div></div>
+          <div class="node new hub" id="inspect"><span class="lay">plugin</span><div class="nm">bridge_inspect</div><div class="ds">toolset bridge-adapter · OP-gated<br>session identity · read-only</div></div>
         </div>
 
         <div class="col">
           <h3>Fan-out</h3>
-          <div class="node new hub" id="unified"><span class="lay">L1</span><div class="nm">unified</div><div class="ds">membership only · LLM optional<br>copies to all except sender</div></div>
+          <div class="node new hub" id="unified"><span class="lay">L1</span><div class="nm">unified</div><div class="ds">membership only · LLM optional<br>copies all member addrs except origin</div></div>
           <div class="node" id="identity"><span class="lay">L1</span><div class="nm">identity</div><div class="ds">sender / member identity</div></div>
         </div>
 
@@ -249,9 +259,10 @@
           <h3>Paths</h3>
           <div class="node hub" id="buffer"><span class="lay">L1</span><div class="nm">buffer</div><div class="ds">LLM path only · adaptive</div></div>
           <div class="node" id="journal"><span class="lay">L1</span><div class="nm">journal</div><div class="ds">flush journal · replay</div></div>
-          <div class="node" id="send"><span class="lay">L1</span><div class="nm">send</div><div class="ds">USER only · outbox checkout</div></div>
+          <div class="node" id="send"><span class="lay">L1</span><div class="nm">send</div><div class="ds">USER only · outbox checkout<br>+ attachments</div>
+          <div class="node" id="media"><span class="lay">L1</span><div class="nm">media</div><div class="ds">resolve · copy · cache<br>HEIC/HEIF → JPEG</div></div>
           <div class="node" id="delivery"><span class="lay">L1</span><div class="nm">delivery</div><div class="ds">receipts · reply map per copy</div></div>
-          <div class="node" id="funnel"><span class="lay">L1</span><div class="nm">funnel</div><div class="ds">inbox transaction · settle</div></div>
+          <div class="node" id="funnel"><span class="lay">L1</span><div class="nm">funnel</div><div class="ds">inbox transaction · settle<br>ACK · DROP · RETRY</div></div>
         </div>
 
         <div class="col">
@@ -271,7 +282,7 @@
       <div class="node kernel" id="log"><span class="lay">L0</span><div class="nm">log</div><div class="ds">bridgeadapter://&lt;module&gt;</div></div>
       <div class="node kernel" id="contracts"><span class="lay">L0</span><div class="nm">contracts</div><div class="ds">Envelope · Target · Ports</div></div>
       <div class="node kernel" id="storage"><span class="lay">L0</span><div class="nm">storage</div><div class="ds">JsonStore · mkdir_private</div></div>
-      <div class="node kernel" id="config"><span class="lay">L0</span><div class="nm">config</div><div class="ds">manifest · allowlist</div></div>
+      <div class="node kernel" id="config"><span class="lay">L0</span><div class="nm">config</div><div class="ds">profile-scoped settings · manifests</div></div>
     </div>
   </section>
 
@@ -314,8 +325,8 @@
   const MSG_COLORS = { user: '#4da3ff', agent: '#2dd4bf', adapter: '#9be15d' };
   const LANE_COLORS = [MSG_COLORS.adapter];
   function scenarioMessageKind() {
-    if (state.scenario === 2 || state.scenario === 3) return 'agent';
-    if (state.scenario === 4) return 'adapter';
+    if (state.scenario === 2 || state.scenario === 3 || state.scenario === 10 || state.scenario === 13) return 'agent';
+    if (state.scenario === 4 || state.scenario === 9 || state.scenario === 15) return 'adapter';
     return 'user';
   }
   function setTokenColor(token, color) {
@@ -338,6 +349,9 @@
     text: 'Wrapper ' + T.label + ' drains the outbox and delivers the copy to <code>' + T.target + '</code>.',
     log: null, kernel: ['contracts'] });
   const userPath = (T, outNode, reason, phase) => [sendStep(T, reason, phase), wrapperStep(T, outNode, phase)];
+  const mediaStep = (text, logMsg, phase) => ({ node: 'media', module: 'media', layer: 'L1 · media paths', phase,
+    docking: 'Media.resolve / _copy_to_media_dir / cache_attachments_for_agent',
+    text, log: { level:'info', msg: logMsg }, kernel: ['log','storage','contracts'] });
   const llmPath = (thread, phase) => ([
     { node: 'buffer', module: 'buffer', phase, docking: 'BufferMachine.note(state, copy)',
       text: 'Messages to the LLM run through the buffer machine (<code>' + thread + '</code>) — adaptive/digest; only the LLM path is buffered.',
@@ -353,8 +367,8 @@
     { node: 'delivery', module: 'delivery', docking: 'Receipts.write() · ReplyMap.register()',
       text: 'Delivery evidence (receipt) and reply correlation are written <b>per copy</b>.',
       log: { level:'debug', msg:'receipt written · reply map registered' }, kernel: ['log','storage'] },
-    { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1',
-      text: 'The source row closes: promote pending keys, mark the journal, unlink the inbox file last.',
+    { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1 (gateway ACK)',
+      text: 'The source row closes on a positive handoff: promote pending keys, mark the journal, unlink the inbox file last. On gateway <code>DROP</code> the funnel writes <code>delivered=false</code> + reason; on <code>RETRY</code>/no acceptance the row stays (F2) for the next poll.',
       log: { level:'info', msg:'settled F1 (copies handed over, inbox unlinked)' }, kernel: ['log','storage'] }
   ]);
   function inboundSteps(T, msg, phase) {
@@ -369,12 +383,12 @@
       { node: 'auth', module: 'auth', phase, docking: 'Auth.check(row) → GateDecision()',
         text: 'First check “is the message allowed?” — only for bridge-origin messages: allowlist exact match for <code>' + T.addr + '</code> (fail-closed).',
         log: { level:'info', msg:'origin=bridge sender=' + T.addr + ' allowed (allowlist exact match)' }, kernel: ['log','config','contracts'] },
-      { node: 'rules', module: 'rules', phase, docking: 'Rules.apply(row) → GateDecision()',
-        text: 'Inbound shaping: echo guard and mention gating (drop-only) — text unchanged, pass.',
-        log: { level:'debug', msg:'inbound shaping passed (no drop)' }, kernel: ['log','config'] },
       { node: 'ledger', module: 'ledger', phase, docking: 'Ledger.stamp_pending()',
-        text: 'Dedup: row is new → pending key; copies later get stable copy keys.',
+        text: 'Dedup gates first: mirror/dedupe keys and wrapper-id duplicates are checked; a new row gets a pending key.',
         log: { level:'debug', msg:'row not seen — stamped pending key' }, kernel: ['log','storage'] },
+      { node: 'rules', module: 'rules', phase, docking: 'Rules.apply(envelope) → GateDecision()',
+        text: 'Manifest <code>inbound_rules</code> (drop-only): <code>echo_marker</code>, <code>drop_empty_from</code>, <code>drop_own_sender</code> — no drop, text passes through.',
+        log: { level:'debug', msg:'inbound_rules passed (no drop)' }, kernel: ['log','config'] },
       cmdCheck()
     ];
   }
@@ -489,19 +503,19 @@
   // ── other flows ────────────────────────────────────────────────────
   function stepsFor(n) {
     // Scenario buttons are ordered by relevance; map to the internal flow ids.
-    n = ({ 0: 1, 1: 2, 2: 3, 3: 4, 5: 6, 6: 7, 7: 8 })[n] ?? n;
+    n = ({ 0: 1, 1: 2, 2: 3, 3: 4, 5: 6, 6: 7, 7: 8, 8: 9, 9: 10, 10: 11, 11: 12, 12: 13, 13: 14, 14: 15, 15: 16 })[n] ?? n;
     if (n === 1) { // Bridge A → unified~team (fan-out: user copy + LLM copy in parallel)
       return [
         ...inboundSteps(A, 'msg-0142.json'),
         routerStep('router.resolve("unified~team") → Target(scope=unified)',
           'Target check: <code>unified~team</code> — the only place that interprets target addresses.',
           'target resolved unified~team (expand)'),
-        { node: 'unified', module: 'unified', docking: 'Unified.expand(thread) → list[Copy]',
-          text: 'Membership only: <code>team</code> = [imsg~alice, talk~bob, llm:agent]. Fan-out: <b>2 copies</b> in parallel (talk~bob, llm) — <b>sender unified~alice excluded</b>.',
-          log: { level:'info', msg:'fan-out 2 copies (exclude sender unified~alice)' }, kernel: ['log','storage'] },
         { node: 'identity', module: 'identity', docking: 'Identity.resolve(bridge, sender) → unified~alice',
-          text: 'The sender is resolved to the canonical identity (<code>imsg~alice</code> → <code>unified~alice</code>) so the exclusion is clean across bridges.',
+          text: 'The sender is resolved to the canonical identity (<code>imsg~alice</code> → <code>unified~alice</code>). Fan-out is a pure address match: <b>only the exact originating address</b> is excluded; other addresses of the same person still receive a copy.',
           log: { level:'debug', msg:'sender identity resolved: unified~alice' }, kernel: ['log','storage'] },
+        { node: 'unified', module: 'unified', docking: 'Unified.expand(thread) → list[Copy]',
+          text: 'Membership: <code>team</code> = [imsg~alice, talk~bob, llm:agent]. Fan-out creates <b>2 copies</b> in parallel (talk~bob, llm) for this one-address sender; with a second Alice address that address would get its own copy too. Each copy is authored by <code>unified~team</code> with prefix <code>Alice wrote: …</code>; bridge originals are copied per target by <code>media</code>.',
+          log: { level:'info', msg:'fan-out 2 copies (exclude exact origin imsg~alice; author unified~team)' }, kernel: ['log','storage'] },
         { fork: [
             [ routerStep('router.decide(copy 1) → RouteDecision(kind="user", talk~room-42)',
                 'Copy 1 — passes the target check again: <code>talk~room-42</code> → target class USER.', 'copy 1 target talk~room-42 → USER'),
@@ -637,6 +651,163 @@
           log: { level:'info', msg:'settled F1 (quarantined, inbox unlinked)' }, kernel: ['log','storage'] }
       ];
     }
+    if (n === 9) { // Attachment: LLM cache + unified bridge copy
+      return [
+        ...inboundSteps(A, 'msg-0501.json'),
+        routerStep('router.resolve("unified~team") → Target(scope=unified)',
+          'Target check: <code>unified~team</code> → expand form.', 'target resolved unified~team (expand)'),
+        { node: 'identity', module: 'identity', docking: 'Identity.resolve(bridge, sender) → unified~alice',
+          text: 'Resolve the sender identity; fan-out excludes only the exact originating address, not other addresses of the same person.',
+          log: { level:'debug', msg:'sender identity resolved: unified~alice' }, kernel: ['log','storage'] },
+        { node: 'unified', module: 'unified', docking: 'Unified.expand(thread) → list[Copy]',
+          text: 'Fan-out produces one copy per member address except the origin. Every copy is authored by <code>unified~team</code> with <code>Alice wrote: …</code>; attachments stay bridge files and are copied per target.',
+          log: { level:'info', msg:'fan-out 2 copies (author unified~team, prefix "Alice wrote:")' }, kernel: ['log','storage'] },
+        { fork: [
+            [ mediaStep('Copy 1 — USER (Bob): resolve the original bridge attachment inside <code>bridge_dir</code>, copy it to <code>media/talk/outgoing/&lt;relay-id&gt;-0-&lt;name&gt;</code>, and write the relative entry into the outbox <code>attachments[]</code> (url, type, mime, size). The sender\'s original under <code>media/imsg/incoming/</code> stays in place.',
+                'relay attachment copied to media/talk/outgoing/…; outbox attachments written'),
+              routerStep('router.decide(copy 1) → RouteDecision(kind="user", talk~room-42)',
+                'Copy 1: <code>talk~room-42</code> → target class USER.', 'copy 1 target talk~room-42 → USER'),
+              ...userPath(B, 'outB', 'mirror copy with bridge attachment') ],
+            [ mediaStep('Copy 2 — LLM: <code>cache_attachments_for_agent</code> resolves the bridge path, normalizes HEIC/HEIF/AVIF to a bounded JPEG (max 2048 px, EXIF orientation applied) and caches it; <code>event.media_urls</code> gets the Hermes-cache path while <code>raw_message["attachments"]</code> keeps the bridge original for retry/quarantine.',
+                'agent cache copy created (HEIC→JPEG normalized); raw_message keeps bridge path'),
+              routerStep('router.decide(copy 2) → RouteDecision(kind="llm", session=unified~team)',
+                'Copy 2: <code>llm:agent</code> → target class LLM → buffer path.', 'copy 2 target llm → LLM'),
+              ...llmPath('unified~team') ]
+          ], from: 'unified', title: 'Fan-out: USER bridge copy + LLM cache copy in parallel (attachment paths)' },
+        ...closeSteps()
+      ];
+    }
+    if (n === 10) { // Gateway ACK / DROP / RETRY
+      return [
+        ...inboundSteps(A, 'msg-0502.json'),
+        routerStep('router.resolve("llm") → Target(scope=llm)',
+          'Target check: bridge DM/default target → class LLM.', 'target resolved llm → LLM'),
+        ...llmPath('unified~team'),
+        { node: 'llmSession', module: 'gateway (core) · admission', layer: 'delivery · admission', docking: 'handle_message(event) → gateway_status',
+          text: 'Gateway admission disposition: <code>ACK</code> = accepted (including busy steer/redirect that folded the input into the running turn), <code>DROP</code> = terminal refusal with <code>gateway_drop_reason</code>, <code>RETRY</code>/no admission = not accepted yet. Interim on dev until the core contract lands: a normal return with an installed handler is treated as ACK via the legacy <code>_gateway_accepted</code> fallback.',
+          log: { level:'info', msg:'handle_message returned; admission status inspected (ACK/DROP/RETRY; legacy fallback active)' }, kernel: ['log','contracts'] },
+        { node: 'funnel', module: 'funnel · ACK', docking: 'gateway_status == "ACK" → InboxTransaction.settle() F1',
+          text: '<b>ACK path:</b> positive handoff → receipt <code>delivered=true</code>, promote pending keys, unlink inbox row last. No replay on the next poll.',
+          log: { level:'info', msg:'gateway ACK → settled F1, inbox unlinked' }, kernel: ['log','storage'] },
+        { node: 'funnel', module: 'funnel · DROP', docking: 'gateway_status == "DROP" → delivered=false receipt',
+          text: '<b>DROP path:</b> terminal refusal → receipt <code>delivered=false</code> with <code>gateway_drop_reason</code>; row settles, no retry, no outbox write.',
+          warn: true, log: { level:'warn', msg:'gateway DROP → receipt delivered=false (terminal, no retry)' }, kernel: ['log','storage'] },
+        { node: 'funnel', module: 'funnel · RETRY', docking: 'no ACK → F2 abort, row stays for retry',
+          text: '<b>RETRY path:</b> no acceptance (no handler, busy refusal, or gateway RETRY) → transaction aborts (F2), consumed flush batch is re-armed, row stays in <code>inbox/</code> and is offered again on the next poll; pending keys are not poisoned.',
+          warn: true, log: { level:'warn', msg:'no gateway ACK → F2 abort, row kept for retry, batch re-armed' }, kernel: ['log','storage'] }
+      ];
+    }
+    if (n === 11) { // Agent tool bridge_inspect (operator)
+      return [
+        { node: 'srcLLM', module: 'Hermes agent · tool call', layer: 'source · agent', docking: 'bridge_inspect(module="quarantine", query="list")',
+          text: 'On a Bridge Adapter session the agent calls the plugin tool <code>bridge_inspect</code> (toolset <code>bridge-adapter</code>) — no bridge message is written, this is a direct tool call in the agent turn.',
+          log: null, kernel: ['contracts'] },
+        { node: 'inspect', module: 'bridge_inspect (plugin tool)', layer: 'plugin · toolset bridge-adapter', docking: '_bridge_inspect_handler(args) → adapter.system_query / infobox_query',
+          text: 'The handler accepts only <code>module</code> (<code>quarantine</code> | <code>infobox</code>) and <code>query</code>. It selects the live adapter from a weak registry matched to the session profile (fails closed when missing/ambiguous), derives the acting identity from <code>HERMES_SESSION_ACTOR_ID</code>/<code>USER_ID</code> — never from tool arguments — and calls the adapter query hook with <code>requester="llm"</code>.',
+          log: { level:'info', msg:'bridge_inspect tool invoked (module=quarantine, session identity derived; adapter matched by profile)' }, kernel: ['log','config','contracts'] },
+        { node: 'operator', module: 'operator', docking: 'Operator.require(requester="llm", on_behalf_of=session actor) → allowed',
+          text: 'The operator gate checks the session-derived qualified id against the profile-scoped <code>BRIDGE_OPERATORS</code>. Missing identity or non-operator → denial text returned to the tool result; no exception and no side effect.',
+          log: { level:'info', msg:'operator allowed (llm on_behalf_of=<session actor>)' }, kernel: ['log','config'] },
+        { node: 'quarantine', module: 'quarantine · read-only query', layer: 'L1 · disposition', docking: 'Quarantine.query("list", requester="llm", on_behalf_of=…) → str',
+          text: 'Returns the read-only answer text (for <code>module="infobox"</code> the same flow calls <code>infobox.query</code>). The query is validated; no archive mutation, no outbox write, no bridge ingress row.',
+          log: { level:'info', msg:'query list executed (read-only; operator allowed)' }, kernel: ['log','storage'] },
+        { node: 'delivery', module: 'tool result', docking: 'return text to the agent session (no outbox)',
+          text: 'The answer goes back as the tool result only. Nothing is routed through <code>router</code>/<code>send</code>, and no gateway handoff or inbox settlement is involved.',
+          log: { level:'debug', msg:'tool result returned to agent (no outbox, no bridge row)' }, kernel: ['log','contracts'] }
+      ];
+    }
+    if (n === 12) { // Non-operator system~quarantine → denial via router/send
+      return [
+        ...inboundSteps(A, 'msg-0503.json'),
+        routerStep('router.resolve("system~quarantine") → Target(scope=system)',
+          'Bridge-origin query: target class <b>system</b>.', 'target resolved system~quarantine → SYSTEM'),
+        { node: 'operator', module: 'operator', layer: 'L1 · access', docking: 'Operator.require(requester=imsg~alice, on_behalf_of=alice) → denied',
+          text: '<b>Denied:</b> the sender is not in the profile-scoped <code>BRIDGE_OPERATORS</code> list. Fail-closed gate returns exactly <i>You are not authorized to use this module.</i> (no data leak, no exception).',
+          reject: true, log: { level:'warn', msg:'operator denied (not in operators list)' }, kernel: ['log','config'] },
+        routerStep('router.resolve("imsg~alice@example.com") → Target(scope=bridge) · decide → kind="user"',
+          'The denial text is routed like any reply: router resolves the requester and decides USER before send.', 'reply target imsg~alice@example.com → USER (router)'),
+        ...userPath(A, 'outA', 'operator denial reply'),
+        ...closeSteps()
+      ];
+    }
+    if (n === 13) { // Inbound drop rules + dedup guard
+      return [
+        { node: 'srcB', module: 'Bridge B · source', layer: 'wrapper · JSON contract', docking: 'inbox/talk/msg-0504.json',
+          text: 'Bridge B delivers two kinds of traffic that must never reach routing: a duplicate row and an echo / empty / own-sender row declared by the manifest rules.',
+          log: null, kernel: ['contracts'] },
+        { node: 'poll', module: 'poll', docking: 'Poller.poll_once() → InboundRow', text: 'Poll parses the row and opens the inbox transaction.',
+          log: { level:'info', msg:'row parsed from inbox/talk/msg-0504.json' }, kernel: ['log','storage','contracts'] },
+        { node: 'auth', module: 'auth', docking: 'Auth.check(envelope) → allowed',
+          text: 'Allowlist predicate passes; authorization is not the mechanism that removes echoes/duplicates.', log: { level:'info', msg:'origin=bridge sender=talk~bob allowed' }, kernel: ['log','config','contracts'] },
+        { fork: [
+            [ { node: 'ledger', module: 'ledger · duplicate', docking: 'Ledger.stamp_pending() / dedupe lookup → seen',
+                text: '<b>Duplicate path:</b> mirror/dedupe key or wrapper message-id was already recorded → drop receipt with reason <code>duplicate</code>, no dispatch, no replay; row settles F1.',
+                reject: true, log: { level:'info', msg:'duplicate row detected → dropped (no replay)' }, kernel: ['log','storage'] },
+              { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1', text: 'Duplicate settles with a drop receipt and unlinks the inbox file; pending keys stay consistent.',
+                log: { level:'info', msg:'duplicate settled (drop receipt, inbox unlinked)' }, kernel: ['log','storage'] } ],
+            [ { node: 'rules', module: 'rules · drop-only', docking: 'Rules.apply(envelope) → drop_reason',
+                text: '<b>Rule path:</b> manifest <code>inbound_rules</code> detects <code>echo_marker</code>, <code>drop_empty_from</code> or <code>drop_own_sender</code> → drop receipt with the rule reason before <code>/unified</code>, router or gateway.',
+                reject: true, log: { level:'info', msg:'inbound_rules drop (echo/empty/own-sender) → receipt, no routing' }, kernel: ['log','config'] },
+              { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1', text: 'Rule drop settles F1, promotes the drop key and unlinks the inbox file; nothing enters the buffer or outbox.',
+                log: { level:'info', msg:'inbound_rules drop settled (inbox unlinked)' }, kernel: ['log','storage'] } ]
+          ], from: 'auth', title: 'Drop-only alternatives: ledger duplicate | manifest inbound_rules' }
+      ];
+    }
+    if (n === 14) { // Buffer digest → journal replay
+      return [
+        ...inboundSteps(B, 'msg-0505.json'),
+        routerStep('router.resolve("llm") → Target(scope=llm)',
+          'Target check: DM → class LLM → buffered path.', 'target resolved llm → LLM'),
+        { node: 'buffer', module: 'buffer · adaptive/digest', docking: 'BufferMachine.note(state, copy) → flush window',
+          text: 'The buffer machine holds rapid messages per thread (modes silent / participant / adaptive, digest windows, burst caps). A window expiry or burst cap triggers one bundled flush; silent mode schedules a digest; unauthorized senders are never buffered.',
+          log: { level:'debug', msg:'LLM copy queued in buffer (thread=talk~room-42; digest window armed)' }, kernel: ['log','storage'] },
+        { node: 'journal', module: 'journal · durable batch', docking: 'FlushJournal.add(batch_id, entries, window, bridge)',
+          text: 'Before leaving RAM, the bundle is recorded in the durable flush journal with its batch id and entries.',
+          log: { level:'info', msg:'batch recorded in flush journal (thread=talk~room-42)' }, kernel: ['log','storage'] },
+        { node: 'llmSession', module: 'gateway', layer: 'delivery · gateway', docking: 'buffer.flush() → handle_message(event)',
+          text: 'The flush hands one bundled event to the core gateway; the gateway ACK/Funnel path then settles the batch.',
+          log: { level:'info', msg:'buffer flush → handle_message (batch t-…)' }, kernel: ['log','contracts'] },
+        { node: 'journal', module: 'journal · crash replay', docking: 'startup/periodic replay → delivered markers',
+          text: '<b>Recovery path:</b> after a crash/restart the journal replays undispatched batches, skips batches with a durable delivered marker, and re-arms failed flush batches; a row that was never accepted stays in the inbox (F2).',
+          warn: true, log: { level:'warn', msg:'replay check: delivered batches skipped, pending batch re-armed' }, kernel: ['log','storage'] },
+        { node: 'funnel', module: 'funnel', docking: 'gateway ACK → InboxTransaction.settle() F1',
+          text: 'Only after the buffered handoff is accepted does the source row settle F1 (promote keys, unlink inbox).',
+          log: { level:'info', msg:'settled F1 after ACK (journal batch confirmed)' }, kernel: ['log','storage'] }
+      ];
+    }
+    if (n === 15) { // Cron tries /unified command → refused
+      return [
+        { node: 'standalone', module: 'cron · out-of-process ingress', layer: 'L3 · ingress', docking: 'standalone.deliver("unified~team", "/unified create team")',
+          text: 'A cron job (or system script) tries to send an adapter control command. Cron/standalone ingress only accepts plain messages; this request is rejected before any state or outbox change.',
+          log: { level:'info', msg:'cron plain-message ingress received text starting with /unified' }, kernel: ['log','contracts'] },
+        { node: 'commands', module: 'commands · refuse cron commands', layer: 'L2 · command execution', docking: 'Commands.run_system_message(...) → command refused',
+          text: '<b>Refused:</b> every <code>/unified</code> command (including create/invite/help) is refused for cron/standalone; only adapter-origin (LLM/operator) command paths may execute commands. No thread creation, no invite, no protocol write.',
+          reject: true, log: { level:'warn', msg:'refused /unified command from cron/standalone (plain messages only)' }, kernel: ['log','config'] },
+        { node: 'delivery', module: 'delivery · error result', docking: 'standalone.deliver returns error dict',
+          text: 'The caller gets the refusal error; nothing reaches the router, inbox, outbox or unified state.',
+          log: { level:'debug', msg:'cron message rejected before routing (no side effects)' }, kernel: ['log','storage'] }
+      ];
+    }
+    if (n === 16) { // Quarantine archive write failure
+      return [
+        ...inboundSteps(B, 'msg-0506.json'),
+        routerStep('router.resolve("system~unknown") → scope drop · kind="drop"',
+          'Unknown system module → disposition <code>drop</code> (<code>invalid_target</code>) → quarantine.', 'invalid target system~unknown → drop/quarantine',
+          undefined),
+        { node: 'quarantine', module: 'quarantine · archive', layer: 'L1 · disposition', docking: 'Quarantine.store(...) → qid (mkdir/write)',
+          text: 'Quarantine tries to create <code>quarantine/&lt;qid&gt;.json</code> with header, reason, detail and personal log excerpt.',
+          log: { level:'info', msg:'storing qid for invalid_target' }, kernel: ['log','storage'] },
+        { node: 'quarantine', module: 'quarantine · write failure', layer: 'L1 · disposition', docking: 'OSError on mkdir/write → accepted loss',
+          text: '<b>Write fails (accepted loss):</b> the row is still dropped, not retried forever. A qualified error log records <code>step=mkdir|write, qid, path, reason, detail, error</code>; no exception escapes.',
+          reject: true, log: { level:'error', msg:'quarantine archive write failed (step=write, qid=…, path=…, error=…)' }, kernel: ['log','storage'] },
+        { node: 'infobox', module: 'infobox · quarantine_error', layer: 'L1 · results', docking: 'Infobox.record(command="quarantine_error", ok=false, ...)',
+          text: 'Best-effort infobox entry <code>quarantine_error</code> with <code>ok=false</code> preserves the failure for operator inspection even though the archive file is missing.',
+          warn: true, log: { level:'warn', msg:'infobox entry quarantine_error (ok=false) recorded' }, kernel: ['log','storage'] },
+        { node: 'funnel', module: 'funnel', docking: 'InboxTransaction.settle() → F1 drop receipt',
+          text: 'The row settles with <code>delivered=false</code>, <code>reason=invalid_target</code> and the intended <code>quarantine_id</code>; inbox file is unlinked. No retry.',
+          log: { level:'info', msg:'settled F1 (drop receipt despite archive failure, inbox unlinked)' }, kernel: ['log','storage'] }
+      ];
+    }
     // Operator query: system~quarantine show <qid> → full excerpt → reply via send
     return [
       { node: 'srcA', module: 'Bridge A · source', layer: 'wrapper · JSON contract',
@@ -685,7 +856,15 @@
     'Cron team lifecycle',
     'Unknown sender → commands red → router → buffer red → gateway (core decides)',
     'Router drop → quarantine archive → drop receipt (row settles F1)',
-    'Operator queries system~quarantine → full excerpt → reply via send'
+    'Operator queries system~quarantine → full excerpt → reply via send',
+    'Attachment: Alice photo → LLM cache copy (HEIC→JPEG) + unified bridge copy in Bob outbox',
+    'Gateway admission: ACK settles F1 · DROP writes delivered=false · RETRY keeps row (F2)',
+    'Agent tool bridge_inspect (quarantine/infobox): session identity → operator gate → tool result',
+    'Non-operator system~quarantine query → denial via router/send',
+    'Inbound drop-only gates: ledger duplicate | manifest inbound_rules (echo/empty/own-sender)',
+    'Buffer adaptive/digest flush → durable journal → crash replay without duplicate',
+    'Cron/standalone tries /unified command → refused before routing',
+    'Quarantine archive write failure → accepted loss + error log + infobox quarantine_error'
   ];
 
   const $ = (id) => document.getElementById(id);
@@ -979,9 +1158,7 @@
     els.speedVal.textContent = state.speed.toFixed(1) + '×';
   });
 
-  const MODULE_INFO = {"srcA": ["Bridge A · imsg — wrapper", "source wrapper (out-of-process) · imsg", "Bridge wrapper half for iMessage. Watches the shared-inbox contract: writes each inbound message as a JSON row into <code>inbox/imsg/msg-*.json</code> and polls <code>outbox/imsg/</code> for outgoing JSON rows to send. Contains no routing, auth or storage logic — that all lives in the adapter modules.", "Docking: inbox/outbox JSON contract, receipt files."], "srcB": ["Bridge B · talk — wrapper", "source wrapper (out-of-process) · talk", "Bridge wrapper half for Nextcloud Talk. Same JSON contract as Bridge A, different channel. A bridge only sees inbox/outbox; it never calls adapter code directly.", "Docking: inbox/outbox JSON contract."], "srcLLM": ["Hermes agent — reply", "agent side · source", "The Hermes agent (LLM session) writing an outbound message into the adapter. Origin=<code>llm</code>: internal, so no bridge allowlist check. The message enters through the same parse → router path as everything else; target <code>imsg~alice</code> → USER path → send module.", "Docking: adapter.deliver() / message API."], "srcUnified": ["Unified session — agent send", "source agent session · unified thread", "The agent sending a message in a unified thread session (chat_id <code>unified~team</code>, internal, origin=unified). It passes <code>commands.parse</code> and the router like every message; fan-out goes to all member addresses except the sender.", "Docking: <code>facade.send(\"unified~team\", …)</code> / unified session agent."], "poll": ["poll — ingress", "L1 · ingress · bridge path", "Watches every bridge <code>inbox/</code>, parses JSON rows into an immutable <code>Envelope</code>, and opens the per-row transaction (dedupe/ledger staging). Single ingress for all bridge-origin messages.", "Docking: <code>Poller.poll_once() → InboundRow</code>; kernel: log, contracts, storage."], "auth": ["auth — bridge-origin authorization predicate", "L1 · authorization (new)", "Exact-qualified allowlist predicate for bridge-origin senders (<code>&lt;bridge&gt;~&lt;sender&gt;</code>, fail-closed). It is a <b>signal only</b>: <code>Auth.check(envelope) → allowed/not allowed</code>. Unauthorized messages are not dropped here; the signal warns the side-effect gates (commands, relay, protokoll, buffer). Core gateway remains the authority for the normal path (pairing/decline).", "Docking: <code>Auth.check(envelope) → GateDecision</code>, <code>Auth.is_allowed(bridge, sender) → bool</code>."], "rules": ["rules — inbound shaping", "L1 · shaping", "Applies configured inbound shaping rules (mention stripping, prefix/suffix normalization, drop-only rules) to the row text before command parsing and routing. Pure transform, no state of its own beyond config.", "Docking: <code>Rules.apply(row)</code>; kernel: log, config."], "ledger": ["ledger — dedupe & canonical ids", "L1 · dedupe", "Deduplication and identity bookkeeping: stamps a pending key for a new row, recognises duplicate rows/ids, keeps the dedupe map and the durable dispatched ids in storage. Prevents the same row being processed twice.", "Docking: <code>Ledger.stamp_pending()</code>, dedupe lookup/confirm; kernel: log, storage."], "standalone": ["standalone — cron / out-of-process ingress", "L3 · ingress (plain messages only)", "Thin ingress for cron jobs and system scripts: stores (target, extra) and forwards the message to <code>commands.run_system_message(...)</code>. No state, no execution, no command handling. Every <code>/unified</code> command (including create/invite/help) is refused by the commands module; only plain messages are routed (direct → outbox, <code>unified~&lt;room&gt;</code> → fan-out, llm fail-closed). A corrupt unified state fails closed on plain-send routing with the original bytes untouched.", "Docking: <code>Standalone.deliver(chat_id, message, thread_id=None)</code> → <code>commands.run_system_message</code>."], "commands": ["commands — command parser & execution", "L2 · command execution", "Detects and executes adapter control commands (<code>/unified</code> / <code>/u</code>: create, ?, invite, join, leave, identity, mode, status, stats …). Detection is token-bounded: <code>commands.parse(text)</code> matches <code>^/(unified|u)(\\s|$)</code> — <code>/unifiedfoo</code> is not a command. Owns the out-of-process execution context (<code>run_system_message</code>, <code>_SystemCommandContext</code>): refuses every command from cron/standalone (plain messages only), loads unified state fail-closed, routes plain sends. LLM-origin commands return their reply locally (facade records it in the infobox); bridge-origin commands validate the reply target before the handler and reply through the outbox. Unauthorized bridge senders are refused (not executed, text falls through as a normal message).", "Docking: <code>parse(text) → Command | None</code>, <code>Commands</code>, <code>run_system_message(...)</code>."], "router": ["router — target grammar & validation", "L1 · target check (new)", "The only place that interprets target addresses: bridge target (<code>&lt;bridge&gt;~&lt;id&gt;</code>, bridge known + <code>target_format</code>), <code>unified~&lt;name&gt;</code>, <code>llm</code>/empty, else drop with <code>invalid_target</code>. Two docking points: <code>resolve(target) → Target</code> and <code>decide(copy) → RouteDecision(kind: user | llm | unified | drop)</code>. Authorization-blind: it never checks who is allowed.", "Docking: <code>resolve(target)</code>, <code>decide(copy)</code>."], "unified": ["unified — membership & fan-out", "L1 · groups (new scope)", "Membership management for unified threads (users + optional LLM) and fan-out: <code>expand(thread, sender)</code> creates one copy per member <b>except the sender</b>; copies are delivered in parallel (<code>asyncio.gather</code>). LLM is optional and never added automatically. Holds thread state; no target grammar, no sending itself.", "Docking: <code>expand(thread, sender)</code>, membership API; state: unified_threads.json."], "identity": ["identity — sender / member identity", "L1 · identity", "Resolves and formats sender identities and member keys across bridges (<code>&lt;bridge&gt;~&lt;id&gt;</code> qualified form vs. member keys), used by unified membership, claims and routing.", "Docking: identity helpers, claim state."], "buffer": ["buffer — LLM-path bundling", "L1 · LLM path only", "Only for the LLM target path: bundles rapid inbound messages per thread (modes silent / participant / adaptive, digest windows, burst caps) into one journal batch before flushing to the gateway. <b>Never buffers an unauthorized sender</b>: the buffer gate checks <code>auth.is_allowed</code> and declines — the message passes straight through to the gateway.", "Docking: buffer gate, <code>journal flush</code>; state: adaptive state in unified_threads.json."], "journal": ["journal — flush journal & replay", "L1 · durability", "Durable batch journal for buffered LLM messages: records each batch so a crash or restart can replay it; tracks dispatch/replay state per thread and hands batches to the gateway on flush.", "Docking: <code>journal flush → handle_message</code>; state: journal files."], "send": ["send — USER outbound checkout", "L1 · outbound (USER only)", "The outbox checkout for USER targets: writes the message into the bridge <code>outbox/&lt;bridge&gt;</code> via write → stage → promote → wrapper handoff. No target parsing, no unified multicast, no target_format checks — it receives an already-resolved target.", "Docking: <code>send(ResolvedTarget, payload)</code>; writes outbox JSON."], "delivery": ["delivery — receipts & reply map", "L1 · settlement", "Writes per-copy delivery receipts (delivered / reason) and maintains the reply map (bridge message id ↔ agent session reply) so outbound answers find their origin.", "Docking: receipt writer, reply map; kernel: log, storage."], "funnel": ["funnel — inbox transaction / settle", "L1 · transaction", "Owns the per-row inbox transaction (F1–F6): stages dedupe/ledger pending keys, settles on a positive handoff (promote keys, unlink inbox row), aborts on failure so the row is retried. Decides whether a row counts as handed off (incl. the gateway acceptance flag).", "Docking: <code>InboxTransaction.settle()</code>; kernel: log, storage."], "llmSession": ["gateway (core) — message handoff", "L1 · delivery → core gateway", "The core Hermes gateway: receives the final <code>MessageEvent</code> via <code>handle_message(event)</code>. Its own authz gate decides what happens next (turn, pairing, decline) — the adapter never pre-empts that decision. Bridge-origin messages that are unauthorized arrive here like any other message.", "Docking: <code>handle_message(event)</code> → core gateway gate."], "outA": ["Bridge A · out — wrapper", "sink wrapper (out-of-process) · imsg", "The iMessage wrapper half that picks up <code>outbox/imsg/*.json</code> rows written by the send module, delivers them to the channel and writes the receipt back.", "Docking: outbox JSON + receipt files."], "outB": ["Bridge B · out — wrapper", "sink wrapper (out-of-process) · talk", "The Talk wrapper half that picks up <code>outbox/talk/*.json</code> rows from the send module and delivers them to the channel.", "Docking: outbox JSON + receipt files."], "log": ["log — module 1: logging", "L0 · kernel · dockable everywhere", "Logging module: every module logs through <code>get_logger('&lt;module&gt;')</code>. Labels carry the module URI, e.g. <code>Error bridgeadapter://send: failed, wrapper timeout</code>. Sinks: file sink, journal sink (JSONL), stdlib sink (caplog-compatible); sinks are fail-soft (a broken sink never breaks the flow).", "Docking: <code>get_logger(module_id)</code>, sinks (FileSink, JournalSink, StdlibSink)."], "contracts": ["contracts — data contracts", "L0 · kernel", "Shared data types and ports: immutable <code>Envelope</code> (with opaque <code>raw</code> JSON), <code>Target</code>, <code>Copy</code>, <code>RouteDecision</code>, <code>GateDecision</code>, docking protocols. Read-only value objects — no module owns state here.", "Docking: <code>Envelope</code>, <code>Target</code>, <code>Copy</code>, <code>RouteDecision</code>, <code>GateDecision</code>."], "storage": ["storage — state file store", "L0 · kernel", "Filesystem storage seam: atomic JSON writes (temp + rename), directory creation with private modes, state file loading. All persistent module state (threads, dedupe map, pending claims, journal) is written through this module.", "Docking: <code>JsonStore</code> atomic read/write; owns file permissions."], "infobox": ["infobox — results & quarantine events", "L1 · results (new)", "Stores results of <code>/unified</code> commands executed from an LLM session and quarantine events (bounded ring <code>infobox.json</code>, monotonic <code>seq</code>, atomically written, cap 200). Quarantine stores record <code>command=quarantine, ok=true</code> (new message for analysis) and archive failures record <code>command=quarantine_error, ok=false</code> (best-effort). The agent pulls via <code>infobox_query</code>; operators query <code>system~infobox list [since &lt;seq&gt;] [limit &lt;n&gt;] | show &lt;seq&gt;</code>; non-operators get the denial text.", "Docking: <code>record(...)</code>, <code>entries(since_seq, limit)</code>, <code>query(text, requester, on_behalf_of)</code>."], "operator": ["operator — operator gate", "L1 · access (new)", "Privileged-read gate for system modules: reads <code>BRIDGE_OPERATORS</code> from the environment (comma-separated exact-qualified ids <code>&lt;bridge&gt;~&lt;id&gt;</code>) at call time; fail-closed (unset/empty/whitespace → nobody, malformed entries grant nothing, never raises). Effective requester by origin: bridge → the requester itself; LLM → <code>on_behalf_of</code> (denied when absent); cron/system → internal allowed. Logs every decision as <code>bridgeadapter://operator: allowed|denied requester=… on_behalf_of=…</code>.", "Docking: <code>is_operator(qualified_id) → bool</code>, <code>require(requester, on_behalf_of=None) → GateDecision</code>."],
-  "quarantine": ["quarantine — drop disposition & query", "L1 · disposition (new)", "Replaces the silent drop: <code>store(...)</code> archives the complete row under <code>quarantine/&lt;qid&gt;.json</code> — message header (bridge, qualified sender, chat, thread, timestamp), message-id, <code>reason</code>, <code>detail</code>, the row's <b>personal log excerpt</b> (up to 40 lines from its per-ingress trace) and <code>state: new</code>; the drop receipt carries the <code>quarantine_id</code>; the row always settles F1. QIDs are <code>&lt;bridge&gt;~&lt;stem&gt;-&lt;sha256[:24]&gt;</code> (collision-resistant; old QIDs stay readable). Archive failures are accepted loss: the row is still dropped, a qualified error log (<code>step=mkdir|write, qid, path, reason, detail, error</code>) and an infobox <code>quarantine_error</code> entry are written; success records a <code>quarantine</code> infobox entry. <code>show</code>/<code>log</code> validate QIDs (<code>_QID_RE</code>, no <code>..</code>) and resolve via <code>ensure_within</code> (symlink-safe). <code>query(...)</code> is operator-gated: non-operators get exactly <i>You are not authorized to use this module.</i>; operators get <code>list</code>, <code>show &lt;qid&gt;</code> (full header + log) and <code>log &lt;qid&gt;</code>.", "Docking: <code>store(...) → qid</code>, <code>query(text, requester, on_behalf_of=None) → str</code>, <code>qid_for(bridge, data)</code>."],
-  "config": ["config — manifest & allowlist", "L0 · kernel", "Configuration seam: bridge manifests (<code>target_format</code>, capabilities), per-bridge extras, and the allowlist check predicate <code>is_user_allowed(bridge, qualified_id)</code> (including fail-closed semantics used by auth).", "Docking: <code>BridgeConfig</code>, <code>is_user_allowed()</code>, manifest loader."]};
+  const MODULE_INFO = {"srcA": ["Bridge A · imsg — wrapper", "source wrapper (out-of-process) · imsg", "Bridge wrapper half for iMessage. Watches the shared-inbox contract: writes each inbound message as a JSON row into <code>inbox/imsg/msg-*.json</code> and polls <code>outbox/imsg/</code> for outgoing JSON rows to send. Contains no routing, auth or storage logic — that all lives in the adapter modules.", "Docking: inbox/outbox JSON contract, receipt files."], "srcB": ["Bridge B · talk — wrapper", "source wrapper (out-of-process) · talk", "Bridge wrapper half for Nextcloud Talk. Same JSON contract as Bridge A, different channel. A bridge only sees inbox/outbox; it never calls adapter code directly.", "Docking: inbox/outbox JSON contract."], "srcLLM": ["Hermes agent — reply", "agent side · source", "The Hermes agent (LLM session) writing an outbound message into the adapter. Origin=<code>llm</code>: internal, so no bridge allowlist check. The message enters through the same parse → router path as everything else; target <code>imsg~alice</code> → USER path → send module.", "Docking: adapter.deliver() / message API."], "srcUnified": ["Unified session — agent send", "source agent session · unified thread", "The agent sending a message in a unified thread session (chat_id <code>unified~team</code>, internal, origin=unified). It passes <code>commands.parse</code> and the router like every message; fan-out goes to every member address except the exact origin address (other addresses of the same person still receive a copy), authored by <code>unified~team</code>.", "Docking: <code>facade.send(\"unified~team\", …)</code> / unified session agent."], "poll": ["poll — ingress", "L1 · ingress · bridge path", "Watches every bridge <code>inbox/</code>, parses JSON rows into an immutable <code>Envelope</code>, and opens the per-row transaction (dedupe/ledger staging). Single ingress for all bridge-origin messages.", "Docking: <code>Poller.poll_once() → InboundRow</code>; kernel: log, contracts, storage."], "auth": ["auth — bridge-origin authorization predicate", "L1 · authorization (new)", "Exact-qualified allowlist predicate for bridge-origin senders (<code>&lt;bridge&gt;~&lt;sender&gt;</code>, fail-closed). It is a <b>signal only</b>: <code>Auth.check(envelope) → allowed/not allowed</code>. Unauthorized messages are not dropped here; the signal warns the side-effect gates (commands, relay, protokoll, buffer). Core gateway remains the authority for the normal path (pairing/decline).", "Docking: <code>Auth.check(envelope) → GateDecision</code>, <code>Auth.is_allowed(bridge, sender) → bool</code>."], "rules": ["rules — inbound drop-only shaping", "L1 · shaping", "Applies the manifest's <code>inbound_rules</code> before <code>/unified</code> handling, routing or gateway handoff: <code>echo_marker</code> (strips marker from real payload; empty marker text drops as <code>echo_marker_empty</code>), <code>drop_empty_from</code> (empty text from listed senders), <code>drop_own_sender</code> (wrapper's own sender ids). Drop-only: a rule can only narrow what reaches the core; drops produce a normal drop receipt. Does not grant/deny authorization.", "Docking: <code>Rules.apply(envelope) → GateDecision</code>; kernel: log, config."], "ledger": ["ledger — dedupe & canonical ids", "L1 · dedupe", "Deduplication and identity bookkeeping: stamps a pending key for a new row, recognises duplicate rows/ids, keeps the dedupe map and the durable dispatched ids in storage. Prevents the same row being processed twice.", "Docking: <code>Ledger.stamp_pending()</code>, dedupe lookup/confirm; kernel: log, storage."], "standalone": ["standalone — cron / out-of-process ingress", "L3 · ingress (plain messages only)", "Thin ingress for cron jobs and system scripts: stores (target, extra) and forwards the message to <code>commands.run_system_message(...)</code>. No state, no execution, no command handling. Every <code>/unified</code> command (including create/invite/help) is refused by the commands module; only plain messages are routed (direct → outbox, <code>unified~&lt;room&gt;</code> → fan-out, llm fail-closed). A corrupt unified state fails closed on plain-send routing with the original bytes untouched.", "Docking: <code>Standalone.deliver(chat_id, message, thread_id=None)</code> → <code>commands.run_system_message</code>."], "commands": ["commands — command parser & execution", "L2 · command execution", "Detects and executes adapter control commands (<code>/unified</code> / <code>/u</code>: create, ?, invite, join, leave, identity, mode, status, stats …). Detection is token-bounded: <code>commands.parse(text)</code> matches <code>^/(unified|u)(\\s|$)</code> — <code>/unifiedfoo</code> is not a command. Owns the out-of-process execution context (<code>run_system_message</code>, <code>_SystemCommandContext</code>): refuses every command from cron/standalone (plain messages only), loads unified state fail-closed, routes plain sends. LLM-origin commands return their reply locally (facade records it in the infobox); bridge-origin commands validate the reply target before the handler and reply through the outbox. Unauthorized bridge senders are refused (not executed, text falls through as a normal message).", "Docking: <code>parse(text) → Command | None</code>, <code>Commands</code>, <code>run_system_message(...)</code>."], "router": ["router — target grammar & validation", "L1 · target check (new)", "The only place that interprets target addresses: bridge target (<code>&lt;bridge&gt;~&lt;id&gt;</code>, bridge known + <code>target_format</code>), <code>unified~&lt;name&gt;</code>, <code>llm</code>/empty, else drop with <code>invalid_target</code>. Two docking points: <code>resolve(target) → Target</code> and <code>decide(copy) → RouteDecision(kind: user | llm | unified | drop)</code>. Authorization-blind: it never checks who is allowed.", "Docking: <code>resolve(target)</code>, <code>decide(copy)</code>."], "unified": ["unified — membership & fan-out", "L1 · groups (new scope)", "Membership management for unified threads (users + optional LLM) and fan-out: <code>expand(thread, sender)</code> creates one copy per member address <b>except the exact originating address</b>; other addresses of the same person still receive a copy. Each copy is authored by <code>unified~&lt;room&gt;</code> with the original author in the text prefix <code>&lt;author&gt; wrote: …</code>, and bridge attachments are copied per target by <code>media</code>. LLM is optional and never added automatically. Holds thread state; no target grammar, no sending itself.", "Docking: <code>expand(thread, sender)</code>, membership API; state: unified_threads.json."], "identity": ["identity — sender / member identity", "L1 · identity", "Resolves and formats sender identities and member keys across bridges (<code>&lt;bridge&gt;~&lt;id&gt;</code> qualified form vs. member keys), used by unified membership, claims and routing.", "Docking: identity helpers, claim state."], "buffer": ["buffer — LLM-path bundling", "L1 · LLM path only", "Only for the LLM target path: bundles rapid inbound messages per thread (modes silent / participant / adaptive, digest windows, burst caps) into one journal batch before flushing to the gateway. <b>Never buffers an unauthorized sender</b>: the buffer gate checks <code>auth.is_allowed</code> and declines — the message passes straight through to the gateway.", "Docking: buffer gate, <code>journal flush</code>; state: adaptive state in unified_threads.json."], "journal": ["journal — flush journal & replay", "L1 · durability", "Durable batch journal for buffered LLM messages: records each batch (batch id, entries, window, bridge) before it leaves state; startup/periodic replay skips batches with durable delivered markers and re-arms failed flush batches, so a crash/restart does not duplicate accepted input or lose pending input.", "Docking: <code>journal flush → handle_message</code>; state: journal files."], "send": ["send — USER outbound checkout", "L1 · outbound (USER only)", "The outbox checkout for USER targets: writes the message into the bridge <code>outbox/&lt;bridge&gt;</code> via write → stage → promote → wrapper handoff, including an optional relative <code>attachments</code> list (type, url, mime, size, filename) whose files live under <code>media/&lt;bridge&gt;/outgoing/</code>. No target parsing, no unified multicast, no target_format checks — it receives an already-resolved target.", "Docking: <code>send(ResolvedTarget, payload)</code>; writes outbox JSON."], "delivery": ["delivery — receipts & reply map", "L1 · settlement", "Writes per-copy delivery receipts (<code>delivered</code>, <code>reason</code>, <code>quarantine_id</code>) and maintains the reply map (bridge message id ↔ agent session reply) so outbound answers find their origin. Gateway DROP receipts carry <code>delivered=false</code> + <code>gateway_drop_reason</code>.", "Docking: receipt writer, reply map; kernel: log, storage."], "funnel": ["funnel — inbox transaction / settle", "L1 · transaction", "Owns the per-row inbox transaction (F1–F6): stages dedupe/ledger pending keys, settles on a positive handoff (promote keys, unlink inbox row), aborts on failure so the row is retried. Admission contract: <code>gateway_status == ACK</code> settles delivered=true; terminal <code>DROP</code> writes a receipt with <code>delivered=false</code> and <code>gateway_drop_reason</code>; <code>RETRY</code>/no acceptance aborts F2 and leaves the row for the next poll (flush batch re-armed). Interim on dev: normal return from the stock handler with an installed handler is treated as ACK via the legacy <code>_gateway_accepted</code> fallback.", "Docking: <code>InboxTransaction.settle()</code>; kernel: log, storage."], "llmSession": ["gateway (core) — message handoff & admission", "L1 · delivery → core gateway", "The core Hermes gateway receives the final <code>MessageEvent</code> via <code>handle_message(event)</code>. Its authorization gate decides turn/pairing/decline; the adapter never pre-empts that decision. Admission disposition: <code>ACK</code> accepted (incl. busy steer/redirect), <code>DROP</code> terminal refusal with reason, <code>RETRY</code>/no admission not accepted yet; interim dev fallback treats normal return with an installed handler as ACK. Unauthorized bridge messages arrive here like any other message.", "Docking: <code>handle_message(event)</code> → <code>gateway_status</code> / <code>gateway_drop_reason</code>."], "outA": ["Bridge A · out — wrapper", "sink wrapper (out-of-process) · imsg", "The iMessage wrapper half that picks up <code>outbox/imsg/*.json</code> rows written by the send module, delivers them to the channel and writes the receipt back.", "Docking: outbox JSON + receipt files."], "outB": ["Bridge B · out — wrapper", "sink wrapper (out-of-process) · talk", "The Talk wrapper half that picks up <code>outbox/talk/*.json</code> rows from the send module and delivers them to the channel.", "Docking: outbox JSON + receipt files."], "log": ["log — module 1: logging", "L0 · kernel · dockable everywhere", "Logging module: every module logs through <code>get_logger('&lt;module&gt;')</code>. Labels carry the module URI, e.g. <code>Error bridgeadapter://send: failed, wrapper timeout</code>. Sinks: file sink, journal sink (JSONL), stdlib sink (caplog-compatible); sinks are fail-soft (a broken sink never breaks the flow).", "Docking: <code>get_logger(module_id)</code>, sinks (FileSink, JournalSink, StdlibSink)."], "contracts": ["contracts — data contracts", "L0 · kernel", "Shared data types and ports: immutable <code>Envelope</code> (with opaque <code>raw</code> JSON), <code>Target</code>, <code>Copy</code>, <code>RouteDecision</code>, <code>GateDecision</code>, docking protocols. Read-only value objects — no module owns state here.", "Docking: <code>Envelope</code>, <code>Target</code>, <code>Copy</code>, <code>RouteDecision</code>, <code>GateDecision</code>."], "storage": ["storage — state file store", "L0 · kernel", "Filesystem storage seam: atomic JSON writes (temp + rename), directory creation with private modes, state file loading. All persistent module state (threads, dedupe map, pending claims, journal) is written through this module.", "Docking: <code>JsonStore</code> atomic read/write; owns file permissions."], "infobox": ["infobox — results & quarantine events", "L1 · results (new)", "Stores results of <code>/unified</code> commands executed from an LLM session and quarantine events (bounded ring <code>infobox.json</code>, monotonic <code>seq</code>, atomically written, cap 200). Quarantine stores record <code>command=quarantine, ok=true</code> (new message for analysis) and archive failures record <code>command=quarantine_error, ok=false</code> (best-effort). The agent pulls via <code>bridge_inspect(module=\"infobox\", query=…)</code> or <code>infobox_query</code>; operators may query <code>system~infobox list [since &lt;seq&gt;] [limit &lt;n&gt;] | show &lt;seq&gt;</code>; non-operators get the denial text.", "Docking: <code>record(...)</code>, <code>entries(since_seq, limit)</code>, <code>query(text, requester, on_behalf_of)</code>."], "operator": ["operator — operator gate", "L1 · access (new)", "Privileged-read gate for system modules and the <code>bridge_inspect</code> tool: reads <code>BRIDGE_OPERATORS</code> from the active profile's config extra / secret scope at call time (comma-separated exact-qualified ids <code>&lt;bridge&gt;~&lt;id&gt;</code>); fail-closed (unset/empty/whitespace → nobody, malformed entries grant nothing, never raises). Effective requester by origin: bridge → the requester itself; LLM → <code>on_behalf_of</code> (denied when absent); cron/system → internal allowed. Logs every decision as <code>bridgeadapter://operator: allowed|denied origin=… has_on_behalf_of=…</code> (identifiers DEBUG-only).", "Docking: <code>is_operator(qualified_id) → bool</code>, <code>require(requester, on_behalf_of=None) → GateDecision</code>."], "quarantine": ["quarantine — drop disposition & query", "L1 · disposition (new)", "Replaces the silent drop: <code>store(...)</code> archives the complete row under <code>quarantine/&lt;qid&gt;.json</code> — message header (bridge, qualified sender, chat, thread, timestamp), message-id, <code>reason</code>, <code>detail</code>, the row's <b>personal log excerpt</b> (up to 40 lines from its per-ingress trace) and <code>state: new</code>; the drop receipt carries the <code>quarantine_id</code>; the row always settles F1. QIDs are <code>&lt;bridge&gt;~&lt;stem&gt;-&lt;sha256[:24]&gt;</code> (collision-resistant; old QIDs stay readable). Archive failures are accepted loss: the row is still dropped, a qualified error log (<code>step=mkdir|write, qid, path, reason, detail, error</code>) and an infobox <code>quarantine_error</code> entry are written; success records a <code>quarantine</code> infobox entry. <code>show</code>/<code>log</code> validate QIDs (<code>_QID_RE</code>, no <code>..</code>) and resolve via <code>ensure_within</code> (symlink-safe). <code>query(...)</code> is operator-gated: non-operators get exactly <i>You are not authorized to use this module.</i>; operators get <code>list</code>, <code>show &lt;qid&gt;</code> (full header + log) and <code>log &lt;qid&gt;</code>; the <code>bridge_inspect</code> tool calls the same query with session-derived identity.", "Docking: <code>store(...) → qid</code>, <code>query(text, requester, on_behalf_of=None) → str</code>, <code>qid_for(bridge, data)</code>."], "config": ["config — profile-scoped settings & manifests", "L0 · kernel", "Configuration seam: bridge manifests (<code>target_format</code>, capabilities, <code>inbound_rules</code>), per-bridge extras, and profile-scoped settings (config extra first, then the active profile's secret scope via <code>get_scoped_secret</code>; missing values do not fall through to another multiplexed profile). Also hosts the allowlist predicate <code>is_user_allowed(bridge, qualified_id)</code> (fail-closed semantics used by auth).", "Docking: <code>BridgeConfig</code>, <code>scoped_env</code>, <code>is_user_allowed()</code>, manifest loader."], "media": ["media — path resolution, copy & agent cache", "L1 · media paths", "Resolves bridge-relative attachment paths inside <code>bridge_dir</code> (rejects traversal/escapes), copies attachments between bridge media trees for unified fan-out (<code>media/&lt;target_bridge&gt;/outgoing/</code>), and prepares the LLM/agent cache copy: validates paths, normalizes HEIF/HEIC/AVIF photos to a bounded JPEG (max 2048 px, EXIF orientation applied) and caches via the core media helper. Bridge originals remain untouched in <code>raw_message[\"attachments\"]</code> for retry/quarantine; cleanup sweeps old media/outbox files.", "Docking: <code>_resolve_media_path</code>, <code>_copy_to_media_dir</code>, <code>cache_attachments_for_agent</code>; kernel: log, storage."], "inspect": ["bridge_inspect — plugin tool (toolset bridge-adapter)", "plugin · agent tool", "Registers one read-only tool <code>bridge_inspect(module, query)</code> for agent turns on bridge-adapter sessions: <code>module=quarantine|infobox</code>. Selects the live adapter from a weak registry matched to the session profile (fails closed if missing/ambiguous), derives the acting identity from <code>HERMES_SESSION_ACTOR_ID</code>/<code>USER_ID</code> (never tool arguments), and calls the operator-gated query hook with <code>requester=\"llm\"</code>. Returns text in the tool result; no outbox, no inbox row, no gateway handoff.", "Docking: <code>ctx.register_tool(name=\"bridge_inspect\", toolset=\"bridge-adapter\", …)</code>."]};
   function selectModule(id) {
     const infoMod = MODULE_INFO[id];
     document.querySelectorAll('.node.selected').forEach(n => n.classList.remove('selected'));
