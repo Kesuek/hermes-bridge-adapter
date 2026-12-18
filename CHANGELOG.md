@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Documentation:** refreshed `docs/flow.html` (module map, attachment/HEIC cache path, unified address fan-out, gateway ACK/DROP/RETRY, `bridge_inspect` tool, profile-scoped config) and added eight scenarios covering media, admission, tool queries, denials, drop rules/dedup, buffer recovery, cron refusal and quarantine write failure.
+
 - **HEIF/HEIC inbound image normalization.** The agent media cache converts
   HEIC/HEIF/AVIF photos (e.g. iMessage photos named `.jpg`) to a bounded JPEG
   (max 2048px, EXIF orientation applied) before caching; original bridge files
